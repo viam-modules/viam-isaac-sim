@@ -548,6 +548,10 @@ class SimConfig:
     livestream: bool = True
     usd_stage: str | None = None
     dome_light: bool = False
+    # Light intensities; None keeps the defaults (dome 1000, or 500 as the
+    # fallback fill without the default environment; distant 3000).
+    dome_light_intensity: float | None = None
+    distant_light_intensity: float | None = None
     physics_dt: float = 1.0 / 60.0
     # None renders once per capture sample (see default_rendering_dt).
     rendering_dt: float | None = None
@@ -2070,7 +2074,9 @@ class SimManager:
 
             stage = omni.usd.get_context().get_stage()
             dome_light = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
-            dome_light.CreateIntensityAttr(1000.0)
+            dome_light.CreateIntensityAttr(
+                cfg.dome_light_intensity if cfg.dome_light_intensity is not None else 1000.0
+            )
         if cfg.water is not None:
             # the default ground plane sits at z=0, right where a boat floats
             self._add_fallback_lighting()
@@ -2198,10 +2204,19 @@ class SimManager:
         distant = UsdLux.DistantLight.Define(
             stage, Sdf.Path("/World/DefaultDistantLight")
         )
-        distant.CreateIntensityAttr(3000.0)
+        cfg = self.cfg
+        distant.CreateIntensityAttr(
+            cfg.distant_light_intensity
+            if cfg is not None and cfg.distant_light_intensity is not None
+            else 3000.0
+        )
         distant.CreateAngleAttr(0.53)
         dome = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DefaultDomeLight"))
-        dome.CreateIntensityAttr(500.0)
+        dome.CreateIntensityAttr(
+            cfg.dome_light_intensity
+            if cfg is not None and cfg.dome_light_intensity is not None
+            else 500.0
+        )
         LOGGER.info("added fallback DistantLight + DomeLight")
 
     def _spawn_prop(self, prop: dict[str, Any]) -> None:
