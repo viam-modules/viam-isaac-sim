@@ -1045,6 +1045,8 @@ class SimManager:
                 _visual_material_properties(prop["visual_material"])
             if prop.get("mass") is not None and float(prop["mass"]) <= 0.0:
                 raise ValueError(f"prop {name}: mass must be positive")
+            if prop.get("roughness") is not None and not 0.0 <= float(prop["roughness"]) <= 1.0:
+                raise ValueError(f"prop {name}: roughness must be between 0 and 1")
             BuoyancySpec.from_prop(prop, self.cfg.water_level_m() if self.cfg else 0.0)
             position = _vector3(prop.get("position", (0.0, 0.0, 0.0)), "position")
             orientation = _quaternion(
@@ -2272,6 +2274,15 @@ class SimManager:
         self.world.scene.add(spawned)
         if prop.get("visual_material") is not None:
             self._apply_visual_material(prim_path, str(prop["visual_material"]))
+        elif prop.get("roughness") is not None:
+            # A plain-coloured prop with its own surface finish, e.g. matte tape.
+            self._bind_preview_surface(
+                prim_path,
+                diffuse_color=tuple(float(v) for v in prop.get("color", (0.5, 0.5, 0.5))),
+                roughness=float(prop["roughness"]),
+                metallic=0.0,
+                material_suffix="finish",
+            )
         if prop.get("buoyancy"):
             self._isaac_body_for_prop(prop, prim_path)
 
