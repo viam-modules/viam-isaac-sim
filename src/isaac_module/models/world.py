@@ -212,6 +212,12 @@ class IsaacWorld(Generic, EasyResource):
             headless=bool(attrs.get("headless", True)),
             livestream=bool(attrs.get("livestream", True)),
             dome_light=bool(attrs.get("dome_light", False)),
+            dome_light_intensity=(
+                float(attrs["dome_light_intensity"]) if attrs.get("dome_light_intensity") is not None else None
+            ),
+            distant_light_intensity=(
+                float(attrs["distant_light_intensity"]) if attrs.get("distant_light_intensity") is not None else None
+            ),
             usd_stage=attrs.get("usd_stage") or None,
             physics_dt=float(attrs.get("physics_dt", 1.0 / 60.0)),
             rendering_dt=(
