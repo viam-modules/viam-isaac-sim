@@ -998,3 +998,118 @@ def test_joint_name_gripper_leaves_its_shape_to_get_geometries(manager, monkeypa
     gripper, _ = _hand(manager, monkeypatch, [])
     with pytest.raises(NotImplementedError):
         asyncio.run(gripper.get_kinematics())
+
+
+# --- suction -----------------------------------------------------------------
+
+# the mock arm's end pose is (0.3, 0, 0.3) with identity orientation; rolling the
+# cup 180 degrees points its +z (the tool axis) at the floor
+SUCTION_DOWN = {"asset": "suction", "local_orientation_rpy_deg": [180, 0, 0]}
+
+
+def _suction(manager, extra: dict | None = None, props: list | None = None):
+    manager._register_props(
+        props
+        if props is not None
+        else [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23], "mass": 0.5}]
+    )
+    _arm()
+    return _gripper({**SUCTION_DOWN, **(extra or {})})
+
+
+def test_suction_validates_attributes():
+    base = {"world": "sim-world", "arm": "pick-arm", "asset": "suction"}
+    IsaacGripper.validate_config(_config("g", base))
+    for key, value in (
+        ("cup_radius_m", 0),
+        ("cup_height_m", -1),
+        ("reach_m", -0.1),
+        ("max_payload_kg", 0),
+        ("local_position", [0, 0]),
+    ):
+        with pytest.raises(ValueError, match=key):
+            IsaacGripper.validate_config(_config("g", {**base, key: value}))
+
+
+def test_suction_grab_picks_a_prop_in_reach(manager):
+    gripper = _suction(manager)
+
+    async def scenario():
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        assert await gripper.grab() is True
+        status = await gripper.is_holding_something()
+        assert status.is_holding_something is True
+        assert status.meta["held_prop"] == "box"
+        assert await gripper.get_current_inputs() == [1.0]
+        assert await gripper.is_moving() is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_grab_out_of_reach_returns_false(manager):
+    gripper = _suction(
+        manager, props=[{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
+    )
+
+    async def scenario():
+        assert await gripper.grab() is False  # 30 mm below the tip
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        # beside the cup axis, though its surface is at the tip's height
+        manager._register_props(
+            [{"name": "box", "size": 0.1, "position": [0.5, 0.0, 0.23]}]
+        )
+        assert await gripper.grab() is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_reach_attribute_extends_the_pick(manager):
+    far = [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
+    gripper = _suction(manager, {"reach_m": 0.04}, far)
+    assert asyncio.run(gripper.grab()) is True
+
+
+def test_suction_ignores_fixed_props_and_overweight_props(manager):
+    gripper = _suction(
+        manager,
+        {"max_payload_kg": 1.0},
+        [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23], "mass": 2.0}],
+    )
+    assert asyncio.run(gripper.grab()) is False
+    manager._register_props(
+        [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23], "fixed": True}]
+    )
+    assert asyncio.run(gripper.grab()) is False
+
+
+def test_suction_open_and_stop_release(manager):
+    gripper = _suction(manager)
+
+    async def scenario():
+        assert await gripper.grab() is True
+        await gripper.open()
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        assert await gripper.grab() is True
+        await gripper.stop()
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        await gripper.go_to_inputs([1.0])
+        assert (await gripper.is_holding_something()).is_holding_something is True
+        await gripper.go_to_inputs([0.0])
+        assert (await gripper.is_holding_something()).is_holding_something is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_world_reset_drops_the_attachment(manager):
+    gripper = _suction(manager)
+    assert asyncio.run(gripper.grab()) is True
+    manager.reset()
+    assert asyncio.run(gripper.is_holding_something()).is_holding_something is False
+
+
+def test_suction_geometry_is_the_cup_behind_the_tip(manager):
+    gripper = _suction(manager, {"cup_radius_m": 0.03, "cup_height_m": 0.04})
+    geometry = asyncio.run(gripper.get_geometries())[0]
+    assert geometry.box.dims_mm.x == pytest.approx(60.0)
+    assert geometry.box.dims_mm.z == pytest.approx(40.0)
+    assert geometry.center.z == pytest.approx(-20.0)

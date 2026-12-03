@@ -179,6 +179,14 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "jaw_box_mm": (36.0, 146.0, 153.0),
         "gripper_mode": "position",
     },
+    "suction": {
+        # no USD: a cup prim is authored under the arm's parent_prim link
+        "kind": "gripper",
+        "suction": True,
+        "tcp_offset_m": 0.0,
+        "jaw_box_mm": (40.0, 40.0, 20.0),
+        "gripper_mode": "binary",
+    },
     "lite6_gripper": {
         "kind": "gripper",
         "usd": ["/Isaac/Robots/Ufactory/lite6_gripper/uf_lite_gripper.usd"],
@@ -287,6 +295,34 @@ def gripper_meta(attrs: dict[str, Any]) -> dict[str, Any]:
         "drive_damping": _finite(attrs, "drive_damping", 100.0),
         "gripper_mode": "position",
     }
+
+
+SUCTION_DEFAULTS = {"cup_radius_m": 0.02, "cup_height_m": 0.02, "reach_m": 0.01}
+
+
+def suction_params(attrs: dict[str, Any]) -> dict[str, Any]:
+    """Validated attributes of an ``asset: "suction"`` gripper, in meters. The
+    cup is a cylinder along the mount frame's +z; its tip is ``cup_height_m``
+    from the mount and a part is picked when its surface is within ``reach_m``
+    of the tip along +z."""
+    out: dict[str, Any] = {}
+    for key, default in SUCTION_DEFAULTS.items():
+        value = float(attrs.get(key, default))
+        if not math.isfinite(value) or value < 0.0 or (key != "reach_m" and value <= 0.0):
+            raise ValueError(f"gripper: {key} must be finite and positive")
+        out[key] = value
+    payload = attrs.get("max_payload_kg")
+    if payload is not None:
+        payload = float(payload)
+        if not math.isfinite(payload) or payload <= 0.0:
+            raise ValueError("gripper: max_payload_kg must be finite and positive")
+    out["max_payload_kg"] = payload
+    for key in ("local_position", "local_orientation_rpy_deg"):
+        raw = attrs.get(key, (0.0, 0.0, 0.0))
+        if len(raw) != 3 or not all(math.isfinite(float(v)) for v in raw):
+            raise ValueError(f"gripper: {key} must be three finite numbers")
+        out[key] = tuple(float(v) for v in raw)
+    return out
 
 
 def default_rendering_dt(physics_dt: float, capture_rate_hz: float) -> float:
@@ -2510,6 +2546,9 @@ class SimManager:
             if isinstance(handle, IsaacArmHandle):
                 handle._target = None
                 handle._commanded = None
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, SuctionGripperHandle):
+                handle.on_world_reset()  # a joint to a respawned prop would yank it
         swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
         for handle in swerve:  # before: no physics step during the reset drives a stale goal
             handle.on_world_reset()
@@ -2525,6 +2564,10 @@ class SimManager:
         self._require_booted()
         if not self.mock:
             self.run(self._reset_world)
+        else:
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, SuctionGripperHandle):
+                    handle.on_world_reset()
 
     def sim_time_s(self) -> float:
         """Simulator seconds since boot; safe to call from any thread."""
@@ -3263,7 +3306,17 @@ class SimManager:
                 f"gripper {gripper_attrs.get('asset')!r} requires arm asset {integrated_arm_asset!r}, "
                 f"got {arm_attrs.get('asset')!r}"
             )
-        if self.mock:
+        if meta.get("suction"):
+            suction_params(gripper_attrs)  # validate before spawning anything
+            if self.mock:
+                factory = lambda: MockSuctionGripperHandle(
+                    self, name, gripper_attrs, arm_handle
+                )
+            else:
+                factory = lambda: self.run(
+                    lambda: self._create_suction_isaac(name, gripper_attrs, arm_handle)
+                )
+        elif self.mock:
             factory = lambda: MockGripperHandle(name, gripper_attrs, arm_handle)
         elif meta.get("joints_on_arm"):
             factory = lambda: self.run(
@@ -3283,6 +3336,34 @@ class SimManager:
                 ),
             )
         return self._cached_handle("gripper", name, gripper_attrs, factory)
+
+    def _create_suction_isaac(
+        self, name: str, attrs: dict[str, Any], arm: "ArmHandle"
+    ) -> "IsaacSuctionGripperHandle":
+        """Author the cup under the parent link; the handle welds parts to it."""
+        from pxr import Gf, UsdGeom, UsdPhysics
+
+        from .spatial import quat_from_euler_deg
+
+        if not isinstance(arm, IsaacArmHandle):
+            raise ValueError(f"gripper {name!r}: configured arm is not an Isaac arm")
+        params = suction_params(attrs)
+        parent_prim = str(attrs.get("parent_prim") or f"{arm._prim_path}/wrist_3_link")
+        self._require_prim(parent_prim)
+        cup_path = f"{parent_prim}/{_prim_name(name)}_cup"
+        stage = self._isaac.get_prim_at_path(parent_prim).GetStage()
+        mount = UsdGeom.Xform.Define(stage, cup_path)
+        quat = quat_from_euler_deg(*params["local_orientation_rpy_deg"])
+        mount.AddTranslateOp().Set(Gf.Vec3d(*params["local_position"]))
+        mount.AddOrientOp().Set(Gf.Quatf(quat[0], Gf.Vec3f(*quat[1:])))
+        cup = UsdGeom.Cylinder.Define(stage, f"{cup_path}/cup")
+        cup.CreateAxisAttr("Z")
+        cup.CreateRadiusAttr(params["cup_radius_m"])
+        cup.CreateHeightAttr(params["cup_height_m"])
+        cup.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, params["cup_height_m"] / 2.0))
+        cup.CreateDisplayColorAttr([Gf.Vec3f(0.1, 0.1, 0.1)])
+        UsdPhysics.CollisionAPI.Apply(cup.GetPrim())
+        return IsaacSuctionGripperHandle(self, name, attrs, arm, parent_prim, cup_path)
 
     def _create_joint_gripper_isaac(
         self, name: str, arm: "ArmHandle", meta: dict[str, Any]
@@ -5707,6 +5788,233 @@ class MockGripperHandle(GripperHandle):
                 state = float(command >= 0.5)
                 return state, state
             return command, normalize(measured)
+
+
+class SuctionGripperHandle(GripperHandle):
+    """A vacuum cup. close() welds the dynamic prop under the cup to the cup's
+    parent link with a fixed joint; open() removes the weld. It reuses the
+    GripperHandle jaw interface with a 0 (released) .. 1 (attached) "jaw", so
+    the gripper resource's open/grab/inputs paths need no second code path."""
+
+    # how far inside the cup tip a prop surface may sit and still count
+    PENETRATION_M = 0.002
+
+    def __init__(self, sim: SimManager, name: str, attrs: dict[str, Any]) -> None:
+        self._sim = sim
+        self.name = name
+        self._params = suction_params(attrs)
+        self._held: str | None = None
+
+    # -- per-backend hooks ---------------------------------------------------
+    def _exec(self, fn: Callable[[], Any]) -> Any:
+        return self._sim.run(fn)
+
+    def _tip_pose(self):
+        """Sim thread: the cup tip's world position and tool orientation."""
+        raise NotImplementedError
+
+    def _weld(self, prop: str) -> None:
+        raise NotImplementedError
+
+    def _unweld(self) -> None:
+        raise NotImplementedError
+
+    # -- gripper interface ---------------------------------------------------
+    def jaw_limits(self) -> tuple[float, float]:
+        return 0.0, 1.0
+
+    def jaw_unit(self) -> str:
+        return "m"
+
+    def get_jaw(self) -> float:
+        return 1.0 if self._held else 0.0
+
+    def set_jaw(self, position: float) -> None:
+        if position >= 0.5:
+            self.close()
+        else:
+            self.open()
+
+    def open(self) -> None:
+        self._exec(self._release)
+
+    def stop(self) -> None:
+        self.open()
+
+    def close(self) -> None:
+        self._exec(self._grab)
+
+    def is_moving(self) -> bool:
+        return False
+
+    def is_holding(self) -> bool:
+        return self._held is not None
+
+    def capture_state(self) -> tuple[float, float]:
+        value = 1.0 if self._held else 0.0
+        return value, value
+
+    def holding_meta(self) -> dict[str, Any]:
+        return {"held_prop": self._held or ""}
+
+    def on_world_reset(self) -> None:
+        """Sim thread (or the mock): drop any attachment before a reset."""
+        self._release()
+
+    # -- sim thread ----------------------------------------------------------
+    def _release(self) -> None:
+        if self._held is not None:
+            self._unweld()
+            self._held = None
+
+    def _grab(self) -> None:
+        if self._held is None:
+            prop = self._find_prop()
+            if prop is not None:
+                self._weld(prop)
+                self._held = prop
+
+    def _find_prop(self) -> str | None:
+        """The nearest dynamic prop whose box the cup axis meets between just
+        inside the tip and reach_m past it, within max_payload_kg."""
+        from .spatial import quat_conj, quat_rotate
+
+        tip, tool = self._tip_pose()
+        axis = quat_rotate(tool, (0.0, 0.0, 1.0))
+        limit = self._params["max_payload_kg"]
+        best: tuple[float, str] | None = None
+        for prop, spec in self._sim._prop_specs.items():
+            if spec.get("fixed"):
+                continue
+            if limit is not None and spec.get("mass") is not None and float(spec["mass"]) > limit:
+                continue
+            collider = self._sim._obstacle_collider(prop, f"/World/{prop}", spec)
+            half = _box_half_extents(collider)
+            if half is None:
+                continue
+            position, orientation = self._sim._obstacle_pose(prop, f"/World/{prop}")
+            inverse = quat_conj(orientation)
+            centre = quat_rotate(orientation, collider.center_m)
+            origin = quat_rotate(
+                inverse, tuple(tip[i] - position[i] - centre[i] for i in range(3))
+            )
+            direction = quat_rotate(inverse, axis)
+            lo, hi = -self.PENETRATION_M, self._params["reach_m"]
+            for i in range(3):  # slab test of the cup axis against the prop's box
+                if abs(direction[i]) < 1e-9:
+                    if abs(origin[i]) > half[i]:
+                        hi = lo - 1.0
+                    continue
+                t1 = (-half[i] - origin[i]) / direction[i]
+                t2 = (half[i] - origin[i]) / direction[i]
+                lo, hi = max(lo, min(t1, t2)), min(hi, max(t1, t2))
+            if lo <= hi and (best is None or lo < best[0]):
+                best = (lo, prop)
+        return best[1] if best else None
+
+
+def _box_half_extents(collider: Any) -> tuple[float, float, float] | None:
+    if collider is None:
+        return None
+    dims = collider.dims_m
+    if collider.kind == "box":
+        return (dims[0] / 2.0, dims[1] / 2.0, dims[2] / 2.0)
+    if collider.kind == "sphere":
+        return (dims[0], dims[0], dims[0])
+    if collider.kind == "capsule":
+        return (dims[0], dims[0], dims[1] / 2.0)
+    return None
+
+
+class MockSuctionGripperHandle(SuctionGripperHandle):
+    """Offline suction: the cup rides the mock arm's fixed end pose, and the
+    attachment is bookkeeping (mock props do not follow the arm)."""
+
+    def __init__(
+        self, sim: SimManager, name: str, attrs: dict[str, Any], arm: ArmHandle
+    ) -> None:
+        super().__init__(sim, name, attrs)
+        self._arm = arm
+
+    def _exec(self, fn: Callable[[], Any]) -> Any:
+        return fn()  # mock mode has no sim thread
+
+    def _tip_pose(self):
+        from .spatial import quat_from_euler_deg, quat_mul, quat_rotate
+
+        position, rotation = self._arm.get_end_pose()
+        local = quat_from_euler_deg(*self._params["local_orientation_rpy_deg"])
+        x, y, z = self._params["local_position"]
+        cup = quat_rotate(local, (0.0, 0.0, self._params["cup_height_m"]))
+        shift = quat_rotate(rotation, (x + cup[0], y + cup[1], z + cup[2]))
+        return (
+            tuple(position[i] + shift[i] for i in range(3)),
+            quat_mul(rotation, local),
+        )
+
+    def _weld(self, prop: str) -> None:
+        pass
+
+    def _unweld(self) -> None:
+        pass
+
+
+class IsaacSuctionGripperHandle(SuctionGripperHandle):
+    def __init__(
+        self,
+        sim: SimManager,
+        name: str,
+        attrs: dict[str, Any],
+        arm: "IsaacArmHandle",
+        parent_prim: str,
+        cup_path: str,
+    ) -> None:
+        super().__init__(sim, name, attrs)
+        self._arm = arm
+        self._parent = parent_prim
+        self._cup = cup_path
+        self._joint_path = f"{cup_path}/AttachJoint"
+
+    def _tip_pose(self):
+        from .spatial import quat_rotate
+
+        position, rotation = _pose_floats(
+            self._sim._isaac.SingleXFormPrim(self._cup).get_world_pose()
+        )
+        shift = quat_rotate(rotation, (0.0, 0.0, self._params["cup_height_m"]))
+        return tuple(position[i] + shift[i] for i in range(3)), tuple(rotation)
+
+    def _weld(self, prop: str) -> None:
+        from pxr import Gf, Sdf, UsdPhysics
+
+        from .spatial import pose_in_frame
+
+        isaac = self._sim._isaac
+        link_position, link_rotation = _pose_floats(
+            isaac.SingleXFormPrim(self._parent).get_world_pose()
+        )
+        prop_position, prop_rotation = self._sim._obstacle_pose(prop, f"/World/{prop}")
+        # the prop's pose in the link frame, so nothing jumps when the joint appears
+        local_position, local_rotation = pose_in_frame(
+            tuple(link_position),
+            tuple(link_rotation),
+            tuple(prop_position),
+            tuple(prop_rotation),
+        )
+        stage = isaac.get_prim_at_path(self._parent).GetStage()
+        joint = UsdPhysics.FixedJoint.Define(stage, self._joint_path)
+        joint.CreateBody0Rel().SetTargets([Sdf.Path(self._parent)])
+        joint.CreateBody1Rel().SetTargets([Sdf.Path(f"/World/{prop}")])
+        joint.CreateLocalPos0Attr(Gf.Vec3f(*local_position))
+        joint.CreateLocalRot0Attr(
+            Gf.Quatf(local_rotation[0], Gf.Vec3f(*local_rotation[1:]))
+        )
+        joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
+        joint.CreateLocalRot1Attr(Gf.Quatf(1.0, Gf.Vec3f(0.0, 0.0, 0.0)))
+
+    def _unweld(self) -> None:
+        stage = self._sim._isaac.get_prim_at_path(self._parent).GetStage()
+        stage.RemovePrim(self._joint_path)
 
 
 class CameraHandle:

@@ -34,6 +34,7 @@ from ..sim_manager import (
     SimManager,
     _prim_name,
     gripper_meta,
+    suction_params,
 )
 from ..stage_geometry import ply
 from .utils import frame_pose, get_attrs
@@ -131,6 +132,11 @@ class IsaacGripper(Gripper, EasyResource):
         except ValueError as exc:
             raise ValueError(f"{config.name}: {exc}") from None
         asset = str(attrs.get("asset", "" if "joint_names" in attrs else DEFAULT_ASSET))
+        if asset == "suction":
+            try:
+                suction_params(attrs)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{config.name}: {exc}") from None
         jaw_layout = attrs.get("jaw_layout")
         if jaw_layout is not None:
             if asset != "lite6_gripper":
@@ -178,6 +184,13 @@ class IsaacGripper(Gripper, EasyResource):
         self._active_grip = False
         self._jaw_box_mm = tuple(meta.get("jaw_box_mm", JAW_BOX_MM))
         tcp_offset_m = float(meta.get("tcp_offset_m", DEFAULT_TCP_OFFSET_M))
+        if meta.get("suction"):
+            # the frame origin is the cup tip; the box is the cup behind it
+            params = suction_params(attrs)
+            cup_mm = params["cup_radius_m"] * 2000.0
+            height_mm = params["cup_height_m"] * 1000.0
+            self._jaw_box_mm = (cup_mm, cup_mm, height_mm)
+            tcp_offset_m = params["cup_height_m"]
         self._jaw_box_center_z_mm = self._jaw_box_mm[2] / 2.0 - tcp_offset_m * 1000.0
         self._kinematics = None
         self._stage_frame = None
@@ -261,6 +274,9 @@ class IsaacGripper(Gripper, EasyResource):
             force_meta = await asyncio.to_thread(contact_summary)
             if force_meta is not None:
                 meta.update(force_meta)
+        holding_meta = getattr(handle, "holding_meta", None)
+        if holding_meta is not None:
+            meta.update(await asyncio.to_thread(holding_meta))
         firm_grasp = await asyncio.to_thread(handle.is_holding)
         meta["firm_grasp"] = firm_grasp
         is_holding = self._active_grip if self._sensorless else firm_grasp

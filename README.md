@@ -31,7 +31,7 @@ What it is/does
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
-are `lite6_gripper` and `robotiq_2f_85`. The Lite 6 assets require Isaac Sim
+are `lite6_gripper`, `robotiq_2f_85` and `suction`. The Lite 6 assets require Isaac Sim
 5.0 or newer. Anything else can be loaded with `usd_path`, or attached to prims
 already in your stage with `prim_path`.
 
@@ -425,6 +425,36 @@ grip point 172 mm past the flange.
 ```json
 {"name": "arm", "model": "viam-labs:isaac-sim:arm", "attributes": {"world": "sim-world", "asset": "uf850_g2"}}
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "g2"}}
+```
+
+`suction` is a vacuum cup for picking parts from the top (a depalletizer, a
+conveyor pick, a gantry sorter). It mounts like the `robotiq_2f_85`: under the
+`parent_prim` link (default `<arm>/wrist_3_link`) at an optional
+`local_position` (m) and `local_orientation_rpy_deg`, with the tool axis along
+the mount frame's +z. The module authors a small cylinder with collision on
+there, so it shows in Isaac and is part of `GetGeometries` and the kinematics
+(a box behind the frame origin, which is the cup tip).
+
+| attribute | default | meaning |
+| --- | --- | --- |
+| `cup_radius_m` | `0.02` | cup radius |
+| `cup_height_m` | `0.02` | cup length from the mount to the tip |
+| `reach_m` | `0.01` | how far past the tip a part's surface may be and still be picked |
+| `max_payload_kg` | none | a part whose prop `mass` is above this is not picked |
+
+`Grab` looks for the nearest dynamic (not `fixed`) prop that the cup's axis
+meets between 2 mm inside the tip and `reach_m` past it, using the prop's
+collider box. If it finds one it welds the prop to the parent link with a
+`UsdPhysics.FixedJoint`, placed so the part does not move, and returns `true`;
+the arm carries the part's mass physically. Otherwise it returns `false`.
+`Open` and `Stop` remove that joint. `IsHoldingSomething` reports whether a
+joint exists, and its `meta.held_prop` names the prop. A world reset drops the
+attachment. `GetCurrentInputs` is `[1]` while holding and `[0]` otherwise.
+The cup only picks props declared in the world's `props`. Mock mode runs the
+same search from the mock arm's fixed end pose and does not move the prop.
+
+```json
+{"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "suction", "parent_prim": "/World/arm/wrist_3_link", "local_position": [0, 0, 0.05], "local_orientation_rpy_deg": [0, 0, 0], "cup_radius_m": 0.025, "reach_m": 0.01, "max_payload_kg": 2.0}}
 ```
 
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
