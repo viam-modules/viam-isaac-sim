@@ -579,6 +579,122 @@ def test_sensorless_status_exposes_raw_firm_grasp_independently():
     assert status.meta["firm_grasp"] is True
 
 
+def _fake_effort_handle(view, position=(0.6,)):
+    class FakeArticulation:
+        @staticmethod
+        def get_joint_positions(*, joint_indices):
+            return list(position)
+
+        @staticmethod
+        def apply_action(action):
+            pass
+
+    class FakeSim:
+        mock = True
+        _mock_sim_time_s = 0.0
+        _isaac = SimpleNamespace(
+            ArticulationAction=lambda **kwargs: SimpleNamespace(**kwargs)
+        )
+
+        @staticmethod
+        def run(callback):
+            return callback()
+
+    handle = object.__new__(IsaacGripperHandle)
+    handle._art = FakeArticulation()
+    handle._sim = FakeSim()
+    handle._measure_indices = [0]
+    handle._drive_indices = [0]
+    handle._last_contact_forces = (0.0, 0.0)
+    handle._max_contact_forces = (0.0, 0.0)
+    handle._contact_forces_error = None
+    handle._target = 1.0
+    handle._open = 0.0
+    handle._closed = 1.0
+    handle._holding_tolerance = 0.01
+    handle._minimum_grasp_closure = 0.05
+    handle._contact_view = view
+    handle._contact_dt = 0.02
+    handle._best_gap = 1.0
+    handle._progress_epsilon = 0.001
+    handle._has_progressed = False
+    handle._last_progress_sim_time = 0.0
+    handle._held_latch = False
+    handle._effort_closing = True
+    return handle
+
+
+class _RaisingView:
+    @staticmethod
+    def get_contact_force_matrix(*, dt):
+        raise RuntimeError("Failed to get contact force matrix from backend")
+
+
+def test_contact_force_read_failure_degrades_instead_of_raising():
+    handle = _fake_effort_handle(_RaisingView())
+
+    assert handle._contact_forces() == (0.0, 0.0)
+    assert "contact force matrix" in handle._contact_forces_error
+    _gap, stalled = handle._gap_and_stall()
+    assert stalled is False
+    assert handle.is_moving() is True
+    assert handle.is_holding() is False
+    handle._on_physics_step(0.02)  # would raise before the fix, via _gap_and_stall
+    summary = handle.contact_force_summary()
+    assert "contact force matrix" in summary["contact_forces_error"]
+    assert summary["contact_force_n"] == [0.0, 0.0]
+
+
+def test_contact_force_error_clears_and_last_known_forces_survive():
+    force_matrix = np.array([[[0.3, 0.0, 0.0]], [[0.0, 0.0, 0.0]]])
+    fail = [False]
+
+    class View:
+        @staticmethod
+        def get_contact_force_matrix(*, dt):
+            if fail[0]:
+                raise RuntimeError("backend")
+            return force_matrix
+
+    handle = _fake_effort_handle(View())
+    assert handle._contact_forces() == pytest.approx((0.3, 0.0))
+    fail[0] = True
+    assert handle._contact_forces() == pytest.approx((0.3, 0.0))
+    assert handle._contact_forces_error == "backend"
+    fail[0] = False
+    handle._contact_forces()
+    assert handle._contact_forces_error is None
+    assert "contact_forces_error" not in handle.contact_force_summary()
+
+
+def test_contact_force_shape_error_still_raises():
+    class View:
+        @staticmethod
+        def get_contact_force_matrix(*, dt):
+            return np.zeros((3, 1, 3))
+
+    handle = _fake_effort_handle(View())
+    with pytest.raises(RuntimeError, match="expected two finger contact sensors"):
+        handle._contact_forces()
+
+
+def test_sensorless_status_reports_contact_force_error_in_meta():
+    handle = _fake_effort_handle(_RaisingView())
+    gripper = IsaacGripper("pick-gripper")
+    gripper._handle = handle
+    gripper._sensorless = True
+    gripper._active_grip = True
+    handle.get_jaw = lambda: 0.5
+    handle.jaw_limits = lambda: (0.0, 1.0)
+    handle.jaw_unit = lambda: "m"
+
+    status = asyncio.run(gripper.is_holding_something())
+
+    assert status.is_holding_something is True
+    assert "contact force matrix" in status.meta["contact_forces_error"]
+    assert status.meta["firm_grasp"] is False
+
+
 def test_lite6_without_sensorless_logs_warning(manager, caplog):
     _arm("lite6")
     _gripper({"asset": "lite6_gripper"})
@@ -998,3 +1114,33 @@ def test_joint_name_gripper_leaves_its_shape_to_get_geometries(manager, monkeypa
     gripper, _ = _hand(manager, monkeypatch, [])
     with pytest.raises(NotImplementedError):
         asyncio.run(gripper.get_kinematics())
+
+
+def test_reset_reinitializes_gripper_contact_views():
+    """world.reset() leaves a RigidContactView stale; each one is rebuilt."""
+    from types import SimpleNamespace
+
+    from isaac_module.sim_manager import SimManager
+
+    calls = []
+
+    class View:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def initialize(self):
+            calls.append(self)
+            if self.fail:
+                raise RuntimeError("no physics view")
+
+    good, bad = View(), View(fail=True)
+    stub = SimpleNamespace(
+        _handles={
+            "g1": ({}, SimpleNamespace(_contact_view=good)),
+            "g2": ({}, SimpleNamespace(_contact_view=bad)),
+            "arm": ({}, SimpleNamespace()),
+            "g3": ({}, SimpleNamespace(_contact_view=None)),
+        }
+    )
+    SimManager._reinitialize_contact_views(stub)
+    assert calls == [good, bad]
