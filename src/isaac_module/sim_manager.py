@@ -844,13 +844,13 @@ def _reset_articulation_at_pose(
     articulation.set_world_pose(**pose)
 
 
-def _author_initial_joint_state(
+def _validate_initial_joint_state(
     asset_prim: Any, joint_names: Sequence[str], positions_deg: Sequence[float]
-) -> None:
-    """Write each joint's start position and drive target (degrees) to USD.
-    PhysX starts the arm there, and Isaac derives the post-reset joint state
-    from the drive targets, so world.reset() returns here too."""
-    from pxr import PhysxSchema, Usd, UsdPhysics
+) -> list[Any]:
+    """Check an initial pose against the stage without writing anything: one
+    value per joint, every joint present under the prim, every joint revolute
+    (the values are degrees). Returns the joint prims in joint_names order."""
+    from pxr import Usd, UsdPhysics
 
     if len(positions_deg) != len(joint_names):
         raise ValueError(
@@ -862,7 +862,8 @@ def _author_initial_joint_state(
         for prim in Usd.PrimRange(asset_prim)
         if prim.IsA(UsdPhysics.Joint)
     }
-    for name, degrees in zip(joint_names, positions_deg):
+    found = []
+    for name in joint_names:
         joint = joints.get(name)
         if joint is None:
             raise ValueError(
@@ -871,8 +872,24 @@ def _author_initial_joint_state(
             )
         if not joint.IsA(UsdPhysics.RevoluteJoint):
             raise ValueError(
-                f"initial_joint_positions_deg: joint {name!r} is not revolute"
+                f"initial_joint_positions_deg: joint {name!r} is not revolute "
+                "(only revolute joints are supported)"
             )
+        found.append(joint)
+    return found
+
+
+def _author_initial_joint_state(
+    asset_prim: Any, joint_names: Sequence[str], positions_deg: Sequence[float]
+) -> None:
+    """Write each joint's start position and drive target (degrees) to USD.
+    PhysX starts the arm there, and Isaac derives the post-reset joint state
+    from the drive targets, so world.reset() returns here too. Validates
+    everything first, so a bad pose writes nothing."""
+    from pxr import PhysxSchema, UsdPhysics
+
+    joints = _validate_initial_joint_state(asset_prim, joint_names, positions_deg)
+    for joint, degrees in zip(joints, positions_deg):
         UsdPhysics.DriveAPI.Apply(joint, "angular").CreateTargetPositionAttr(
             float(degrees)
         )
@@ -3087,16 +3104,22 @@ class SimManager:
                     )
                 # The loader was closed (e.g. renamed): its prims are still in
                 # the stage, so take over the articulation instead of re-loading.
+                # The robot is live and not ours to disturb: author the USD
+                # and default state only, no joint writes.
+                pose = self._check_shared_initial_pose(name, attrs, meta, prim_path)
                 handle = self._isaac_arm_handle(
                     name, attrs, meta, shared, prim_path, link_base=True
                 )
-                self._apply_shared_initial_pose(name, attrs, meta, handle, prim_path)
+                self._apply_shared_initial_pose(
+                    handle, prim_path, pose, live=False
+                )
                 self._arm_usd_owners[prim_path] = name
                 return handle
+            pose = self._check_shared_initial_pose(name, attrs, meta, prim_path)
             handle = self._isaac_arm_handle(
                 name, attrs, meta, shared, prim_path, link_base=True
             )
-            self._apply_shared_initial_pose(name, attrs, meta, handle, prim_path)
+            self._apply_shared_initial_pose(handle, prim_path, pose, live=True)
             return handle
         if usd:
             self._isaac.add_reference_to_stage(usd_path=usd, prim_path=prim_path)
@@ -3179,23 +3202,20 @@ class SimManager:
             self._arm_usd_owners[prim_path] = name
         return handle
 
-    def _apply_shared_initial_pose(
+    def _check_shared_initial_pose(
         self,
         name: str,
         attrs: dict[str, Any],
         meta: dict[str, Any],
-        handle: "IsaacArmHandle",
         prim_path: str,
-    ) -> None:
-        """Put an arm that attached to an already-playing articulation at its
-        initial_joint_positions_deg. The USD authoring makes a later
-        world.reset() return there; the loader's reset has already run, so
-        the same pose is also applied now, to this arm's DOFs only."""
+    ) -> tuple[list[str], list[float]] | None:
+        """Validate initial_joint_positions_deg for an arm attaching to an
+        existing articulation, before the arm handle (and its ramp callback)
+        exists or anything is authored. Returns (joint_order, degrees), or
+        None when no initial pose is configured."""
         initial_deg = attrs.get("initial_joint_positions_deg")
         if initial_deg is None:
-            return
-        import numpy as np
-
+            return None
         joint_order = attrs.get("joint_names") or meta.get("joint_names")
         if not joint_order:
             raise ValueError(
@@ -3203,6 +3223,29 @@ class SimManager:
                 "or a known asset so the joint order is defined"
             )
         degrees = [float(v) for v in initial_deg]
+        _validate_initial_joint_state(
+            self._isaac.get_prim_at_path(prim_path), joint_order, degrees
+        )
+        return list(joint_order), degrees
+
+    def _apply_shared_initial_pose(
+        self,
+        handle: "IsaacArmHandle",
+        prim_path: str,
+        pose: tuple[list[str], list[float]] | None,
+        live: bool,
+    ) -> None:
+        """Put an arm that attached to an already-playing articulation at its
+        initial_joint_positions_deg (validated by _check_shared_initial_pose).
+        The USD authoring and default state make a later world.reset() return
+        there. With live=True the pose is also applied now, to this arm's DOFs
+        only; with live=False (a takeover of a running robot) nothing is
+        written to the live joints."""
+        if pose is None:
+            return
+        import numpy as np
+
+        joint_order, degrees = pose
         _author_initial_joint_state(
             self._isaac.get_prim_at_path(prim_path), joint_order, degrees
         )
@@ -3226,6 +3269,8 @@ class SimManager:
         art.set_joints_default_state(
             positions=default_positions, velocities=default_velocities
         )
+        if not live:
+            return
         art.set_joint_positions(radians, joint_indices=indices)
         art.set_joint_velocities(zeros, joint_indices=indices)
         art.apply_action(

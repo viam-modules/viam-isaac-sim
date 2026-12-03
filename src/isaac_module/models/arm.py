@@ -65,8 +65,9 @@ Attributes:
   initial_joint_positions_deg ([float]) - joint positions the arm spawns at
                                      and returns to on world reset, in the
                                      asset's or joint_names order (default all
-                                     zero; known assets or joint_names; on an arm
-                                     sharing another arm's articulation it
+                                     zero; known assets or joint_names; revolute
+                                     joints only, a prismatic joint raises; on an
+                                     arm sharing another arm's articulation it
                                      moves only this arm's joints)
 """
 
