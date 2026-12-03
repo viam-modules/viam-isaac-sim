@@ -3090,11 +3090,14 @@ class SimManager:
                 handle = self._isaac_arm_handle(
                     name, attrs, meta, shared, prim_path, link_base=True
                 )
+                self._apply_shared_initial_pose(name, attrs, meta, handle, prim_path)
                 self._arm_usd_owners[prim_path] = name
                 return handle
-            return self._isaac_arm_handle(
+            handle = self._isaac_arm_handle(
                 name, attrs, meta, shared, prim_path, link_base=True
             )
+            self._apply_shared_initial_pose(name, attrs, meta, handle, prim_path)
+            return handle
         if usd:
             self._isaac.add_reference_to_stage(usd_path=usd, prim_path=prim_path)
             self._require_prim(prim_path)
@@ -3175,6 +3178,61 @@ class SimManager:
         if usd:
             self._arm_usd_owners[prim_path] = name
         return handle
+
+    def _apply_shared_initial_pose(
+        self,
+        name: str,
+        attrs: dict[str, Any],
+        meta: dict[str, Any],
+        handle: "IsaacArmHandle",
+        prim_path: str,
+    ) -> None:
+        """Put an arm that attached to an already-playing articulation at its
+        initial_joint_positions_deg. The USD authoring makes a later
+        world.reset() return there; the loader's reset has already run, so
+        the same pose is also applied now, to this arm's DOFs only."""
+        initial_deg = attrs.get("initial_joint_positions_deg")
+        if initial_deg is None:
+            return
+        import numpy as np
+
+        joint_order = attrs.get("joint_names") or meta.get("joint_names")
+        if not joint_order:
+            raise ValueError(
+                f"arm {name!r}: initial_joint_positions_deg needs joint_names "
+                "or a known asset so the joint order is defined"
+            )
+        degrees = [float(v) for v in initial_deg]
+        _author_initial_joint_state(
+            self._isaac.get_prim_at_path(prim_path), joint_order, degrees
+        )
+        art = handle._art
+        indices = list(handle._joint_indices)
+        radians = np.asarray([math.radians(v) for v in degrees], dtype=float)
+        zeros = np.zeros(len(indices), dtype=float)
+        default = art.get_joints_default_state()
+        if default is not None and default.positions is not None:
+            default_positions = np.array(default.positions, dtype=float)
+            default_velocities = (
+                np.array(default.velocities, dtype=float)
+                if default.velocities is not None
+                else np.zeros_like(default_positions)
+            )
+        else:
+            default_positions = np.array(art.get_joint_positions(), dtype=float)
+            default_velocities = np.zeros_like(default_positions)
+        default_positions[indices] = radians
+        default_velocities[indices] = 0.0
+        art.set_joints_default_state(
+            positions=default_positions, velocities=default_velocities
+        )
+        art.set_joint_positions(radians, joint_indices=indices)
+        art.set_joint_velocities(zeros, joint_indices=indices)
+        art.apply_action(
+            self._isaac.ArticulationAction(
+                joint_positions=radians, joint_indices=indices
+            )
+        )
 
     def _isaac_arm_handle(
         self,

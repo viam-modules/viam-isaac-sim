@@ -306,8 +306,10 @@ NVIDIA's integrated gripper variant and defaults to its gripper body.
 `uf850_g2` is a UFACTORY 850 with its Gripper G2, shipped with this module
 rather than the Isaac content server (`src/isaac_module/assets/uf850_g2`, with
 its source and license in `NOTICE.md`); it defaults to `link6`, the flange.
-`initial_joint_positions_deg` (known assets, in their joint order) spawns the
-arm at that pose instead of zero joints, and a world `reset` returns it there.
+`initial_joint_positions_deg` (known assets or arms with `joint_names`, in that
+joint order) spawns the arm at that pose instead of zero joints, and a world
+`reset` returns it there. An arm attached to another arm's articulation applies
+it to its own joints only, leaving the sibling's joints where they are.
 
 `usd_path` can also point at a `.urdf`: the module imports it with Isaac's
 URDF importer into a USD in its data directory (`VIAM_MODULE_DATA`), cached by
