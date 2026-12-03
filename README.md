@@ -427,6 +427,11 @@ grip point 172 mm past the flange.
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "g2"}}
 ```
 
+`GetGeometries` serves the 2F-85 jaw box as 36 x 146 x 153 mm. With the
+default mounting its longest extent, across the jaws, runs along the gripper
+frame's y axis, so check a grasp planner that assumes the jaws open along x
+against it.
+
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
 `IsHolding` reports whether a closed grip command is active; `Open`, `Stop`, and
