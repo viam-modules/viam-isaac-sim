@@ -2520,6 +2520,20 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, IsaacArmHandle):
                 handle.refresh_dofs()
+        self._reinitialize_contact_views()
+
+    def _reinitialize_contact_views(self) -> None:
+        """world.reset() leaves a gripper's RigidContactView (not in
+        world.scene) reading a stale physics view, and every later
+        get_contact_force_matrix fails: rebuild each one."""
+        for _, handle in list(self._handles.values()):
+            view = getattr(handle, "_contact_view", None)
+            if view is None:
+                continue
+            try:
+                view.initialize()
+            except Exception:
+                LOGGER.exception("could not re-initialize a gripper contact view")
 
     def reset(self) -> None:
         self._require_booted()

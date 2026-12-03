@@ -1114,3 +1114,33 @@ def test_joint_name_gripper_leaves_its_shape_to_get_geometries(manager, monkeypa
     gripper, _ = _hand(manager, monkeypatch, [])
     with pytest.raises(NotImplementedError):
         asyncio.run(gripper.get_kinematics())
+
+
+def test_reset_reinitializes_gripper_contact_views():
+    """world.reset() leaves a RigidContactView stale; each one is rebuilt."""
+    from types import SimpleNamespace
+
+    from isaac_module.sim_manager import SimManager
+
+    calls = []
+
+    class View:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def initialize(self):
+            calls.append(self)
+            if self.fail:
+                raise RuntimeError("no physics view")
+
+    good, bad = View(), View(fail=True)
+    stub = SimpleNamespace(
+        _handles={
+            "g1": ({}, SimpleNamespace(_contact_view=good)),
+            "g2": ({}, SimpleNamespace(_contact_view=bad)),
+            "arm": ({}, SimpleNamespace()),
+            "g3": ({}, SimpleNamespace(_contact_view=None)),
+        }
+    )
+    SimManager._reinitialize_contact_views(stub)
+    assert calls == [good, bad]
