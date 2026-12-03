@@ -2526,14 +2526,18 @@ class SimManager:
         """world.reset() leaves a gripper's RigidContactView (not in
         world.scene) reading a stale physics view, and every later
         get_contact_force_matrix fails: rebuild each one."""
+        rebuilt = 0
         for _, handle in list(self._handles.values()):
             view = getattr(handle, "_contact_view", None)
             if view is None:
                 continue
             try:
                 view.initialize()
+                rebuilt += 1
             except Exception:
                 LOGGER.exception("could not re-initialize a gripper contact view")
+        if rebuilt:
+            LOGGER.info("re-initialized %d gripper contact view(s) after reset", rebuilt)
 
     def reset(self) -> None:
         self._require_booted()
