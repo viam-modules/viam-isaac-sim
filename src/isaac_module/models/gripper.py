@@ -235,24 +235,7 @@ class IsaacGripper(Gripper, EasyResource):
         if self._asset == "lite6_gripper":
             return True
         await self._wait_stopped()
-        if not self._sensorless:
-            return await asyncio.to_thread(self._h().is_holding)
-        try:
-            return await asyncio.to_thread(self._h().is_holding)
-        except Exception as e:
-            self._note_contact_force_failure(e)
-            return self._active_grip
-
-    def _note_contact_force_failure(self, error: Exception) -> None:
-        """Log a sensorless contact-force read failure once per gripper."""
-        if not getattr(self, "_contact_forces_warned", False):
-            self._contact_forces_warned = True
-            self.logger.warning(
-                "%s: contact forces unavailable (%s); sensorless IsHolding "
-                "reports the latched grip",
-                self.name,
-                error,
-            )
+        return await asyncio.to_thread(self._h().is_holding)
 
     async def is_holding_something(self, **kwargs) -> Gripper.HoldingStatus:
         handle = self._h()
@@ -274,21 +257,12 @@ class IsaacGripper(Gripper, EasyResource):
                 closed_m=closed_position,
             )
         contact_summary = getattr(handle, "contact_force_summary", None)
-        firm_grasp = None
-        try:
-            if contact_summary is not None:
-                force_meta = await asyncio.to_thread(contact_summary)
-                if force_meta is not None:
-                    meta.update(force_meta)
-            firm_grasp = await asyncio.to_thread(handle.is_holding)
-        except Exception as e:
-            if not self._sensorless:
-                raise
-            # Sensorless reports the latched grip; contact forces are best-effort.
-            self._note_contact_force_failure(e)
-            meta["contact_forces_error"] = str(e)
-        if firm_grasp is not None:
-            meta["firm_grasp"] = firm_grasp
+        if contact_summary is not None:
+            force_meta = await asyncio.to_thread(contact_summary)
+            if force_meta is not None:
+                meta.update(force_meta)
+        firm_grasp = await asyncio.to_thread(handle.is_holding)
+        meta["firm_grasp"] = firm_grasp
         is_holding = self._active_grip if self._sensorless else firm_grasp
         return Gripper.HoldingStatus(
             is_holding_something=is_holding,

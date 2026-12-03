@@ -5291,6 +5291,7 @@ class IsaacGripperHandle(GripperHandle):
         self._contact_dt = contact_dt
         self._last_contact_forces = (0.0, 0.0)
         self._max_contact_forces = (0.0, 0.0)
+        self._contact_forces_error: str | None = None
         self._progress_epsilon = max(
             abs(closed_position - open_position) / 100.0,
             holding_tolerance / 2.0,
@@ -5375,7 +5376,22 @@ class IsaacGripperHandle(GripperHandle):
             return None
         import numpy as np
 
-        forces = contact_view.get_contact_force_matrix(dt=self._contact_dt)
+        try:
+            forces = contact_view.get_contact_force_matrix(dt=self._contact_dt)
+        except Exception as e:
+            # The PhysX tensor backend can refuse the read (for example
+            # "Failed to get contact force matrix from backend"). Degrade to the
+            # last known forces so IsMoving, stall detection and the physics
+            # step keep running; with no fresh forces a grip is not firm.
+            if self._contact_forces_error is None:
+                LOGGER.warning(
+                    "gripper contact forces unavailable (%s); using last known "
+                    "forces",
+                    e,
+                )
+            self._contact_forces_error = str(e)
+            return self._last_contact_forces
+        self._contact_forces_error = None
         if forces is None:
             return None
         if hasattr(forces, "detach"):
@@ -5396,16 +5412,19 @@ class IsaacGripperHandle(GripperHandle):
         )
         return current
 
-    def contact_force_summary(self) -> dict[str, list[float]] | None:
+    def contact_force_summary(self) -> dict[str, Any] | None:
         if self._contact_view is None:
             return None
 
         def read() -> dict[str, list[float]]:
             current = self._contact_forces() or self._last_contact_forces
-            return {
+            summary: dict[str, Any] = {
                 "contact_force_n": list(current),
                 "max_contact_force_n": list(self._max_contact_forces),
             }
+            if self._contact_forces_error is not None:
+                summary["contact_forces_error"] = self._contact_forces_error
+            return summary
 
         return self._sim.run(read)
 
