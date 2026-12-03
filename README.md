@@ -430,7 +430,9 @@ grip point 172 mm past the flange.
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
 `IsHolding` reports whether a closed grip command is active; `Open`, `Stop`, and
-non-closed input commands clear that state. Set `sensorless: true` for the Lite6
+non-closed input commands clear that state; it does not depend on contact
+forces, so a failed contact-force read is reported as `contact_forces_error` in
+the status meta instead of failing the call. Set `sensorless: true` for the Lite6
 to match the production gripper. The module logs a warning when a
 `lite6_gripper` is configured without it.
 

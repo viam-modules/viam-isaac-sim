@@ -579,6 +579,71 @@ def test_sensorless_status_exposes_raw_firm_grasp_independently():
     assert status.meta["firm_grasp"] is True
 
 
+class _FailingForcesHandle:
+    @staticmethod
+    def jaw_limits():
+        return 0.0, 1.0
+
+    @staticmethod
+    def get_jaw():
+        return 0.5
+
+    @staticmethod
+    def jaw_unit():
+        return "m"
+
+    @staticmethod
+    def contact_force_summary():
+        raise RuntimeError("Failed to get contact force matrix from backend")
+
+    @staticmethod
+    def is_holding():
+        raise RuntimeError("Failed to get contact force matrix from backend")
+
+
+def test_sensorless_status_survives_contact_force_failure():
+    gripper = IsaacGripper("pick-gripper")
+    gripper._handle = _FailingForcesHandle()
+    gripper._sensorless = True
+    gripper._active_grip = True
+
+    status = asyncio.run(gripper.is_holding_something())
+
+    assert status.is_holding_something is True
+    assert "Failed to get contact force matrix" in status.meta["contact_forces_error"]
+    assert "firm_grasp" not in status.meta
+
+
+def test_non_sensorless_status_raises_on_contact_force_failure():
+    gripper = IsaacGripper("pick-gripper")
+    gripper._handle = _FailingForcesHandle()
+    gripper._sensorless = False
+    gripper._active_grip = True
+
+    with pytest.raises(RuntimeError, match="contact force matrix"):
+        asyncio.run(gripper.is_holding_something())
+
+
+def test_sensorless_grab_survives_contact_force_failure():
+    class Handle(_FailingForcesHandle):
+        @staticmethod
+        def close():
+            pass
+
+        @staticmethod
+        def is_moving():
+            return False
+
+    gripper = IsaacGripper("pick-gripper")
+    gripper._handle = Handle()
+    gripper._sensorless = True
+    assert asyncio.run(gripper.grab()) is True
+
+    gripper._sensorless = False
+    with pytest.raises(RuntimeError, match="contact force matrix"):
+        asyncio.run(gripper.grab())
+
+
 def test_lite6_without_sensorless_logs_warning(manager, caplog):
     _arm("lite6")
     _gripper({"asset": "lite6_gripper"})
