@@ -432,26 +432,58 @@ conveyor pick, a gantry sorter). It mounts like the `robotiq_2f_85`: under the
 `parent_prim` link (default `<arm>/wrist_3_link`) at an optional
 `local_position` (m) and `local_orientation_rpy_deg`, with the tool axis along
 the mount frame's +z. The module authors a small cylinder with collision on
-there, so it shows in Isaac and is part of `GetGeometries` and the kinematics
-(a box behind the frame origin, which is the cup tip).
+there, so it shows in Isaac, and `GetGeometries` and the kinematics serve it as
+a box behind the gripper frame's origin.
+
+That origin is wherever the gripper's Viam `frame` puts it; the module does not
+move it. Set the frame translation to the cup tip, which is `local_position`
+plus `cup_height_m` along the tool z. For a cup mounted at `local_position`
+`[0, 0, 0.05]` with `cup_height_m` `0.02` and no rotation, the frame is
+`"translation": {"x": 0, "y": 0, "z": 70}` (mm) in the parent arm's frame.
+Without it the served box sits `cup_height_m` too far back and motion planning
+puts the tip in the wrong place.
 
 | attribute | default | meaning |
 | --- | --- | --- |
 | `cup_radius_m` | `0.02` | cup radius |
 | `cup_height_m` | `0.02` | cup length from the mount to the tip |
 | `reach_m` | `0.01` | how far past the tip a part's surface may be and still be picked |
-| `max_payload_kg` | none | a part whose prop `mass` is above this is not picked |
+| `max_payload_kg` | none | a part heavier than this is not picked |
 
-`Grab` looks for the nearest dynamic (not `fixed`) prop that the cup's axis
-meets between 2 mm inside the tip and `reach_m` past it, using the prop's
-collider box. If it finds one it welds the prop to the parent link with a
-`UsdPhysics.FixedJoint`, placed so the part does not move, and returns `true`;
-the arm carries the part's mass physically. Otherwise it returns `false`.
-`Open` and `Stop` remove that joint. `IsHoldingSomething` reports whether a
-joint exists, and its `meta.held_prop` names the prop. A world reset drops the
-attachment. `GetCurrentInputs` is `[1]` while holding and `[0]` otherwise.
-The cup only picks props declared in the world's `props`. Mock mode runs the
-same search from the mock arm's fixed end pose and does not move the prop.
+`reach_m` and `max_payload_kg` apply on reconfigure. The cup's size and mount
+are authored into the stage once, so changing them logs a warning and needs a
+module restart; until then `GetGeometries` keeps serving the cup as authored.
+
+`Grab` looks for the free rigid prop that the cup's axis enters nearest the tip:
+the surface where the axis enters the prop's collider box has to be between 2 mm
+inside the tip and `reach_m` past it (a tip buried deep inside a large collider
+does not match). Equal distances go to the lower prop name. Sphere and capsule
+colliders are tested as their bounding boxes. A prop qualifies if it is not
+`fixed`, has a rigid body that is not kinematic, and is within
+`max_payload_kg`. The rigid body is the prop's own prim if it has `RigidBodyAPI`,
+else the single descendant that does; a `usd` prop that is scenery, or whose
+body is ambiguous, is skipped. If a prop qualifies, `Grab` welds that body to
+the parent link with a `UsdPhysics.FixedJoint` (excluded from the articulation,
+as Isaac's surface gripper does), placed so the part does not move, and returns
+`true`; the arm carries the part's mass physically. Otherwise it returns
+`false`.
+
+The payload is checked against the body's `MassAPI` mass in Isaac, or the
+prop's configured `mass` where that is not authored. When `max_payload_kg` is
+set and neither is known, the prop is still picked and `IsHoldingSomething`
+reports `meta.payload_unknown: true`; it is `false` otherwise.
+
+`Open` and `Stop` remove the joint. `IsHoldingSomething` reports whether a
+joint exists (it ignores `sensorless`), `meta.held_prop` names the prop, and
+there are no `jaw_*` keys because the cup is binary. `GetCurrentInputs` is `[1]`
+while holding and `[0]` otherwise, and `policy_metadata` reports
+`gripper_mode: binary`. A world reset, or moving the held prop with
+`set_prop_pose` or `park_props`, releases it first. The cup only picks props
+declared in the world's `props`.
+
+Mock mode runs the same search from the mock arm's fixed end pose and does not
+move the prop. Mock cube props are rigid bodies; a mock `usd` prop is one only
+when it has a `mass` or `rigid_body: true`, and `kinematic: true` excludes it.
 
 ```json
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "suction", "parent_prim": "/World/arm/wrist_3_link", "local_position": [0, 0, 0.05], "local_orientation_rpy_deg": [0, 0, 0], "cup_radius_m": 0.025, "reach_m": 0.01, "max_payload_kg": 2.0}}
