@@ -422,12 +422,15 @@ wrist and accepts an optional local mount pose. `g2` drives the Gripper G2
 inside the `uf850_g2` arm: 95 mm between the pads open, 0 mm closed, with the
 grip point 172 mm past the flange.
 
-The 2F-85's jaws open along the gripper frame's **y** axis; `GetGeometries` serves its jaw box as about 36 x 146 x 153 mm (146 along y). A grasp planner that assumes the opening runs along x (for example a grasp-pose service with `opening_axis: "x"`) closes across the wrong side of a part, so rotate the grasp 90 degrees about the tool z or set the opening axis to y.
-
 ```json
 {"name": "arm", "model": "viam-labs:isaac-sim:arm", "attributes": {"world": "sim-world", "asset": "uf850_g2"}}
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "g2"}}
 ```
+
+`GetGeometries` serves the 2F-85 jaw box as 36 x 146 x 153 mm. With the
+default mounting its longest extent, across the jaws, runs along the gripper
+frame's y axis, so check a grasp planner that assumes the jaws open along x
+against it.
 
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
@@ -478,7 +481,7 @@ on RidgebackFranka) needs no preset: replace `asset` with `joint_names`
 `open_position` and `closed_position` in the joints' native units
 (`position_unit`: `m` default, or `rad`). `drive_stiffness` / `drive_damping`
 (default 2000 / 100) override the USD's finger gains, which can be stiff
-enough to squeeze a held object out (RidgebackFranka ships 1e7 and 1200 N). The defaults can close a two-finger URDF hand on a part yet fail to hold it when the arm lifts: in testing, a 0.3 kg, 60 mm block stayed on the table with the defaults and was carried with `drive_stiffness: 50000` and `drive_damping: 1000`.
+enough to squeeze a held object out (RidgebackFranka ships 1e7 and 1200 N).
 `holding_tolerance` and `tcp_offset_m` are optional. Such a hand serves no
 kinematics: `GetGeometries` returns the links hanging below the arm's
 `end_effector_prim` link (palm, fingers), each as the convex hulls of its
