@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:scale` | `sensor` | A platform scale: weighs the props resting on its platform, with tare. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -585,6 +586,45 @@ the component the prim belongs to, not `world` (rejected).
     "max_range_m": 12,
     "rate_hz": 5
   }
+}
+```
+
+### scale attributes
+
+A platform scale, with the same contract as `viam-labs:mujoco-sim:scale`. `world`
+and `size_m` (`[x, y, z]` meters) are required; `color` (`[r, g, b]`, 0 to 1,
+default `[0.6, 0.6, 0.62]`) and `mock_weight_kg` (what a mock-mode scale reads,
+default 0) are optional. Place it with the standard `frame`, parent `world`: the
+frame is the centre of the platform's **top face**, and the platform is a box of
+`size_m` below it (the frame's orientation tilts it).
+
+`GetReadings` returns `weight_kg` (minus the tare) and `stable` (the weight moved
+less than 5 g over the last 0.3 s). The weight is the normal contact force from
+the dynamic props on the platform, divided by g, filtered with a 0.1 s time
+constant, so a parcel reads stable about a second after it lands.
+`DoCommand {"command": "tare"}` sets the tare to the current weight and returns
+`{"tare_kg": ...}`; a world reset restarts the filter and keeps the tare.
+
+viam-server never asks a sensor for its geometry, so give the frame the
+platform box or the motion planner can't see the scale. When the frame has no
+geometry the module logs the one to paste. The platform is also published to the
+[world state store](#world-state-store), so the 3D scene shows it.
+
+The platform is a kinematic box, so adding a scale (or changing its size, color
+or frame) re-authors it and resets the world, which puts every prop back at its
+spawn pose. The prim stays in the stage after the scale is removed.
+
+```json
+{
+  "name": "scale",
+  "api": "rdk:component:sensor",
+  "model": "viam-labs:isaac-sim:scale",
+  "frame": {
+    "parent": "world",
+    "translation": { "x": 0, "y": 550, "z": 450 },
+    "geometry": { "type": "box", "x": 350, "y": 350, "z": 450, "translation": { "x": 0, "y": 0, "z": -225 } }
+  },
+  "attributes": { "world": "sim-world", "size_m": [0.35, 0.35, 0.45] }
 }
 ```
 
