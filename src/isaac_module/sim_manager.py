@@ -48,6 +48,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .photo_eye import PhotoEyeHandle
     from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
@@ -2502,7 +2503,23 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
-    def _reset_world(self) -> None:
+    def _notify_world_reset(self, user: bool) -> None:
+        """Call ``on_world_reset(user=...)`` on every handle that defines it.
+        One failing hook must not abort the reset or starve the other hooks.
+        SwerveBaseHandle is excluded: its zero-arg on_world_reset is called
+        explicitly before and after world.reset()."""
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, SwerveBaseHandle):
+                continue
+            hook = getattr(handle, "on_world_reset", None)
+            if hook is None:
+                continue
+            try:
+                hook(user=user)
+            except Exception:
+                LOGGER.exception("on_world_reset hook failed for %r", handle)
+
+    def _reset_world(self, user: bool = False) -> None:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
@@ -2523,11 +2540,16 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, IsaacArmHandle):
                 handle.refresh_dofs()
+        self._notify_world_reset(user)
 
     def reset(self) -> None:
+        """The user-facing reset (world ``reset`` DoCommand). Internal resets
+        (component spawns) call ``_reset_world()`` with user=False."""
         self._require_booted()
-        if not self.mock:
-            self.run(self._reset_world)
+        if self.mock:
+            self._notify_world_reset(user=True)
+        else:
+            self.run(lambda: self._reset_world(user=True))
 
     def sim_time_s(self) -> float:
         """Simulator seconds since boot; safe to call from any thread."""
@@ -4273,6 +4295,46 @@ class SimManager:
             def build() -> "RangeSensorHandle":
                 self._require_prim(spec.parent_prim)
                 return IsaacRangeSensorHandle(self, spec, name)
+
+            handle = self.run(build)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    def component_prim(self, name: str) -> Optional[str]:
+        """Prim a component named `name` stands for, to frame a sensor on or
+        to leave out of its beam: a base's root, else the prop or prim_path its
+        attributes name, else a world prop / added usd of that name. None when
+        nothing is known by that name."""
+        entry = self._handles.get(name)
+        if entry is not None:
+            attrs, handle = entry
+            if isinstance(handle, BaseHandle):
+                return attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+            if attrs.get("prop"):
+                return f"/World/{_prim_name(str(attrs['prop']))}"
+            if attrs.get("prim_path"):
+                return str(attrs["prim_path"])
+        if _prim_name(name) in self._prop_specs:
+            return f"/World/{_prim_name(name)}"
+        added = self._added_usd.get(name)
+        return str(added["prim_path"]) if added else None
+
+    def create_photo_eye(self, name: str, attrs: dict[str, Any]) -> "PhotoEyeHandle":
+        from .photo_eye import IsaacPhotoEyeHandle, MockPhotoEyeHandle, PhotoEyeSpec
+
+        self._require_booted()
+        spec = PhotoEyeSpec.from_attrs(attrs)
+        old = self._handles.get(name)
+        if old is not None and hasattr(old[1], "close"):
+            old[1].close()  # reconfigure: drop its physics callback before the new one
+        if self.mock:
+            handle: "PhotoEyeHandle" = MockPhotoEyeHandle(spec)
+        else:
+            def build() -> "PhotoEyeHandle":
+                self._require_prim(spec.beam.parent_prim)
+                eye = IsaacPhotoEyeHandle(self, spec, name)
+                self.world.add_physics_callback(eye.callback_name, eye.on_physics_step)
+                return eye
 
             handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)
