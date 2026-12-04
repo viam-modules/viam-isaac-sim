@@ -650,3 +650,15 @@ def test_closed_loop_attr_must_be_boolean():
         parse_wheeled_attrs({"closed_loop": "yes"})
     assert parse_wheeled_attrs({})["closed_loop"] is None
     assert parse_wheeled_attrs({"closed_loop": False})["closed_loop"] is False
+
+
+def test_goal_finishes_within_tolerance_when_the_last_bit_cannot_move():
+    """A Jackal in Isaac stopped 0.3 deg short of a 90 deg spin and then stalled."""
+    import math
+
+    from isaac_module.wheeled import DiffGoal
+
+    goal = DiffGoal("spin", math.radians(90), math.radians(45))
+    goal.command(0.0, 0.0, 0.0, 0.0)
+    goal.command(0.0, 0.0, math.radians(89.7), 1.0)
+    assert goal.done.is_set() and goal.error is None
