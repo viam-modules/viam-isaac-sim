@@ -643,6 +643,7 @@ through the articulation's velocity targets; a swerve or planar-joint base
 | `planning_geometry` | `"box"` | What `GetGeometries` serves: `"box"`, one box around the robot's collision geometry, found on the stage when the base is built, in the base's frame (x right, y forward, z up, about the chassis link's origin), in mm. Wheels and anything hanging off a movable joint are left out. `"mesh"` is not implemented and is rejected. Swerve and planar-joint bases serve no geometry. |
 | `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); turns the box into the Viam frame. |
 | `chassis_link` | the asset's (`chassis`; `base_link` for `jackal`) | The link under `prim_path` the markers ride on and the wheels and footprint are read from. |
+| `closed_loop` | `true` for a skid-steer, else `false` | Whether `MoveStraight` and `Spin` are closed on the chassis link's world pose. Unset, a base with more than one wheel joint on a side closes them and a one-wheel-a-side base (the Jetbot) stays open loop; `true` / `false` force either. |
 
 `jackal` is the Clearpath Jackal from the Isaac asset server
 (`/Isaac/Robots/Clearpath/Jackal/jackal.usd`): a four-wheel skid-steer, wheels
@@ -654,6 +655,16 @@ smaller and slower than a Husky (0.508 x 0.430 m against 0.990 x 0.571 m), so
 set `max_linear_mps` and `max_angular_rps` for the limits you want. A car-like
 vehicle such as MuJoCo's `car-nav.json`:
 `"kinematics": "ackermann", "min_turning_radius_m": 2.0`.
+
+A skid-steer slips when it turns, so wheel speed alone doesn't give the
+distance or angle commanded (a Jackal open loop moved 345 of 400 mm and turned
+26 of 90 degrees). With `closed_loop`, `MoveStraight` drives at the requested
+speed until the distance travelled along its starting heading reaches the
+target, and `Spin` until the (unwrapped) yaw change does, slowing over the last
+stretch; both then stop, and fail with a stall error if the base makes no
+progress for 3 s or with a timeout error if the sim is paused. `SetVelocity`
+and `SetPower` stay open loop: a skid-steer under-turns there, as MuJoCo notes
+for its Husky in `wheels` drive.
 
 `markers` adds visual-only colored squares (no collision) that ride on the
 base, e.g. fiducials a camera finds to place objects on it. Each is `{name,

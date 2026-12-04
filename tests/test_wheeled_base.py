@@ -28,6 +28,7 @@ from isaac_module.wheeled import (
     parse_wheeled_attrs,
     radius_from_points,
     track_from_joints,
+    wants_closed_loop,
 )
 
 JACKAL_WHEELS = KNOWN_ASSETS["jackal"]["wheels"]
@@ -81,6 +82,7 @@ def test_wheeled_attrs_defaults_and_checks():
         "min_turning_radius_m": None,
         "planning_geometry": "box",
         "forward_axis": "+x",
+        "closed_loop": None,
     }
     cfg = parse_wheeled_attrs(
         {"kinematics": "ackermann", "min_turning_radius_m": 1.5, "forward_axis": "-y"}
@@ -304,6 +306,7 @@ def _fake_sim(prims, joints):
         WheeledRobot=Robot,
         DifferentialController=lambda **kw: made.setdefault("controller", kw),
         get_prim_at_path=lambda path: prims.get(path),
+        SingleXFormPrim=lambda path: SimpleNamespace(path=path),
     )
     manager.world = SimpleNamespace(
         scene=SimpleNamespace(add=lambda r: None), add_physics_callback=lambda n, f: None
@@ -335,6 +338,9 @@ def test_creation_passes_every_wheel_joint_and_the_side_counts(monkeypatch):
     assert handle._sides == (2, 2)
     assert handle.footprint == ((0.5, 0.6, 0.2), (0.0, 0.0, 0.1))
     assert manager._shared_bases[0][2] == ("extra",)
+    assert handle.closed_loop and handle._chassis.path == "/World/j/base_link"
+    jetbot, _made = _fake_sim({"/World/b": object()}, ["left_wheel_joint", "right_wheel_joint"])
+    assert jetbot._create_base_isaac("b", {"asset": "jetbot"}).closed_loop is False
 
 
 def test_stage_failures_fall_back_to_the_presets_numbers(monkeypatch):
@@ -498,3 +504,149 @@ def test_stage_wheels_read_track_and_radius():
     assert radius == pytest.approx(0.098, abs=1e-3)
     with pytest.raises(ValueError, match="nope"):
         stage_wheels(stage.GetPrimAtPath("/r"), "/r/base_link", ["nope"], ["front_right_wheel_joint"], "+x")
+
+
+# --- closed-loop MoveStraight / Spin ---
+
+
+class SlipChassis:
+    """A chassis whose pose follows the commanded velocities, with slip: only
+    `turn` of the commanded yaw rate and `drive` of the linear speed arrive."""
+
+    def __init__(self, handle_ref, drive=0.86, turn=0.3, dt=1 / 60):
+        self.x = self.y = self.yaw = 0.0
+        self.handle_ref, self.drive, self.turn, self.dt = handle_ref, drive, turn, dt
+
+    def get_world_pose(self):
+        h = self.yaw / 2
+        return np.array([self.x, self.y, 0.0]), np.array([math.cos(h), 0.0, 0.0, math.sin(h)])
+
+    def advance(self):
+        lin, ang = self.handle_ref().__dict__["_cmd"]
+        self.x += self.drive * lin * math.cos(self.yaw) * self.dt
+        self.y += self.drive * lin * math.sin(self.yaw) * self.dt
+        self.yaw += self.turn * ang * self.dt
+
+
+def _closed(sides=(2, 2), closed_loop=True, **slip):
+    holder = []
+    chassis = SlipChassis(lambda: holder[0], **slip)
+    robot = SimpleNamespace(apply_wheel_actions=lambda a: None)
+    handle = IsaacBaseHandle(
+        None, robot, FakeController(), 0.1, 0.4, sides,
+        chassis=chassis, closed_loop=closed_loop,
+    )
+    holder.append(handle)
+    return handle, chassis
+
+
+def _run(handle, chassis, kind, target, rate, steps=60 * 120):
+    errors = []
+
+    def go():
+        try:
+            handle.run_goal(kind, target, rate)
+        except Exception as exc:
+            errors.append(exc)
+
+    import threading
+
+    thread = threading.Thread(target=go)
+    thread.start()
+    for _ in range(steps):
+        if not thread.is_alive():
+            break
+        handle._on_physics_step(chassis.dt)
+        chassis.advance()
+        if handle._goal is None and thread.is_alive():
+            thread.join(0.05)
+    thread.join(5)
+    assert not thread.is_alive()
+    return errors
+
+
+@pytest.mark.parametrize("target", [0.4, -0.4])
+def test_closed_loop_straight_lands_on_target_despite_slip(target):
+    handle, chassis = _closed()
+    assert _run(handle, chassis, "straight", target, 0.2) == []
+    assert chassis.x == pytest.approx(target, abs=0.01)
+    assert not handle.is_moving()
+
+
+@pytest.mark.parametrize("degrees", [90.0, -90.0, 270.0])
+def test_closed_loop_spin_lands_on_target_despite_slip(degrees):
+    handle, chassis = _closed()
+    assert _run(handle, chassis, "spin", math.radians(degrees), math.radians(45)) == []
+    assert math.degrees(chassis.yaw) == pytest.approx(degrees, abs=2.0)
+    assert not handle.is_moving()
+
+
+def test_closed_loop_spin_unwraps_yaw_past_pi():
+    handle, chassis = _closed(turn=1.0)
+    chassis.yaw = math.radians(170)
+    assert _run(handle, chassis, "spin", math.radians(40), math.radians(45)) == []
+    assert math.degrees(chassis.yaw) == pytest.approx(210, abs=2.0)
+
+
+def test_closed_loop_stall_raises_a_clear_error():
+    handle, chassis = _closed(drive=0.0)
+    errors = _run(handle, chassis, "straight", 0.4, 0.2)
+    assert len(errors) == 1 and "stalled" in str(errors[0])
+    assert not handle.is_moving()
+
+
+def test_closed_loop_timeout_raises(monkeypatch):
+    monkeypatch.setattr(sim_manager, "SWERVE_GOAL_MIN_WAIT_S", 0.05)
+    monkeypatch.setattr(sim_manager, "SWERVE_GOAL_WAIT_FACTOR", 0.0)
+    handle, _ = _closed()
+    with pytest.raises(TimeoutError, match="didn't finish"):
+        handle.run_goal("straight", 0.4, 0.2)  # no physics steps: a paused sim
+    assert not handle.is_moving()
+
+
+def test_closed_loop_move_is_superseded_by_a_new_command():
+    handle, chassis = _closed()
+    import threading
+
+    errors = []
+    thread = threading.Thread(
+        target=lambda: errors.append(_try(handle.run_goal, "straight", 0.4, 0.2))
+    )
+    thread.start()
+    while handle._goal is None:
+        thread.join(0.01)
+    handle.set_velocity(0.1, 0.0)
+    thread.join(5)
+    assert "superseded" in str(errors[0])
+
+
+def _try(fn, *args):
+    try:
+        fn(*args)
+    except Exception as exc:
+        return exc
+
+
+def test_closed_loop_dispatch_follows_wheels_and_attribute():
+    def base_for(handle):
+        base = IsaacBase("b")
+        base._handle = handle
+        return base
+
+    skid, _ = _closed(sides=(2, 2), closed_loop=wants_closed_loop(None, (2, 2)))
+    jetbot, _ = _closed(sides=(1, 1), closed_loop=wants_closed_loop(None, (1, 1)))
+    assert base_for(skid)._closed_loop() is True
+    assert base_for(jetbot)._closed_loop() is False
+    assert wants_closed_loop(True, (1, 1)) is True
+    assert wants_closed_loop(False, (2, 2)) is False
+    assert base_for(_closed(sides=(2, 2), closed_loop=False)[0])._closed_loop() is False
+    assert base_for(_closed(sides=(1, 1), closed_loop=True)[0])._closed_loop() is True
+    # no run_goal at all (the mock base): open loop
+    assert base_for(MockBaseHandle("m", {}))._closed_loop() is False
+
+
+def test_closed_loop_attr_must_be_boolean():
+    with pytest.raises(ValueError, match="closed_loop"):
+        parse_wheeled_attrs({"closed_loop": "yes"})
+    assert parse_wheeled_attrs({})["closed_loop"] is None
+    assert parse_wheeled_attrs({"closed_loop": False})["closed_loop"] is False

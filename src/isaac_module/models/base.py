@@ -54,6 +54,9 @@ Attributes:
                                  chassis_link (default base_link) and
                                  wheel_drive_damping (N m s/rad, default 10).
                                  linear.x strafes; MoveStraight/Spin are closed loop.
+  closed_loop (bool)           - wheeled: close MoveStraight/Spin on the chassis pose
+                                 (default true for a skid-steer, false for one wheel
+                                 a side).
 """
 
 import asyncio
@@ -142,7 +145,7 @@ class IsaacBase(Base, EasyResource):
         meters = distance / 1000.0
         speed = abs(velocity) / 1000.0
         direction = 1.0 if (meters >= 0) == (velocity >= 0) else -1.0
-        if hasattr(self._h(), "run_goal"):
+        if self._closed_loop():
             return await self._goal("straight", direction * abs(meters), speed)
         duration = abs(meters) / speed
         await self._drive(direction * speed, 0.0, duration)
@@ -156,13 +159,18 @@ class IsaacBase(Base, EasyResource):
         radians = math.radians(angle)
         speed = math.radians(abs(velocity))
         direction = 1.0 if (radians >= 0) == (velocity >= 0) else -1.0
-        if hasattr(self._h(), "run_goal"):
+        if self._closed_loop():
             return await self._goal("spin", direction * abs(radians), speed)
         duration = abs(radians) / speed
         await self._drive(0.0, direction * speed, duration)
 
+    def _closed_loop(self) -> bool:
+        """Swerve always, a differential or skid-steer base when it is set up to."""
+        handle = self._h()
+        return hasattr(handle, "run_goal") and getattr(handle, "closed_loop", True)
+
     async def _goal(self, kind: str, target: float, speed: float) -> None:
-        """Closed loop on the chassis pose (swerve): lands on target or raises."""
+        """Closed loop on the chassis pose (swerve, skid-steer): lands on target or raises."""
         handle = self._h()
         try:
             await asyncio.to_thread(handle.run_goal, kind, target, speed)

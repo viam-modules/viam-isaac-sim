@@ -39,10 +39,12 @@ from .bodies import (
     MovementSensorSpec,
 )
 from .wheeled import (
+    DiffGoal,
     parse_wheel_sides,
     parse_wheeled_attrs,
     stage_footprint,
     stage_wheels,
+    wants_closed_loop,
 )
 from .world_state import (
     MAX_MESH_BYTES,
@@ -4031,8 +4033,22 @@ class SimManager:
             wheel_radius=wheel_radius,
             wheel_base=wheel_base,
         )
+        sides = (len(left), len(right))
+        closed_loop = wants_closed_loop(wheeled["closed_loop"], sides)
+        if closed_loop and not have_chassis:
+            if wheeled["closed_loop"]:
+                raise ValueError(
+                    f"base {name}: closed_loop needs the chassis link's pose; set chassis_link"
+                )
+            LOGGER.warning(
+                "base %s: no chassis link, so MoveStraight and Spin run open loop", name
+            )
+            closed_loop = False
         handle = IsaacBaseHandle(
-            self, robot, controller, wheel_radius, wheel_base, (len(left), len(right))
+            self, robot, controller, wheel_radius, wheel_base, sides,
+            chassis=self._isaac.SingleXFormPrim(chassis_path) if closed_loop else None,
+            forward_axis=wheeled["forward_axis"],
+            closed_loop=closed_loop,
         )
         handle.footprint = footprint
         self.world.add_physics_callback(f"{name}_drive", handle._on_physics_step)
@@ -5991,10 +6007,21 @@ class IsaacBaseHandle(BaseHandle):
         wheel_radius: float,
         wheel_base: float,
         sides: tuple[int, int] = (1, 1),
+        chassis: Any = None,
+        forward_axis: str = "+x",
+        closed_loop: bool = False,
     ) -> None:
+        from .swerve import FORWARD_AXES
+
         self._sim = sim
         self._robot = robot
         self._controller = controller
+        self._chassis = chassis  # the chassis link's xform prim, read for closed-loop moves
+        self._forward = (*FORWARD_AXES[forward_axis], 0.0)
+        self.closed_loop = closed_loop and chassis is not None
+        self._goal: DiffGoal | None = None
+        self._yaw: float | None = None  # unwrapped chassis yaw
+        self._clock = 0.0  # sim seconds, summed over physics steps
         self.wheel_radius = wheel_radius
         self.wheel_base = wheel_base
         self._sides = sides  # joints per side; the robot's wheel_dof_names are left, then right
@@ -6004,9 +6031,11 @@ class IsaacBaseHandle(BaseHandle):
 
     def _on_physics_step(self, step_size: float) -> None:
         # runs on the sim thread every physics step
-        with self._lock:
-            lin, ang = self._cmd
         try:
+            if self._goal is not None:
+                self._step_goal(float(step_size))
+            with self._lock:
+                lin, ang = self._cmd
             action = self._controller.forward(command=[lin, ang])
             if self._sides != (1, 1):
                 left, right = (float(v) for v in action.joint_velocities)
@@ -6015,18 +6044,64 @@ class IsaacBaseHandle(BaseHandle):
         except Exception:
             LOGGER.exception("error driving base")
 
+    def _step_goal(self, step_size: float) -> None:
+        # sim thread: steer the running closed-loop move from the chassis pose
+        from .spatial import quat_rotate
+
+        position, orientation = _pose_floats(self._chassis.get_world_pose())
+        forward = quat_rotate(orientation, self._forward)  # type: ignore[arg-type]
+        yaw = math.atan2(forward[1], forward[0])
+        self._yaw = yaw if self._yaw is None else self._yaw + math.remainder(yaw - self._yaw, math.tau)
+        self._clock += step_size
+        with self._lock:
+            goal = self._goal
+            if goal is None:
+                return
+            self._cmd = goal.command(position[0], position[1], self._yaw, self._clock)
+            if goal.done.is_set():
+                self._goal = None
+
     def set_velocity(
         self, linear_mps: float, angular_rps: float, left_mps: float = 0.0
     ) -> None:
         with self._lock:
+            self._end_goal("move was superseded by a new command")
             self._cmd = (float(linear_mps), float(angular_rps))
 
+    def _end_goal(self, why: str) -> None:
+        if self._goal is not None:
+            self._goal.finish(RuntimeError(why))
+            self._goal = None
+
+    def run_goal(self, kind: str, target: float, rate: float) -> None:
+        """MoveStraight (m) / Spin (rad), closed loop on the chassis pose (a
+        skid-steer slips, so the wheels' own speed under-delivers); blocks until
+        it lands, and raises if it stalls, times out or is stopped or superseded."""
+        if self._chassis is None:
+            raise RuntimeError("closed-loop moves need the chassis link's pose (set chassis_link)")
+        goal = DiffGoal(kind, target, rate)
+        with self._lock:
+            self._end_goal("move was superseded by a new command")
+            self._cmd = (0.0, 0.0)
+            if not goal.done.is_set():
+                self._yaw = None
+                self._goal = goal
+        # wall clock: generous, for a slow sim; a paused one fails the move
+        timeout = SWERVE_GOAL_MIN_WAIT_S + SWERVE_GOAL_WAIT_FACTOR * abs(target / rate)
+        if not goal.done.wait(timeout):
+            self.stop()
+            raise TimeoutError(f"base move didn't finish within {timeout:.0f} s (is the sim paused?)")
+        if goal.error is not None:
+            raise goal.error
+
     def stop(self) -> None:
-        self.set_velocity(0.0, 0.0)
+        with self._lock:
+            self._end_goal("move was stopped")
+            self._cmd = (0.0, 0.0)
 
     def is_moving(self) -> bool:
         with self._lock:
-            return self._cmd != (0.0, 0.0)
+            return self._cmd != (0.0, 0.0) or self._goal is not None
 
 
 class PlanarJointBaseHandle(BaseHandle):

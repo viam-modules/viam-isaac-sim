@@ -102,12 +102,93 @@ def parse_wheeled_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
     forward_axis = attrs.get("forward_axis") or "+x"
     if forward_axis not in FORWARD_AXES:
         raise ValueError(f"forward_axis must be one of {sorted(FORWARD_AXES)}, not {forward_axis!r}")
+    closed_loop = attrs.get("closed_loop")
+    if closed_loop is not None and not isinstance(closed_loop, bool):
+        raise ValueError("closed_loop must be true or false")
     return {
         "kinematics": kinematics,
         "min_turning_radius_m": radius,
         "planning_geometry": geometry,
         "forward_axis": forward_axis,
+        "closed_loop": closed_loop,
     }
+
+
+def wants_closed_loop(closed_loop: bool | None, sides: Sequence[int]) -> bool:
+    """MoveStraight/Spin close on the chassis pose when closed_loop says so, else
+    for a skid-steer (any side with more than one wheel joint), which slips."""
+    if closed_loop is not None:
+        return closed_loop
+    return any(n > 1 for n in sides)
+
+
+GOAL_ACCEL_MPS2 = 0.5  # MoveStraight braking ramp
+GOAL_ANGULAR_ACCEL = 1.0  # Spin braking ramp, rad/s^2
+GOAL_MIN_MPS = 0.02  # the ramp's least speed (or the command, if slower)
+GOAL_MIN_RAD_S = math.radians(2)
+GOAL_PROGRESS_M = 1e-3  # less progress than this (or its angle) counts as none
+GOAL_STALL_S = 3.0
+GOAL_HEADING_GAIN = 2.0  # 1/s: yaw rate per radian off the heading a straight move set off on
+
+
+class DiffGoal:
+    """One closed-loop MoveStraight (metres) or Spin (radians) of a differential
+    or skid-steer base, steered from the chassis pose (x, y and unwrapped yaw,
+    in the world). The sign of target is the direction; rate (m/s or rad/s) the
+    cruise speed, slowed on the way in. Fed once per physics step."""
+
+    def __init__(self, kind: str, target: float, rate: float, stall_s: float = GOAL_STALL_S) -> None:
+        import threading
+
+        if kind not in ("straight", "spin"):
+            raise ValueError(f"unknown goal {kind!r}")
+        self.kind = kind
+        self.target = float(target)
+        self.rate = abs(float(rate))
+        self.stall_s = stall_s
+        self.done = threading.Event()
+        self.error: Exception | None = None
+        self._start: tuple[float, float, float] | None = None
+        self._best = abs(self.target)
+        self._best_t = 0.0
+        if self.target == 0.0:
+            self.done.set()
+
+    def finish(self, error: Exception | None = None) -> None:
+        if not self.done.is_set():
+            self.error = error
+            self.done.set()
+
+    def command(self, x: float, y: float, yaw: float, now: float) -> tuple[float, float]:
+        """(linear m/s, angular rad/s) for the base now; (0, 0) once done."""
+        if self.done.is_set():
+            return 0.0, 0.0
+        if self._start is None:
+            self._start, self._best_t = (x, y, yaw), now
+        x0, y0, yaw0 = self._start
+        spin = self.kind == "spin"
+        sign = math.copysign(1.0, self.target)
+        progress = yaw - yaw0 if spin else (x - x0) * math.cos(yaw0) + (y - y0) * math.sin(yaw0)
+        remaining = abs(self.target) - progress * sign
+        if remaining <= 0.0:
+            self.finish()
+            return 0.0, 0.0
+        if remaining < self._best - (math.radians(0.1) if spin else GOAL_PROGRESS_M):
+            self._best, self._best_t = remaining, now
+        elif now - self._best_t >= self.stall_s:
+            done = math.degrees(progress) if spin else 1000 * progress
+            wanted = math.degrees(self.target) if spin else 1000 * self.target
+            self.finish(RuntimeError(
+                f"base stalled: moved {done:.0f} of {wanted:.0f} {'deg' if spin else 'mm'}, "
+                f"then made no progress for {self.stall_s:g} s (blocked?)"
+            ))
+            return 0.0, 0.0
+        accel = GOAL_ANGULAR_ACCEL if spin else GOAL_ACCEL_MPS2
+        least = min(self.rate, max(0.1 * self.rate, GOAL_MIN_RAD_S if spin else GOAL_MIN_MPS))
+        speed = sign * max(least, min(self.rate, math.sqrt(2 * accel * remaining)))
+        if spin:
+            return 0.0, speed
+        return speed, GOAL_HEADING_GAIN * math.remainder(yaw0 - yaw, math.tau)
 
 
 def ackermann_clamp(linear: float, yaw_rate: float, radius: float) -> float:
