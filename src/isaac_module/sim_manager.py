@@ -48,6 +48,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
 LOGGER = getLogger("viam-isaac-sim")
@@ -4235,6 +4236,22 @@ class SimManager:
                 self._handles[name] = (dict(attrs), handle)
                 return handle
         handle = MovementSensorHandle(body, spec)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
+        from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec
+
+        self._require_booted()
+        spec = RangeSpec.from_attrs(attrs)
+        if self.mock:
+            handle: "RangeSensorHandle" = MockRangeSensorHandle(spec)
+        else:
+            def build() -> "RangeSensorHandle":
+                self._require_prim(spec.parent_prim)
+                return IsaacRangeSensorHandle(self, spec)
+
+            handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)
         return handle
 
