@@ -3459,6 +3459,10 @@ class SimManager:
             stage.GetPrimAtPath(gripper_path).GetRelationship(
                 robot_schema.Relations.ATTACHMENT_POINTS.name
             ).SetTargets([Sdf.Path(joint_path)])
+            # The extension registers SurfaceGripper prims when the simulation
+            # starts; one authored while playing reads "Gripper not found"
+            # (seen on Isaac 5.0) until a reset re-plays the stage.
+            self._reset_world()
             view = _new_gripper_view(GripperView, gripper_path)
         except Exception:
             for path in (gripper_path, joint_path):
