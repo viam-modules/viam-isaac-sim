@@ -125,12 +125,12 @@ def wants_closed_loop(closed_loop: bool | None, sides: Sequence[int]) -> bool:
 GOAL_ACCEL_MPS2 = 0.5  # MoveStraight braking ramp
 GOAL_ANGULAR_ACCEL = 1.0  # Spin braking ramp, rad/s^2
 GOAL_MIN_MPS = 0.02  # the ramp's least speed (or the command, if slower)
-GOAL_MIN_RAD_S = math.radians(2)
+GOAL_MIN_RAD_S = math.radians(8)  # slower and a skid-steer's wheels slip without turning it (Jackal)
 GOAL_PROGRESS_M = 1e-3  # less progress than this (or its angle) counts as none
 GOAL_STALL_S = 3.0
 # close enough to finish: at its creep speed a slipping skid-steer can't make the
 # last few tenths of a degree (seen in Isaac: a Jackal stopped 0.3 deg short of 90)
-GOAL_DONE_RAD = math.radians(0.5)
+GOAL_DONE_RAD = math.radians(1.0)
 GOAL_DONE_M = 0.003
 GOAL_HEADING_GAIN = 2.0  # 1/s: yaw rate per radian off the heading a straight move set off on
 
