@@ -6263,13 +6263,39 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         )
 
     # -- reading the extension -----------------------------------------------
+    @property
+    def _gripper_path(self) -> str:
+        return f"{self._cup}/SurfaceGripper"
+
+    def _interface(self) -> Any:
+        """The extension's C++ interface. Isaac 5.0's GripperView lacks some of
+        5.1's view methods (get_gripped_objects), so reads and commands fall
+        back to the per-path interface calls both versions have."""
+        iface = getattr(self, "_iface", None)
+        if iface is None:
+            import isaacsim.robot.surface_gripper._surface_gripper as surface_gripper
+
+            iface = self._iface = surface_gripper.acquire_surface_gripper_interface()
+        return iface
+
     def _status(self) -> str:
-        return _surface_gripper_status_name(self._view.get_surface_gripper_status()[0])
+        if hasattr(self._view, "get_surface_gripper_status"):
+            return _surface_gripper_status_name(self._view.get_surface_gripper_status()[0])
+        return _surface_gripper_status_name(self._interface().get_gripper_status(self._gripper_path))
 
     def _gripped_bodies(self) -> list[str]:
-        gripped = self._view.get_gripped_objects()
-        first = gripped[0] if len(gripped) else []
+        if hasattr(self._view, "get_gripped_objects"):
+            gripped = self._view.get_gripped_objects()
+            first = gripped[0] if len(gripped) else []
+        else:
+            first = self._interface().get_gripped_objects(self._gripper_path)
         return [str(first)] if isinstance(first, str) else [str(p) for p in first]
+
+    def _action(self, value: float) -> None:
+        if hasattr(self._view, "apply_gripper_action"):
+            self._view.apply_gripper_action([value])
+        else:
+            self._interface().set_gripper_action(self._gripper_path, value)
 
     def _prop_of(self, body: str) -> str | None:
         for prop in self._sim._prop_specs:
@@ -6324,7 +6350,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         return stepped or time.monotonic() - wall_s > 1.0
 
     def _open_native(self) -> None:
-        self._view.apply_gripper_action([-1.0])
+        self._action(-1.0)
         self._pending = None
         self._held = None
         self._checked = None
@@ -6341,7 +6367,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
             except Exception:
                 sim_s = 0.0
             self._pending = (sim_s, time.monotonic())
-            self._view.apply_gripper_action([1.0])
+            self._action(1.0)
 
     def release_prop(self, prop: str) -> None:
         self._exec(lambda: self._release_prop(prop))
