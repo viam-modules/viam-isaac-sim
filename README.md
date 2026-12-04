@@ -408,6 +408,53 @@ and serves none. Stage units are converted to meters (`metersPerUnit`).
   "planning_geometry": "mesh", "visual_models": true }
 ```
 
+#### Mounting an arm on another robot
+
+`mount_prim` mounts a known `asset` (or a `usd_path`) on a link of a robot
+another arm component already spawned, such as a UR5e on a rail's carriage,
+without one URDF holding both robots. The module
+references the asset under the mount robot's prim (`/World/rail/<arm name>`),
+removes its own articulation root, and fixes the mount link to the asset's root
+link (the link its first joint hangs off, or `base_link`), the way a gripper
+joins an arm. The asset's joints then appear in the mount robot's articulation
+and this arm drives them with the asset's `joint_names`; `initial_joint_positions_deg`
+and the known asset's kinematics and `base_yaw_offset_deg` keep working.
+`mount_position` (meters) and `mount_orientation_rpy_deg` place the arm's base in the
+mount link's USD axes. Make the mount robot's component the arm's Viam frame
+parent, so motion plans the combined chain. The frame must equal the mount
+pose relative to the mount robot's end frame, in millimeters and the frame's
+own orientation: the simulator places the arm from `mount_position` and
+`mount_orientation_rpy_deg`, motion plans from the frame, and nothing makes them
+agree. The module logs a warning naming both when they differ. For a mount robot
+loaded from a known asset (one with a `base_yaw_offset_deg`, or a tool or wrist
+link whose axes differ from the end frame), the end frame is not the USD link's
+axes, so the frame is not simply `mount_position` and the warning is a prompt to
+check, not always an error. `position`, `orientation` and `prim_path` are not used.
+Each joint name of the mounted asset (and of a gripper on it) must be new to the
+mount robot's articulation, so one rail takes one UR5e, not two; a duplicate is
+rejected with an error. A wheeled base (`viam-labs:isaac-sim:base`) can't be a mount
+robot yet: in Isaac the mounted arm's joints disturbed the base's spawn pose and
+wheel drive, so the module rejects it with an error.
+
+```json
+[
+  { "name": "rail", "api": "rdk:component:arm", "model": "viam-labs:isaac-sim:arm",
+    "attributes": { "world": "sim-world", "usd_path": "/path/to/rail.urdf",
+                    "joint_names": ["rail_joint"], "prim_path": "/World/rail",
+                    "end_effector_prim": "/World/rail/carriage" },
+    "frame": { "parent": "world" } },
+  { "name": "ur", "api": "rdk:component:arm", "model": "viam-labs:isaac-sim:arm",
+    "attributes": { "world": "sim-world", "asset": "ur5e",
+                    "mount_prim": "/World/rail/carriage",
+                    "mount_position": [0, 0, 0.05] },
+    "frame": { "parent": "rail", "translation": { "x": 0, "y": 0, "z": 50 } } }
+]
+```
+
+The mount robot is spawned first (the frame parent becomes a dependency). The
+mount link must be a rigid body of that robot's articulation; renaming the
+mounted arm needs a module restart (the module refuses a renamed arm until then).
+
 For timestamped controllers, arm `DoCommand` accepts
 `{"command":"set_joint_targets_radians","values":[q0,...,qN]}`. It validates
 one finite radians target per arm joint, latches them, and returns immediately without waiting
