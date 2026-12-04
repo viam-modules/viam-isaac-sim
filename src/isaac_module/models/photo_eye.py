@@ -32,7 +32,7 @@ from viam.utils import SensorReading, ValueTypes
 
 from .. import FAMILY, NAMESPACE
 from ..photo_eye import PhotoEyeHandle, PhotoEyeSpec
-from ..sim_manager import SimManager
+from ..sim_manager import ArmHandle, SimManager
 from .utils import (
     apply_range_sensor_frame_to_attrs,
     frame_parent,
@@ -80,6 +80,7 @@ class IsaacPhotoEye(Sensor, EasyResource):
         attrs = get_attrs(config)
         attrs.pop("parent_prim", None)
         attrs.pop("parent_prim_rpy_deg", None)
+        attrs.pop("exclude_mount", None)  # decided by the frame parent, not configurable
         if frame_parent(config) is None:
             position, quat = frame_pose(config)
             attrs["parent_prim"] = WORLD_PRIM
@@ -89,9 +90,27 @@ class IsaacPhotoEye(Sensor, EasyResource):
             if quat is not None:
                 attrs["local_orientation_wxyz"] = list(quat)
             return attrs
-        return apply_range_sensor_frame_to_attrs(
-            config, attrs, manager.base_mount_prim, manager.component_prim
-        )
+        parent = frame_parent(config)
+        entry = manager._handles.get(parent)
+        if entry is not None and isinstance(entry[1], ArmHandle):
+            raise ValueError(
+                f'{config.name}: frame parent "{parent}" is an arm; the eye would '
+                "mount on the arm's root prim while Viam places the frame on its end "
+                'effector. Use frame.parent "world", a prop or obstacle component '
+                "(with `prop` or `prim_path`), or a base"
+            )
+        try:
+            return apply_range_sensor_frame_to_attrs(
+                config, attrs, manager.base_mount_prim, manager.component_prim
+            )
+        except ValueError as e:
+            if "is not a configured base" not in str(e):
+                raise
+            raise ValueError(
+                f'{config.name}: frame parent "{parent}" is not a prim the eye can '
+                'mount on. Set frame.parent to "world", to a prop/obstacle component '
+                "that names its prim with `prop` or `prim_path`, or to a base"
+            ) from None
 
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]

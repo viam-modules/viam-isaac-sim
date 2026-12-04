@@ -14,6 +14,8 @@ from .range_sensor import IsaacRangeSensorHandle, RangeSpec, _finite
 
 LOGGER = logging.getLogger(__name__)
 
+MAX_CONSECUTIVE_FAILURES = 30
+
 
 @dataclass(frozen=True)
 class PhotoEyeSpec:
@@ -71,13 +73,15 @@ class BeamState:
         with self._lock:
             self._count = 0
 
-    def reset_all(self) -> None:
+    def clear_beam(self, zero_count: bool) -> None:
         """A world reset: the scene went back to its start, so forget the
-        beam's state too (a parcel still in the beam counts again)."""
+        beam's state (a parcel still in the beam counts again). The count is
+        zeroed only when `zero_count` (the user asked for the reset)."""
         with self._lock:
             self._blocked = False
             self._distance = self.range_m
-            self._count = 0
+            if zero_count:
+                self._count = 0
 
     def force(self, blocked: bool) -> None:
         """Set the state without counting (mock configuration)."""
@@ -99,8 +103,10 @@ class PhotoEyeHandle:
     def reset_count(self) -> None:
         self.state.reset_count()
 
-    def on_world_reset(self) -> None:
-        self.state.reset_all()
+    def on_world_reset(self, user: bool = False) -> None:
+        """Always forget the beam's state; zero the count only on a user reset
+        (an internal reset, e.g. another component spawning, must not)."""
+        self.state.clear_beam(zero_count=user)
 
     def close(self) -> None:
         pass
@@ -126,25 +132,57 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
         self.eye = spec  # self.spec is the beam's RangeSpec
         self.state = BeamState(spec.range_m)
         self.callback_name = f"photo_eye_{name}"
-        self._warned = False
+        self._closed = False
+        self._failures = 0
+        self._last_error = ""
+        # A world-framed eye has a fixed origin and direction: no prim is read.
+        self._world_framed = spec.beam.parent_prim.rstrip("/") == "/World" and not spec.exclude_mount
 
     def _compute_links(self) -> frozenset[str]:
         if not self.eye.exclude_mount:
             return frozenset()
         return super()._compute_links()
 
+    def _mount_pose(self) -> tuple[Any, Any]:
+        if self._world_framed:
+            return (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)  # /World is the identity; no prim access
+        # A fresh wrapper each step with reset_xform_properties=False: no xform
+        # op is rewritten on the (possibly physics-driven) mount. UNVERIFIED in
+        # Isaac: needs the reload test that the pose tracks a moving mount.
+        return self._sim._isaac.SingleXFormPrim(
+            self.spec.parent_prim, reset_xform_properties=False
+        ).get_world_pose()
+
+    def readings(self) -> dict[str, Any]:
+        if self._failures >= MAX_CONSECUTIVE_FAILURES:
+            raise RuntimeError(
+                f"photo eye {self.name}: the beam cast failed on the last "
+                f"{self._failures} physics steps ({self._last_error}); readings are stale"
+            )
+        return self.state.readings()
+
+    def on_world_reset(self, user: bool = False) -> None:
+        self._links = None  # the cached own-link set is stale after a reset
+        super().on_world_reset(user)
+
     def on_physics_step(self, _dt: float = 0.0) -> None:
         """Every physics step, on the sim thread: one ray, one edge check."""
+        if self._closed:  # a stale subscription Isaac re-added on play
+            return
         try:
             hit = self._make_cast()((1.0, 0.0, 0.0))
-        except Exception:
-            if not self._warned:
+        except Exception as e:
+            self._failures += 1
+            self._last_error = f"{type(e).__name__}: {e}"
+            if self._failures == 1:
                 LOGGER.exception("photo eye %s: beam cast failed", self.name)
-                self._warned = True
             return
+        self._failures = 0
         self.state.update(hit)
 
     def close(self) -> None:
+        self._closed = True  # Isaac keeps _physics_functions across a stop; a re-subscribed step does nothing
+
         def remove() -> None:
             try:
                 self._sim.world.remove_physics_callback(self.callback_name)

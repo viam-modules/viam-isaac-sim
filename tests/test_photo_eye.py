@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from viam.proto.app.robot import ComponentConfig
@@ -139,8 +140,10 @@ class FakeWorld:
 
 
 class FakeXform:
+    made: ClassVar[list] = []
+
     def __init__(self, path, reset_xform_properties=True):
-        pass
+        FakeXform.made.append((path, reset_xform_properties))
 
     def get_world_pose(self):
         return (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)
@@ -242,7 +245,7 @@ def test_belt_parent_mounts_on_its_prim_and_excludes_subtree(monkeypatch):
     assert attrs["parent_prim"] == "/World/belt"
     assert attrs["local_position"] == pytest.approx([-0.25, 0.0, 0.03])
     assert attrs.get("exclude_mount", True) is True
-    with pytest.raises(ValueError, match="parent_prim"):
+    with pytest.raises(ValueError, match="mystery"):
         IsaacPhotoEye.beam_attrs(config(parent="mystery"), m)
 
 
@@ -282,5 +285,102 @@ def test_world_reset_hook_zeroes_isaac_handle(monkeypatch):
     query.hits = [hit(0.2)]
     m.world.step()
     assert h.readings()["count"] == 1
-    m._notify_world_reset()
+    m._notify_world_reset(user=True)
     assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 0}
+
+
+def test_internal_reset_keeps_count_but_clears_beam_and_links(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+    query.hits = [hit(0.2)]
+    m.world.step()
+    h.own_links()
+    assert h._links is not None
+    m._notify_world_reset(user=False)  # e.g. another component spawning
+    assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 1}
+    assert h._links is None
+    m._notify_world_reset(user=True)
+    assert h.readings()["count"] == 0
+
+
+def test_user_reset_vs_internal_reset_through_manager(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    m.world.reset = lambda: None
+    h = m.create_photo_eye("eye", isaac_attrs())
+    query.hits = [hit(0.2)]
+    m.world.step()
+    m._reset_world()
+    assert h.readings()["count"] == 1
+    m._reset_world(user=True)
+    assert h.readings()["count"] == 0
+
+
+def test_world_framed_eye_reads_no_prim_per_step(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    attrs = IsaacPhotoEye.beam_attrs(config(), m)
+    attrs["local_position"] = [1.0, 2.0, 3.0]
+    m.create_photo_eye("eye", attrs)
+    FakeXform.made.clear()
+    for _ in range(5):
+        m.world.step()
+    assert FakeXform.made == []
+    assert query.calls[0][0] == pytest.approx([1.0, 2.0, 3.0])
+
+
+def test_component_framed_eye_reads_pose_without_rewriting_xform(monkeypatch):
+    m, _ = isaac_manager(monkeypatch, [])
+    m.create_photo_eye("eye", isaac_attrs())
+    FakeXform.made.clear()
+    m.world.step()
+    m.world.step()
+    assert FakeXform.made == [("/World/belt", False)] * 2
+
+
+def test_failed_casts_are_counted_and_raise_after_the_limit(monkeypatch):
+    from isaac_module.photo_eye import MAX_CONSECUTIVE_FAILURES
+
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+
+    real = query.raycast_all
+
+    def boom(*a):
+        raise RuntimeError("no scene")
+
+    query.raycast_all = boom
+    for _ in range(MAX_CONSECUTIVE_FAILURES - 1):
+        m.world.step()
+    h.readings()  # still under the limit
+    m.world.step()
+    with pytest.raises(RuntimeError, match="no scene"):
+        h.readings()
+    query.raycast_all = real
+    query.hits = []
+    m.world.step()  # recovers on the first success
+    assert h.readings()["blocked"] is False
+
+
+def test_arm_frame_parent_rejected(monkeypatch):
+    from isaac_module.sim_manager import MockArmHandle
+
+    m, _ = isaac_manager(monkeypatch, [])
+    m._handles["arm"] = ({"prim_path": "/World/ur"}, MockArmHandle.__new__(MockArmHandle))
+    with pytest.raises(ValueError, match="is an arm"):
+        IsaacPhotoEye.beam_attrs(config(parent="arm"), m)
+
+
+def test_unresolvable_parent_error_does_not_mention_parent_prim(monkeypatch):
+    m, _ = isaac_manager(monkeypatch, [])
+    with pytest.raises(ValueError) as e:
+        IsaacPhotoEye.beam_attrs(config(parent="mystery"), m)
+    assert "parent_prim" not in str(e.value) and "world" in str(e.value)
+
+
+def test_closed_handle_ignores_a_stale_subscription(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+    m.run = lambda fn, timeout=30.0: fn()
+    h.close()
+    query.hits = [hit(0.2)]
+    h.on_physics_step()  # Isaac re-subscribed the stale function on play
+    assert h.readings()["count"] == 0 and query.calls == []

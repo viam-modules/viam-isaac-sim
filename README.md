@@ -667,7 +667,6 @@ raycast.
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `world` | string | Yes | | The world component's name. |
-| `frame` | frame | No | | Beam origin and direction (+X), relative to `frame.parent`. |
 | `range_m` | float | No | `2` | Beam length, finite and above 0. |
 | `mock_blocked` | bool | No | `false` | Mock mode only: the beam starts blocked (not counted). |
 
@@ -707,6 +706,15 @@ are not in the way:
 ```
 
 Here `belt` is a component whose `prop` (or `prim_path`) is the conveyor's prim.
+An arm cannot be the frame parent (the beam would mount on the arm's root while
+Viam places the frame on its end effector).
+
+This module has no conveyor belt component yet, so the MuJoCo parcel-sort
+config's `frame.parent: "belt"` is not available. Until it has one, use the
+world-framed equivalent: `frame.parent: "world"` with the beam's pose in world
+coordinates (translation in mm, any orientation, e.g. `ov_degrees` yaw 90 to
+point +X across the belt). A world-framed eye excludes nothing, so it sees the
+belt's own rails if the beam crosses them; keep the beam above them.
 
 ### Policy execution
 

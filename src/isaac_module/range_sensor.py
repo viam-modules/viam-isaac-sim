@@ -284,15 +284,19 @@ class IsaacRangeSensorHandle(RangeSensorHandle):
             )
         return measure(self.spec, self._make_cast())
 
+    def _mount_pose(self) -> tuple[Any, Any]:
+        """World (position, wxyz quaternion) of the mount prim, on the sim thread."""
+        # A fresh wrapper each read: one cached with reset_xform_properties=False
+        # kept returning the spawn pose for a physics-driven chassis in Isaac 5.0
+        # (the rays never moved with the rover); the per-read wrapper tracks it.
+        return self._sim._isaac.SingleXFormPrim(self.spec.parent_prim).get_world_pose()
+
     def _make_cast(self) -> Cast:
         """A single-ray caster from the mount's pose right now (sim thread):
         distance along a unit ray in the sensor frame to the nearest hit
         outside the sensor's own robot, or None."""
         spec = self.spec
-        # A fresh wrapper each read: one cached with reset_xform_properties=False
-        # kept returning the spawn pose for a physics-driven chassis in Isaac 5.0
-        # (the rays never moved with the rover); the per-read wrapper tracks it.
-        pos, quat = self._sim._isaac.SingleXFormPrim(spec.parent_prim).get_world_pose()
+        pos, quat = self._mount_pose()
         pos = tuple(float(v) for v in pos)
         quat = tuple(float(v) for v in quat)
         # sensor frame -> world: parent pose composed with the local offset
