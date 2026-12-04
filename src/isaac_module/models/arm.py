@@ -66,9 +66,13 @@ Attributes:
                                      for prismatic): one positive number for every
                                      joint of this arm, or a list in joint_names
                                      order. Applied to this arm's joints only, in
-                                     USD (survives world resets) and live. Known UR
-                                     assets default to 20000 (see README).
-  drive_damping (float | [float])  - same shape, N m s/rad; UR default 300
+                                     USD (survives world resets) and live;
+                                     changeable on reconfigure. Damping may be 0,
+                                     stiffness must be > 0. ur5e keeps its
+                                     authored stiffness (see README).
+  drive_damping (float | [float])  - same shape, N m s/rad; ur5e defaults to
+                                     {pan,lift,elbow: 2000, wrist_1,2: 800,
+                                     wrist_3: 200} by joint name; null disables
   initial_joint_positions_deg ([float]) - joint positions the arm spawns at
                                      and returns to on world reset, in the
                                      asset's joint order (default all zero;
@@ -286,7 +290,10 @@ class IsaacArm(Arm, EasyResource):
         ).get("joint_names")
         for key in ("drive_stiffness", "drive_damping"):
             try:
-                parse_drive_gain(attrs.get(key), key, len(names) if names else None)
+                parse_drive_gain(
+                    attrs.get(key), key, len(names) if names else None,
+                    allow_zero=key == "drive_damping",
+                )
             except ValueError as exc:
                 raise ValueError(f"{config.name}: {exc}") from exc
         if attrs.get("planning_geometry", "shapes") not in ("shapes", "mesh"):

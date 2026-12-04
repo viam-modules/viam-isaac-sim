@@ -295,13 +295,19 @@ joint-space segment, with the fastest joint running at the limit. It is also
 the velocity limit reported to trajectory parameterizers. Streamed trajectories
 follow their own timestamps. Gripper joints on an integrated articulation are
 unchanged. `drive_stiffness` (N m/rad) and `drive_damping` (N m s/rad) set the
-joint drives: one positive number for every joint of this arm, or a list in
-`joint_names` order. They apply to this arm's joints only (arms can share an
+joint drives: one positive number for every joint of this arm (damping may be
+0; stiffness must be above 0), or a list in `joint_names` order. The values are
+torque gains for force drives and are scaled by joint inertia for acceleration
+drives; `dynamics_metadata` reports each joint's `drive_type` (`force` or
+`acceleration`). Both can be changed by reconfiguring the arm: the new values
+are written to USD and applied live (removing an attribute does not restore
+the authored value until the module restarts). They apply to this arm's joints only (arms can share an
 articulation), are written to USD so a world reset keeps them, and are
 reapplied to the live controller after every reset; `dynamics_metadata`
 reports the values in effect. **UR5e default changed:** `ur5e` now defaults to
-`drive_damping` `[2000, 2000, 2000, 800, 800, 200]` and keeps its authored
-stiffness. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
+`drive_damping` `[2000, 2000, 2000, 800, 800, 200]` (keyed by joint name, so a
+`joint_names` subset or reorder still gets each joint's own value) and keeps its
+authored stiffness. Set `"drive_damping": null` to disable that default. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
 0.25]` against stiffness up to 5e5, so joints ring and moves report "did not
 converge ... stuck joints" even at 30 deg/s. Measured with a Robotiq 2F-85 in the
 simulation sandbox, this damping passed a rail + UR5e machine-tending cell twice (4 of

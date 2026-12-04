@@ -109,16 +109,24 @@ def _visual_material_properties(name: Any) -> dict[str, Any]:
     return VISUAL_MATERIAL_PRESETS[name]
 
 
-# The UR USDs author drives ~4 orders underdamped (damping 0.25..234 against
-# stiffness 5e5), so a joint rings and reads as stuck or colliding. These
-# absolute gains held 0.10 deg with the shoulder at 31-37 N m. Arm attributes
-# drive_stiffness/drive_damping override them.
+# The UR5e defaults to the damping below and keeps its authored stiffness; arm
+# attributes drive_stiffness/drive_damping override it ("drive_damping": null
+# drops the default).
 # Isaac's UR5e asset authors stiff drives (~5e5) with damping [21.7, 23.6, 234.5,
 # 90.4, 3.5, 0.25]: far underdamped, so joints ring and a move "fails to converge"
 # (seen in the sandbox on every rail-tending run). Measured on a UR5e + Robotiq
 # 2F-85: the authored stiffness with this damping passed rail-tending 4/4 and
 # depalletize 12/12. A softer stiffness (2e4) sagged 0.9 deg on the wrist.
-_UR5E_DRIVE_DAMPING: list[float] = [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]
+# Keyed by joint name, so a joint_names subset or reorder still gets the right
+# value per joint; joints absent from the map keep their authored damping.
+_UR5E_DRIVE_DAMPING: dict[str, float] = {
+    "shoulder_pan_joint": 2000.0,
+    "shoulder_lift_joint": 2000.0,
+    "elbow_joint": 2000.0,
+    "wrist_1_joint": 800.0,
+    "wrist_2_joint": 800.0,
+    "wrist_3_joint": 200.0,
+}
 
 # Isaac's UR USDs reach +X at zero joints; ur5e.json and ur20.json reach -X,
 # so those assets spawn turned to match (ur3e.json already matches its USD).
@@ -761,11 +769,11 @@ def _velocity_drives(
 
 
 def parse_drive_gain(
-    raw: Any, name: str, count: int | None = None
+    raw: Any, name: str, count: int | None = None, allow_zero: bool = False
 ) -> float | list[float] | None:
     """Validate an arm drive_stiffness/drive_damping attribute: a positive finite
-    number (every joint) or a list of them (one per joint, `count` long when
-    known). Returns None when unset."""
+    number (every joint; damping may also be 0) or a list of them (one per
+    joint, `count` long when known). Returns None when unset."""
     if raw is None:
         return None
 
@@ -773,8 +781,11 @@ def parse_drive_gain(
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{name} must be a number or a list of numbers")
         number = float(value)
-        if not math.isfinite(number) or number <= 0.0:
-            raise ValueError(f"{name} must be finite and positive")
+        if not math.isfinite(number) or number < 0.0 or (number == 0.0 and not allow_zero):
+            raise ValueError(
+                f"{name} must be finite and "
+                + ("non-negative" if allow_zero else "positive")
+            )
         return number
 
     if isinstance(raw, (list, tuple)):
@@ -790,10 +801,22 @@ def parse_drive_gain(
 
 
 def expand_drive_gain(
-    raw: Any, name: str, count: int
-) -> list[float] | None:
-    """parse_drive_gain, with a scalar repeated to one value per joint."""
-    value = parse_drive_gain(raw, name, count)
+    raw: Any, name: str, count: int, joint_names: Sequence[str] | None = None
+) -> list[float | None] | None:
+    """parse_drive_gain, with a scalar repeated to one value per joint. A
+    {joint_name: value} default is expanded against `joint_names`; joints it
+    does not name are None (keep their authored value)."""
+    allow_zero = name == "drive_damping"
+    if isinstance(raw, dict):
+        names = list(joint_names or ())
+        values = [raw.get(joint) for joint in names]
+        if all(v is None for v in values):
+            return None
+        return [
+            None if v is None else parse_drive_gain(v, name, None, allow_zero)
+            for v in values
+        ]
+    value = parse_drive_gain(raw, name, count, allow_zero)
     if value is None:
         return None
     return list(value) if isinstance(value, list) else [value] * count
@@ -830,6 +853,8 @@ def _author_arm_drive_gains(
             continue
         found.add(name)
         kp, kd = gains[name]
+        if kp is None and kd is None:
+            continue
         drive = UsdPhysics.DriveAPI.Apply(prim, kind)
         if kp is not None:
             drive.CreateStiffnessAttr().Set(kp * scale)
@@ -856,9 +881,9 @@ def _set_dof_gains(
     kds = np.array(kds, dtype=float).copy()
     flat_kp, flat_kd = kps.reshape(-1), kds.reshape(-1)
     for i, index in enumerate(indices):
-        if stiffness is not None:
+        if stiffness is not None and stiffness[i] is not None:
             flat_kp[index] = stiffness[i]
-        if damping is not None:
+        if damping is not None and damping[i] is not None:
             flat_kd[index] = damping[i]
     return kps, kds
 
@@ -888,6 +913,29 @@ def _usd_drive_gains(root_prim: Any, names: set[str]) -> dict[str, tuple[float, 
             damping = drive.GetDampingAttr().Get() or 0.0
             gains[prim.GetName()] = (stiffness * scale, damping * scale)
     return gains
+
+
+def _usd_drive_types(root_prim: Any, names: Sequence[str]) -> dict[str, str]:
+    """USD drive type ("force" or "acceleration") of the named joints under
+    `root_prim`. Acceleration drives scale their gains by the joint's inertia."""
+    from pxr import Usd, UsdPhysics
+
+    wanted = set(names)
+    types: dict[str, str] = {}
+    for prim in Usd.PrimRange(root_prim):
+        if prim.GetName() not in wanted:
+            continue
+        if prim.IsA(UsdPhysics.RevoluteJoint):
+            kind = "angular"
+        elif prim.IsA(UsdPhysics.PrismaticJoint):
+            kind = "linear"
+        else:
+            continue
+        drive = UsdPhysics.DriveAPI(prim, kind)
+        if drive:
+            value = drive.GetTypeAttr().Get()
+            types[prim.GetName()] = str(value) if value else "force"
+    return types
 
 
 def _pose_floats(pose: Any) -> tuple[tuple[float, ...], tuple[float, ...]]:
@@ -2635,6 +2683,8 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, IsaacArmHandle):
                 handle.refresh_dofs()
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, IsaacArmHandle):
                 handle.apply_drive_gains()
 
     def reset(self) -> None:
@@ -3081,6 +3131,9 @@ class SimManager:
         {"world", "move_timeout_sec", "max_linear_mps", "max_angular_rps"}
     )
 
+    # arm gains are applied live by create_arm (see _update_arm_gains)
+    _ARM_RUNTIME_KEYS = frozenset({"drive_stiffness", "drive_damping"})
+
     _CAMERA_MUTABLE_KEYS = frozenset(
         {
             "position",
@@ -3102,9 +3155,10 @@ class SimManager:
     ) -> Any:
         if name in self._handles:
             old_attrs, handle = self._handles[name]
-            strip = lambda a: {
-                k: v for k, v in a.items() if k not in self._RUNTIME_KEYS
-            }
+            runtime = self._RUNTIME_KEYS | (
+                self._ARM_RUNTIME_KEYS if kind == "arm" else frozenset()
+            )
+            strip = lambda a: {k: v for k, v in a.items() if k not in runtime}
             if strip(old_attrs) != strip(attrs):
                 LOGGER.warning(
                     "%s %r: spawn config changed but the prim is already in the "
@@ -3182,7 +3236,39 @@ class SimManager:
             factory = lambda: self._spawn(
                 attrs, lambda: self._create_arm_isaac(name, attrs)
             )
-        return self._cached_handle("arm", name, attrs, factory)
+        cached = name in self._handles
+        handle = self._cached_handle("arm", name, attrs, factory)
+        if cached:
+            self._update_arm_gains(name, attrs, handle)
+        return handle
+
+    def _update_arm_gains(self, name: str, attrs: dict[str, Any], handle: Any) -> None:
+        """A reconfigure of an existing arm: re-resolve drive_stiffness /
+        drive_damping and, if they changed, re-author USD and apply them live.
+        Removing a gain attribute does not restore the authored value until a
+        module restart."""
+        meta = KNOWN_ASSETS.get(str(attrs.get("asset", "")), {})
+        names = handle.joint_names()
+        try:
+            stiffness, damping = self._arm_drive_gains(attrs, meta, names)
+        except ValueError as exc:
+            raise ValueError(f"arm {name!r}: {exc}") from exc
+        if (stiffness, damping) == handle.drive_gains() or (stiffness, damping) == (None, None):
+            return
+
+        def apply() -> None:
+            root = self._isaac.get_prim_at_path(handle._prim_path) if self._isaac else None
+            if hasattr(root, "GetStage"):
+                try:
+                    _author_arm_drive_gains(root, names, stiffness, damping)
+                except ValueError as exc:
+                    raise ValueError(f"arm {name!r}: {exc}") from exc
+            handle.set_drive_gains(stiffness, damping)
+
+        if self.mock:
+            apply()
+        else:
+            self.run(apply)
 
     def _create_arm_isaac(self, name: str, attrs: dict[str, Any]) -> "IsaacArmHandle":
         from .spatial import to_vec3
@@ -3238,7 +3324,7 @@ class SimManager:
             )
 
         joint_order = attrs.get("joint_names") or meta.get("joint_names")
-        if joint_order and self._arm_drive_gains(attrs, meta, len(joint_order)) != (None, None):
+        if joint_order and self._arm_drive_gains(attrs, meta, joint_order) != (None, None):
             # before the first reset, so PhysX builds the articulation with them
             self._author_arm_drives(prim_path, attrs, meta, joint_order)
 
@@ -3298,15 +3384,20 @@ class SimManager:
         return handle
 
     @staticmethod
-    def _arm_drive_gains(attrs: dict[str, Any], meta: dict[str, Any], count: int):
+    def _arm_drive_gains(
+        attrs: dict[str, Any], meta: dict[str, Any], joint_names: Sequence[str]
+    ):
+        """(stiffness, damping) per joint, None where unset. An explicit
+        attribute (even null) wins over the asset default."""
+        count = len(joint_names)
         return (
             expand_drive_gain(
                 attrs.get("drive_stiffness", meta.get("drive_stiffness")),
-                "drive_stiffness", count,
+                "drive_stiffness", count, joint_names,
             ),
             expand_drive_gain(
                 attrs.get("drive_damping", meta.get("drive_damping")),
-                "drive_damping", count,
+                "drive_damping", count, joint_names,
             ),
         )
 
@@ -3317,7 +3408,7 @@ class SimManager:
         meta: dict[str, Any],
         joint_order: Sequence[str],
     ) -> None:
-        stiffness, damping = self._arm_drive_gains(attrs, meta, len(joint_order))
+        stiffness, damping = self._arm_drive_gains(attrs, meta, joint_order)
         root = self._isaac.get_prim_at_path(prim_path)
         if hasattr(root, "GetStage"):  # a real USD prim (unit-test stand-ins lack one)
             _author_arm_drive_gains(root, joint_order, stiffness, damping)
@@ -3343,7 +3434,19 @@ class SimManager:
         from .spatial import to_vec3
 
         initial_deg = attrs.get("initial_joint_positions_deg")
+        joint_names = tuple(
+            attrs.get("joint_names") or meta.get("joint_names") or art.dof_names
+        )
+        root = self._isaac.get_prim_at_path(prim_path)
         try:
+            if hasattr(root, "GetStage"):
+                # persist across the next world.reset(); idempotent after the
+                # pre-reset authoring, and the only authoring for a shared arm.
+                # Before the handle registers physics callbacks, so a missing
+                # joint leaves nothing behind.
+                stiffness, damping = self._arm_drive_gains(attrs, meta, joint_names)
+                if stiffness is not None or damping is not None:
+                    _author_arm_drive_gains(root, joint_names, stiffness, damping)
             handle = IsaacArmHandle(
                 self,
                 art,
@@ -3379,16 +3482,9 @@ class SimManager:
             )
         except ValueError as exc:
             raise ValueError(f"arm {name!r}: {exc}") from exc
-        root = self._isaac.get_prim_at_path(prim_path)
         if hasattr(root, "GetStage"):  # a real USD prim (unit-test stand-ins lack one)
             sliding = _prismatic_joint_names(root)
             handle.prismatic = tuple(joint in sliding for joint in handle.joint_names())
-        if hasattr(root, "GetStage"):
-            # persist across the next world.reset(); idempotent after the
-            # pre-reset authoring, and the only authoring for a shared arm
-            stiffness, damping = handle.drive_gains()
-            if stiffness is not None or damping is not None:
-                _author_arm_drive_gains(root, handle.joint_names(), stiffness, damping)
         # (stand-in roots in some unit tests have no prim API)
         if link_base and not meta and handle.joint_names() and hasattr(root, "GetChildren"):
             base_link = _joint_parent_link(root, handle.joint_names()[0])
@@ -4742,8 +4838,12 @@ class IsaacArmHandle(ArmHandle):
         )
         self.refresh_dofs()
         count = len(self._joint_names)
-        self._drive_stiffness = expand_drive_gain(drive_stiffness, "drive_stiffness", count)
-        self._drive_damping = expand_drive_gain(drive_damping, "drive_damping", count)
+        self._drive_stiffness = expand_drive_gain(
+            drive_stiffness, "drive_stiffness", count, self._joint_names
+        )
+        self._drive_damping = expand_drive_gain(
+            drive_damping, "drive_damping", count, self._joint_names
+        )
         self.apply_drive_gains()
         self._target: list[float] | None = (
             list(initial_target) if initial_target is not None else None
@@ -4782,6 +4882,16 @@ class IsaacArmHandle(ArmHandle):
     def drive_gains(self) -> tuple[list[float] | None, list[float] | None]:
         """The (stiffness, damping) this arm applies, per joint; None where unset."""
         return self._drive_stiffness, self._drive_damping
+
+    def set_drive_gains(
+        self,
+        stiffness: Sequence[float | None] | None,
+        damping: Sequence[float | None] | None,
+    ) -> None:
+        """Replace this arm's per-joint gains and apply them live. Sim thread."""
+        self._drive_stiffness = list(stiffness) if stiffness is not None else None
+        self._drive_damping = list(damping) if damping is not None else None
+        self.apply_drive_gains()
 
     def apply_drive_gains(self) -> None:
         """Set this arm's drive_stiffness/drive_damping on its own DOF indices
@@ -5123,6 +5233,15 @@ class IsaacArmHandle(ArmHandle):
                 result["drive_damping"] = [
                     float(damping[index]) for index in self._joint_indices
                 ]
+            isaac = getattr(self._sim, "_isaac", None)
+            getter = getattr(isaac, "get_prim_at_path", None)
+            root = getter(self._prim_path) if getter else None
+            if hasattr(root, "GetStage"):
+                # acceleration drives scale the gains above by joint inertia
+                types = _usd_drive_types(root, self._joint_names)
+                result["drive_type"] = [
+                    types.get(joint, "force") for joint in self._joint_names
+                ]
             return result
 
         return self._sim.run(_metadata)
@@ -5204,11 +5323,11 @@ class MockArmHandle(ArmHandle):
         )
         self._drive_stiffness = expand_drive_gain(
             attrs.get("drive_stiffness", meta.get("drive_stiffness")),
-            "drive_stiffness", dof,
+            "drive_stiffness", dof, self._joint_names,
         )
         self._drive_damping = expand_drive_gain(
             attrs.get("drive_damping", meta.get("drive_damping")),
-            "drive_damping", dof,
+            "drive_damping", dof, self._joint_names,
         )
         raw_acceleration_limit = attrs.get("max_joint_deg_s2")
         self._max_joint_acceleration_rad_s2 = (
@@ -5351,6 +5470,13 @@ class MockArmHandle(ArmHandle):
 
     def stop(self) -> None:
         self.stop_trajectory()
+
+    def drive_gains(self):
+        return self._drive_stiffness, self._drive_damping
+
+    def set_drive_gains(self, stiffness, damping) -> None:
+        self._drive_stiffness = list(stiffness) if stiffness is not None else None
+        self._drive_damping = list(damping) if damping is not None else None
 
     def dynamics_metadata(self) -> dict[str, Any]:
         result: dict[str, Any] = {

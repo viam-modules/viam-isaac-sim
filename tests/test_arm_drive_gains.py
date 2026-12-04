@@ -47,7 +47,7 @@ def test_validate_config_checks_list_length_against_joints():
         IsaacArm.validate_config(
             _config({"joint_names": ["a", "b"], "drive_damping": [1.0, 2.0, 3.0]})
         )
-    with pytest.raises(ValueError, match="drive_damping must be finite and positive"):
+    with pytest.raises(ValueError, match="drive_damping must be finite and non-negative"):
         IsaacArm.validate_config(_config({"drive_damping": -3}))
 
 
@@ -186,7 +186,7 @@ def test_usd_authoring_rejects_missing_joint():
 
 
 def test_only_the_ur5e_defaults_its_damping():
-    assert KNOWN_ASSETS["ur5e"]["drive_damping"] == [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]
+    assert KNOWN_ASSETS["ur5e"]["drive_damping"] == dict(zip(UR, [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]))
     assert "drive_stiffness" not in KNOWN_ASSETS["ur5e"]
     for name in ("ur3e", "ur10", "ur10e", "ur16e", "ur20", "lite6", "uf850_g2", "franka"):
         if name in KNOWN_ASSETS:
@@ -236,3 +236,115 @@ def test_mock_arm_reports_gains():
     meta = arm.dynamics_metadata()
     assert meta["drive_damping"] == [12.0] * 6
     assert "drive_stiffness" not in MockArmHandle(SimpleNamespace(), "b", {}).dynamics_metadata()
+
+
+def test_damping_zero_allowed_stiffness_zero_rejected():
+    assert parse_drive_gain(0, "drive_damping", allow_zero=True) == 0.0
+    IsaacArm.validate_config(_config({"asset": "ur5e", "drive_damping": 0}))
+    with pytest.raises(ValueError, match="drive_stiffness must be finite and positive"):
+        IsaacArm.validate_config(_config({"asset": "ur5e", "drive_stiffness": 0}))
+
+
+def test_ur5e_default_is_keyed_by_joint_name():
+    reordered = ["wrist_3_joint", "shoulder_pan_joint"]
+    arm = MockArmHandle(SimpleNamespace(), "a", {"asset": "ur5e", "joint_names": reordered})
+    assert arm.drive_gains() == (None, [200.0, 2000.0])
+    sub = MockArmHandle(SimpleNamespace(), "a", {"asset": "ur5e", "joint_names": UR[3:5]})
+    assert sub.drive_gains()[1] == [800.0, 800.0]
+    # validate_config no longer errors for a subset
+    IsaacArm.validate_config(_config({"asset": "ur5e", "joint_names": UR[:3]}))
+    # unknown joints keep their authored values (None)
+    other = MockArmHandle(SimpleNamespace(), "a", {"asset": "ur5e", "joint_names": ["x", "elbow_joint"]})
+    assert other.drive_gains()[1] == [None, 2000.0]
+
+
+def test_handle_applies_name_keyed_default_and_skips_unset_joints():
+    art = _Art(UR + ["x_joint"])
+    _handle(
+        art, ["wrist_3_joint", "x_joint", "elbow_joint"],
+        drive_damping=KNOWN_ASSETS["ur5e"]["drive_damping"],
+    )
+    kds = art.controller.kds.reshape(-1).tolist()
+    assert kds[5] == 200.0 and kds[2] == 2000.0 and kds[6] == 1.0  # x_joint untouched
+
+
+def test_null_drive_damping_disables_the_default():
+    arm = MockArmHandle(SimpleNamespace(), "a", {"asset": "ur5e", "drive_damping": None})
+    assert arm.drive_gains() == (None, None)
+
+
+def test_reconfigure_updates_cached_handle_live_and_in_usd():
+    art = _Art()
+    arm = _handle(art, UR, drive_stiffness=100.0)
+    manager = object.__new__(SimManager)
+    manager.mock = False
+    manager._handles = {"a": ({"asset": "ur5e", "drive_stiffness": 100.0}, arm)}
+    manager.run = lambda fn, timeout=None: fn()
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda p: SimpleNamespace())
+    manager._require_booted = lambda: None
+    attrs = {"asset": "ur5e", "drive_stiffness": 300.0, "drive_damping": 0}
+    assert manager.create_arm("a", attrs) is arm
+    assert art.controller.kps.reshape(-1).tolist() == [300.0] * 6 + [7.0] * 2
+    assert art.controller.kds.reshape(-1).tolist() == [0.0] * 6 + [1.0] * 2
+    assert arm.drive_gains() == ([300.0] * 6, [0.0] * 6)
+
+
+def test_reconfigure_authors_usd_on_a_real_prim():
+    from pxr import UsdPhysics
+
+    stage = _stage()
+    art = _Art(["a", "b"])
+    arm = _handle(art, ["a", "b"], drive_stiffness=1.0)
+    manager = object.__new__(SimManager)
+    manager.mock = False
+    manager._handles = {"x": ({}, arm)}
+    manager.run = lambda fn, timeout=None: fn()
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda p: stage.GetPrimAtPath("/World/r"))
+    manager._update_arm_gains("x", {"drive_stiffness": 180.0}, arm)
+    drive = UsdPhysics.DriveAPI(stage.GetPrimAtPath("/World/r/a"), "angular")
+    assert drive.GetStiffnessAttr().Get() == pytest.approx(3.14159265, rel=1e-6)
+    assert art.controller.kps.reshape(-1).tolist() == [180.0, 180.0]
+
+
+def test_drive_type_reported_per_joint():
+    pytest.importorskip("pxr")
+    from pxr import UsdPhysics
+
+    stage = _stage()
+    UsdPhysics.DriveAPI.Apply(stage.GetPrimAtPath("/World/r/a"), "angular").CreateTypeAttr("acceleration")
+    UsdPhysics.DriveAPI.Apply(stage.GetPrimAtPath("/World/r/b"), "angular").CreateTypeAttr("force")
+    types = sim_manager._usd_drive_types(stage.GetPrimAtPath("/World/r"), ["a", "b"])
+    assert types == {"a": "acceleration", "b": "force"}
+
+
+def test_missing_joint_fails_before_callbacks_with_arm_prefix():
+    pytest.importorskip("pxr")
+    stage = _stage()
+    callbacks = []
+    manager = object.__new__(SimManager)
+    manager.world = SimpleNamespace(add_physics_callback=lambda *a: callbacks.append(a))
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda p: stage.GetPrimAtPath("/World/r"))
+    art = _Art(["a", "nope"])
+    with pytest.raises(ValueError, match="arm 'q': .*nope"):
+        manager._isaac_arm_handle(
+            "q", {"joint_names": ["a", "nope"], "drive_stiffness": 5.0, "max_joint_deg_s": 30.0},
+            {}, art, "/World/r",
+        )
+    assert callbacks == []
+
+
+def test_reset_applies_gains_in_a_separate_pass():
+    art = _Art()
+    arm = _handle(art, UR, drive_damping=5.0)
+    order = []
+    arm.refresh_dofs = lambda: order.append("refresh")
+    arm.apply_drive_gains = lambda: order.append("apply")
+    other = _handle(_Art(), UR)
+    other.refresh_dofs = lambda: order.append("refresh")
+    other.apply_drive_gains = lambda: order.append("apply")
+    manager = object.__new__(SimManager)
+    manager._handles = {"a": ({}, arm), "b": ({}, other)}
+    manager._shared_bases = []
+    manager.world = SimpleNamespace(reset=lambda: None)
+    manager._reset_world()
+    assert order == ["refresh", "refresh", "apply", "apply"]
