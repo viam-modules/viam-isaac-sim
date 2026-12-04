@@ -47,6 +47,7 @@ from .world_state import (
 )
 
 if TYPE_CHECKING:
+    from .force_torque import ForceTorqueHandle
     from .lidar import LidarHandle
     from .swerve import SwerveDrive
 
@@ -3283,6 +3284,28 @@ class SimManager:
                 ),
             )
         return self._cached_handle("gripper", name, gripper_attrs, factory)
+
+    def create_force_torque(self, name: str, attrs: dict[str, Any]) -> "ForceTorqueHandle":
+        """A wrist wrench sensor on an already-created arm. Not cached: a
+        reconfigure restarts the sensor, dropping its tare and filter state."""
+        from .force_torque import (
+            ForceTorqueHandle,
+            ForceTorqueSpec,
+            isaac_source,
+            mock_source,
+        )
+
+        self._require_booted()
+        spec = ForceTorqueSpec.from_attrs(attrs)
+        entry = self._handles.get(spec.arm)
+        if entry is None or not isinstance(entry[1], ArmHandle):
+            raise ValueError(
+                f"force_torque {name!r}: arm {spec.arm!r} is not attached to the sim"
+            )
+        source = mock_source(self, spec) if self.mock else isaac_source(self, spec)
+        handle = ForceTorqueHandle(self, spec, source)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
 
     def _create_joint_gripper_isaac(
         self, name: str, arm: "ArmHandle", meta: dict[str, Any]
