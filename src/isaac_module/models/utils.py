@@ -76,6 +76,8 @@ def apply_frame_to_attrs(
     is relative to it, not a world pose, so it leaves the attrs alone (e.g. a
     URDF robot's loader arm framed under a sibling arm)."""
     if config.HasField("frame") and config.frame.parent not in ("", "world"):
+        if "mount_prim" in config.attributes.fields:
+            return attrs  # a mounted arm is placed by mount_position, not its frame
         LOGGER.warning(
             "%s: frame parent %r is not world, so it is not used as the spawn "
             "pose; set the `position` attribute (meters, world) to place a prim "

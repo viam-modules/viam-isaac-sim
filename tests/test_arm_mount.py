@@ -280,3 +280,193 @@ def test_validate_takes_the_mount_robot_from_depends_on_without_a_frame():
 def test_validate_rejects_bad_mount_config(attrs, parent, depends, match):
     with pytest.raises(ValueError, match=match):
         IsaacArm.validate_config(_config(attrs, parent=parent, depends_on=depends))
+
+
+# --- review fixes -----------------------------------------------------------
+
+
+def test_second_copy_of_an_asset_is_rejected_and_leaves_no_prim(env):
+    _mount(env)
+
+    with pytest.raises(ValueError, match="wrist_3_joint.*already exist"):
+        env.manager._create_arm_isaac("ur2", {"asset": "ur5e", "mount_prim": CARRIAGE})
+
+    assert not env.stage.GetPrimAtPath(f"{RAIL}/ur2").IsValid()
+    assert f"{RAIL}/ur2" not in env.manager._arm_articulations
+
+
+def test_renamed_arm_is_refused_while_the_old_mount_joint_remains(env):
+    _mount(env)
+    env.manager.remove_arm("ur")  # the rename closes the old arm first
+
+    with pytest.raises(ValueError, match="restart the module"):
+        env.manager._create_arm_isaac("ur_renamed", {"asset": "ur5e", "mount_prim": CARRIAGE})
+
+    assert not env.stage.GetPrimAtPath(f"{RAIL}/ur_renamed").IsValid()
+
+
+def test_bad_initial_joint_count_is_rejected_before_the_stage_is_edited(env):
+    with pytest.raises(ValueError, match="needs 6 values"):
+        _mount(env, initial_joint_positions_deg=[0.0, 1.0])
+
+    assert env.calls == []  # nothing referenced, nothing reset
+    assert not env.stage.GetPrimAtPath(f"{RAIL}/ur").IsValid()
+
+
+def test_failure_after_referencing_removes_the_asset_again(env):
+    with pytest.raises(ValueError, match="not found under"):
+        _mount(
+            env,
+            joint_names=["shoulder_pan_joint", "nope"],
+            initial_joint_positions_deg=[0.0, 0.0],
+        )
+
+    assert not env.stage.GetPrimAtPath(f"{RAIL}/ur").IsValid()
+    assert "reset" not in env.calls
+
+
+def _joint_stage():
+    stage = Usd.Stage.CreateInMemory()
+    for path in ("/a", "/a/base", "/a/inertia", "/a/l1", "/a/l2", "/a/world"):
+        UsdGeom.Xform.Define(stage, path)
+    return stage
+
+
+def test_world_anchors_include_empty_body1_and_world_named_bodies():
+    stage = _joint_stage()
+    _define_joint(stage, UsdPhysics.FixedJoint, "/a/j_no_body0", None, "/a/base")
+    no_body1 = UsdPhysics.FixedJoint.Define(stage, "/a/j_no_body1")
+    no_body1.CreateBody0Rel().SetTargets([Sdf.Path("/a/base")])
+    _define_joint(stage, UsdPhysics.FixedJoint, "/a/j_world0", "/a/world", "/a/base")
+    _define_joint(stage, UsdPhysics.FixedJoint, "/a/j_world1", "/a/base", "/a/world")
+    _define_joint(stage, UsdPhysics.FixedJoint, "/a/j_link", "/a/base", "/a/inertia")
+
+    from isaac_module.sim_manager import _deactivate_world_joints
+
+    pinned = _deactivate_world_joints(Usd, UsdPhysics, stage.GetPrimAtPath("/a"))
+
+    assert sorted(pinned) == ["/a/j_no_body0", "/a/j_no_body1", "/a/j_world0", "/a/j_world1"]
+    assert stage.GetPrimAtPath("/a/j_link").IsActive()
+
+
+def test_root_link_climbs_from_a_mid_chain_joint_but_not_past_fixed_ancestors():
+    stage = _joint_stage()
+    _define_joint(stage, UsdPhysics.FixedJoint, "/a/fix", "/a/base", "/a/inertia")
+    _define_joint(stage, UsdPhysics.RevoluteJoint, "/a/j1", "/a/inertia", "/a/l1")
+    _define_joint(stage, UsdPhysics.RevoluteJoint, "/a/j2", "/a/l1", "/a/l2")
+
+    from isaac_module.sim_manager import _walk_up_to_root_link
+
+    root = stage.GetPrimAtPath("/a")
+    assert _walk_up_to_root_link(Usd, root, "/a/l1") == "/a/inertia"  # subset j2.. pins the chain root
+    assert _walk_up_to_root_link(Usd, root, "/a/inertia") == "/a/inertia"  # fixed base_link stays above
+
+
+def test_frame_mismatch_warns_with_both_poses():
+    from isaac_module.models.arm import _warn_mount_frame_mismatch
+
+    warnings = []
+    logger = SimpleNamespace(warning=lambda *a: warnings.append(a))
+    attrs = {"asset": "ur5e", "mount_prim": CARRIAGE, "mount_position": [0, 0, 0.05]}
+
+    matching = _config(attrs)
+    matching.frame.translation.z = 50.0
+    _warn_mount_frame_mismatch(logger, matching, attrs)
+    assert warnings == []
+
+    off = _config(attrs)
+    off.frame.translation.z = 80.0
+    _warn_mount_frame_mismatch(logger, off, attrs)
+    assert len(warnings) == 1
+    assert (0.0, 0.0, 80.0) in warnings[0] and (0.0, 0.0, 50.0) in warnings[0]
+
+    turned = _config({**attrs, "mount_orientation_rpy_deg": [0, 0, 90]})
+    turned.frame.translation.z = 50.0  # identity orientation against a 90 degree mount
+    _warn_mount_frame_mismatch(logger, turned, {**attrs, "mount_orientation_rpy_deg": [0, 0, 90]})
+    assert len(warnings) == 2
+
+
+def test_frame_parent_to_a_mount_robot_does_not_warn_about_position(monkeypatch):
+    from isaac_module.models import utils
+
+    warnings = []
+    monkeypatch.setattr(utils.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    mounted = _config({"asset": "ur5e", "mount_prim": CARRIAGE})
+    attrs = {"asset": "ur5e", "mount_prim": CARRIAGE}
+    assert utils.apply_frame_to_attrs(mounted, dict(attrs)) == attrs
+    assert warnings == []
+    plain = _config({"asset": "ur5e"})
+    utils.apply_frame_to_attrs(plain, {})
+    assert len(warnings) == 1
+
+
+def test_validate_takes_the_part_after_the_last_colon_of_a_remote_frame_parent():
+    deps, _ = IsaacArm.validate_config(
+        _config({"asset": "ur5e", "mount_prim": CARRIAGE}, parent="remote:rail")
+    )
+    assert list(deps) == ["sim-world", "rail"]
+
+
+def test_world_reset_refreshes_planar_swerve_and_gripper_indices():
+    import numpy as np
+
+    from isaac_module.sim_manager import (
+        IsaacGripperHandle,
+        PlanarJointBaseHandle,
+        SwerveBaseHandle,
+    )
+    controller = SimpleNamespace(
+        get_gains=lambda: (np.ones(12), np.ones(12)), set_gains=lambda kps, kds: None
+    )
+    art = SimpleNamespace(
+        dof_names=["x", "y", "yaw", "s0", "d0", "f1", "f2"],
+        get_articulation_controller=lambda: controller,
+    )
+    planar = PlanarJointBaseHandle(SimpleNamespace(), art, [0, 1, 2], ["x", "y", "yaw"])
+    drive = SimpleNamespace(
+        modules=[SimpleNamespace(position=(0.1, 0.1)), SimpleNamespace(position=(-0.1, 0.1))],
+        reset=lambda: None,
+    )
+    swerve = SwerveBaseHandle(
+        SimpleNamespace(), art, None, drive, [3], [4], 0.05, "+x", ["s0"], ["d0"]
+    )
+    gripper = IsaacGripperHandle(
+        SimpleNamespace(), art, "f1", 0.04, 0.0, 0.001, position_unit="m",
+        coupled_drive_joints=("f2",), drive_coupled=True,
+    )
+    assert gripper._drive_indices == [5, 6]
+
+    manager = object.__new__(SimManager)
+    manager._handles = {"p": ({}, planar), "s": ({}, swerve), "g": ({}, gripper)}
+    manager._shared_bases = []
+    manager.world = SimpleNamespace(reset=lambda: setattr(
+        art, "dof_names", ["rail", "x", "y", "yaw", "f1", "f2", "s0", "d0"]
+    ))
+    manager._reset_world()
+
+    assert planar._indices == [1, 2, 3]
+    assert (swerve._steer, swerve._wheels) == ([6], [7])
+    assert (gripper._index, gripper._measure_indices, gripper._drive_indices) == (4, [4, 5], [4, 5])
+
+
+def test_second_gripper_with_an_existing_finger_joint_is_rejected(env, monkeypatch):
+    arm = _mount(env)
+    env.art.dof_names = [*env.art.dof_names, "finger_joint"]  # the first gripper's finger
+    manager = env.manager
+    monkeypatch.setattr(manager, "_resolve_usd", lambda attrs: ("/g.usd", {}))
+    monkeypatch.setattr(manager, "_prepared_asset_layer", lambda *a: ("/g.usd", {}))
+    stage = env.stage
+
+    def add_gripper(usd_path, prim_path):
+        UsdGeom.Xform.Define(stage, prim_path)
+        UsdGeom.Xform.Define(stage, f"{prim_path}/base_link")
+        _define_joint(
+            stage, UsdPhysics.RevoluteJoint, f"{prim_path}/joints/finger_joint",
+            f"{prim_path}/base_link", f"{prim_path}/base_link",
+        )
+
+    manager._isaac.add_reference_to_stage = add_gripper
+    with pytest.raises(ValueError, match=r"finger joints \['finger_joint'\] already exist"):
+        manager._create_gripper_isaac("g2", {"asset": "robotiq_2f_85"}, {}, arm)
+
+    assert not stage.GetPrimAtPath(f"{arm._prim_path}/Gripper").IsValid()

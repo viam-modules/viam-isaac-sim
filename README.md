@@ -420,9 +420,20 @@ joins an arm. The asset's joints then appear in the mount robot's articulation
 and this arm drives them with the asset's `joint_names`; `initial_joint_positions_deg`
 and the known asset's kinematics and `base_yaw_offset_deg` keep working.
 `mount_position` (meters) and `mount_orientation_rpy_deg` place the arm's base in the
-mount link's frame. Make the mount robot's component the arm's Viam frame
-parent, with a frame translation equal to `mount_position`, so motion plans the
-combined chain. `position`, `orientation` and `prim_path` are not used.
+mount link's USD axes. Make the mount robot's component the arm's Viam frame
+parent, so motion plans the combined chain. The frame must equal the mount
+pose relative to the mount robot's end frame, in millimeters and the frame's
+own orientation: the simulator places the arm from `mount_position` and
+`mount_orientation_rpy_deg`, motion plans from the frame, and nothing makes them
+agree. The module logs a warning naming both when they differ. For a mount robot
+loaded from a known asset (one with a `base_yaw_offset_deg`, or a tool or wrist
+link whose axes differ from the end frame), the end frame is not the USD link's
+axes, so the frame is not simply `mount_position` and the warning is a prompt to
+check, not always an error. `position`, `orientation` and `prim_path` are not used.
+Each joint name of the mounted asset (and of a gripper on it) must be new to the
+mount robot's articulation, so one rail takes one UR5e, not two; a duplicate is
+rejected with an error. Mounting on a wheeled base keeps the mounted arm's position
+gains across world resets.
 
 ```json
 [
@@ -441,7 +452,7 @@ combined chain. `position`, `orientation` and `prim_path` are not used.
 
 The mount robot is spawned first (the frame parent becomes a dependency). The
 mount link must be a rigid body of that robot's articulation; renaming the
-mounted arm needs a module restart.
+mounted arm needs a module restart (the module refuses a renamed arm until then).
 
 For timestamped controllers, arm `DoCommand` accepts
 `{"command":"set_joint_targets_radians","values":[q0,...,qN]}`. It validates

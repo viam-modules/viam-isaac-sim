@@ -115,9 +115,9 @@ from ..sim_manager import (
     JointTrajectoryPoint,
     SimManager,
 )
-from ..spatial import quat_to_ov
+from ..spatial import quat_from_euler_deg, quat_to_ov
 from ..stage_geometry import build_urdf, visual_glbs
-from .utils import apply_frame_to_attrs, get_attrs, validate_sim_component
+from .utils import apply_frame_to_attrs, frame_pose, get_attrs, validate_sim_component
 
 _DEFAULT_TOLERANCE_DEG = 0.5
 _DEFAULT_CONTROL_FREQ_HZ = 50.0
@@ -248,6 +248,39 @@ def _scales(handle: Any, count: int) -> list[float]:
     return [1000.0 if flag else 180.0 / math.pi for flag in flags]
 
 
+def _warn_mount_frame_mismatch(
+    logger: Any, config: ComponentConfig, attrs: Mapping[str, Any]
+) -> None:
+    """Warn when the arm's Viam frame is not mount_position/mount_orientation.
+
+    Motion plans the combined chain from the frame, the simulator places the
+    arm from the mount attributes; the two have to describe the same pose."""
+    if not attrs.get("mount_prim") or not config.HasField("frame"):
+        return
+    position, quat = frame_pose(config)
+    want_mm = tuple(float(v) * 1000.0 for v in (attrs.get("mount_position") or (0, 0, 0)))
+    r, p, y = (float(v) for v in (attrs.get("mount_orientation_rpy_deg") or (0, 0, 0)))
+    want_quat = quat_from_euler_deg(r, p, y)
+    have_mm = tuple(v * 1000.0 for v in (position or (0.0, 0.0, 0.0)))
+    have_quat = quat or (1.0, 0.0, 0.0, 0.0)
+    moved = any(abs(a - b) > 0.5 for a, b in zip(have_mm, want_mm))
+    dot = abs(sum(a * b for a, b in zip(have_quat, want_quat)))
+    turned = dot < math.cos(math.radians(0.25))
+    if not (moved or turned):
+        return
+    logger.warning(
+        "%s: frame (translation %s mm, orientation quaternion wxyz %s) differs from "
+        "mount_position/mount_orientation_rpy_deg (%s mm, rpy %s deg); the frame must "
+        "equal the mount pose relative to the mount robot's end frame, or motion "
+        "plans a chain that is not the one simulated",
+        config.name,
+        tuple(round(v, 3) for v in have_mm),
+        tuple(round(v, 4) for v in have_quat),
+        tuple(round(v, 3) for v in want_mm),
+        (r, p, y),
+    )
+
+
 def _mount_dependency(config: ComponentConfig, attrs: Mapping[str, Any]) -> str | None:
     """Validate the mount_prim attributes; return the mount robot's component
     name (the frame parent, else the one depends_on entry)."""
@@ -278,7 +311,8 @@ def _mount_dependency(config: ComponentConfig, attrs: Mapping[str, Any]) -> str 
             )
         ):
             raise ValueError(f"{name}: {key} must be three finite numbers")
-    parent = config.frame.parent.split(":")[0] if config.HasField("frame") else ""
+    # a remote part's component is "remote:name"; the mount robot is the last part
+    parent = config.frame.parent.rsplit(":", 1)[-1] if config.HasField("frame") else ""
     if parent and parent != "world":
         return parent
     depends = [d for d in config.depends_on if d != attrs.get("world")]
@@ -363,6 +397,7 @@ class IsaacArm(Arm, EasyResource):
             )
         self._max_step_rad = math.radians(step_deg)
         self._attrs = attrs
+        _warn_mount_frame_mismatch(self.logger, config, attrs)
         max_joint_deg_s = _max_joint_deg_s(attrs, config.name)
         if max_joint_deg_s is not None:
             # Don't stream targets faster than the handle ramps them.

@@ -32,7 +32,6 @@ from ..sim_manager import (
     LITE6_JAW_LAYOUTS,
     GripperHandle,
     SimManager,
-    _prim_name,
     gripper_meta,
 )
 from ..stage_geometry import ply
@@ -44,10 +43,6 @@ DEFAULT_TIMEOUT_S = 5.0
 POLL_INTERVAL_S = 1.0 / 120.0
 JAW_BOX_MM = (36.0, 146.0, 153.0)
 JAW_BOX_CENTER_Z_MM = JAW_BOX_MM[2] / 2.0 - DEFAULT_TCP_OFFSET_M * 1000.0
-
-
-def _default_parent_prim(arm_name: str) -> str:
-    return f"/World/{_prim_name(arm_name)}/wrist_3_link"
 
 
 def _kinematics(
