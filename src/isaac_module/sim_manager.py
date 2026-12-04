@@ -3273,6 +3273,14 @@ class SimManager:
                 f"another component spawned (known: {sorted(self._arm_articulations)}); "
                 "list the mount robot's component in depends_on"
             )
+        if any(path == robot_path for _robot, path, _joints in self._shared_bases):
+            # seen in Isaac 5.0 on a Jackal: after the mount's reset the base
+            # respawned turned 90 degrees and its wheel commands moved it the
+            # wrong way; until that is fixed, refuse rather than drive wrongly
+            raise ValueError(
+                f"arm {name!r}: mount_prim {mount_prim} is on a wheeled base; "
+                "mounting an arm on a viam-labs:isaac-sim:base isn't supported yet"
+            )
         self._require_prim(mount_prim)
         art = self._arm_articulations[robot_path]
         prim_path = f"{robot_path}/{_prim_name(name)}"

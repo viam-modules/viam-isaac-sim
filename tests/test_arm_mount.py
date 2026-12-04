@@ -470,3 +470,26 @@ def test_second_gripper_with_an_existing_finger_joint_is_rejected(env, monkeypat
         manager._create_gripper_isaac("g2", {"asset": "robotiq_2f_85"}, {}, arm)
 
     assert not stage.GetPrimAtPath(f"{arm._prim_path}/Gripper").IsValid()
+
+
+def test_mount_on_a_wheeled_base_is_refused(monkeypatch):
+    """In Isaac the mounted arm broke the base's spawn pose and wheel drive."""
+    from types import SimpleNamespace
+
+    import pytest
+    import pxr
+
+    monkeypatch.setattr(pxr, "PhysxSchema", SimpleNamespace(), raising=False)
+
+    from isaac_module.sim_manager import SimManager
+
+    manager = object.__new__(SimManager)
+    manager._arm_articulations = {"/World/jackal": object()}
+    manager._shared_bases = [(object(), "/World/jackal", ("w1", "w2"))]
+    manager._resolve_usd = lambda attrs: ("/x/ur5e.usd", {"joint_names": ["a"]})
+    manager._mount_robot_path = lambda prim: "/World/jackal"
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda p: None)
+    with pytest.raises(ValueError, match="wheeled base"):
+        manager._create_mounted_arm_isaac(
+            "ur", {"asset": "ur5e", "mount_prim": "/World/jackal/base_link"}
+        )

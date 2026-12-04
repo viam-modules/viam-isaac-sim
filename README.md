@@ -411,8 +411,8 @@ and serves none. Stage units are converted to meters (`metersPerUnit`).
 #### Mounting an arm on another robot
 
 `mount_prim` mounts a known `asset` (or a `usd_path`) on a link of a robot
-another component already spawned, such as an arm on a rail's carriage or on a
-mobile base's chassis, without one URDF holding both robots. The module
+another arm component already spawned, such as a UR5e on a rail's carriage,
+without one URDF holding both robots. The module
 references the asset under the mount robot's prim (`/World/rail/<arm name>`),
 removes its own articulation root, and fixes the mount link to the asset's root
 link (the link its first joint hangs off, or `base_link`), the way a gripper
@@ -432,8 +432,9 @@ axes, so the frame is not simply `mount_position` and the warning is a prompt to
 check, not always an error. `position`, `orientation` and `prim_path` are not used.
 Each joint name of the mounted asset (and of a gripper on it) must be new to the
 mount robot's articulation, so one rail takes one UR5e, not two; a duplicate is
-rejected with an error. Mounting on a wheeled base keeps the mounted arm's position
-gains across world resets.
+rejected with an error. A wheeled base (`viam-labs:isaac-sim:base`) can't be a mount
+robot yet: in Isaac the mounted arm's joints disturbed the base's spawn pose and
+wheel drive, so the module rejects it with an error.
 
 ```json
 [
