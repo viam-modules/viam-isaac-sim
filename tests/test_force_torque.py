@@ -76,6 +76,7 @@ def test_arm_defaults_to_frame_parent():
         ({"world": "w"}, None, "arm"),
         ({"world": "w"}, "world", "arm"),
         ({"world": "w", "arm": "a"}, "other", "frame.parent"),
+        ({"world": "w", "arm": "a"}, "remote:other", "frame.parent"),
         ({"world": "w", "arm": "a", "filter_s": -1}, "a", "filter_s"),
         ({"world": "w", "arm": "a", "filter_s": "x"}, "a", "filter_s"),
         ({"world": "w", "arm": "a", "force_noise_n": -0.1}, "a", "force_noise_n"),
@@ -307,6 +308,10 @@ def test_close_forgets_the_handle(manager):
 # --- the Isaac source, with a fake articulation --------------------------------
 
 
+WRIST = "/World/arm/wrist_3_link"
+PATHS = ["/World/arm/base_link"] + [f"/World/arm/link{i}" for i in range(1, 6)] + [WRIST]
+
+
 class _FakeArticulation:
     """Six links (row 0 is the base link's incoming joint), the last one
     named wrist_3_link, carrying a wrench in its joint frame."""
@@ -315,13 +320,11 @@ class _FakeArticulation:
         self.dof_names = [f"j{i}" for i in range(6)]
         self.rows = np.zeros((7, 6))
         self.rows[6] = wrench
-        names = ["base_link"] + [f"link{i}" for i in range(1, 6)] + ["wrist_3_link"]
-        self._articulation_view = SimpleNamespace(
-            get_link_index=lambda name: names.index(name)
-        )
+        self.forces_available = True
+        self._articulation_view = SimpleNamespace(link_paths=list(PATHS))
 
     def get_measured_joint_forces(self):
-        return self.rows
+        return self.rows if self.forces_available else None
 
 
 def _isaac_sim(art, current_time=0.0):
@@ -343,9 +346,9 @@ def test_isaac_source_hanging_gripper_reads_weight_plus_z():
     sim = _isaac_sim(art, current_time=1.5)
     frames = []
 
-    def resolve(arm, joint):
+    def resolve(arm, joint, paths):
         frames.append(joint)
-        return JointFrame("wrist_3_link", flip)
+        return JointFrame(WRIST, flip)
 
     spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
     handle = ForceTorqueHandle(sim, spec, isaac_source(sim, spec, resolve))
@@ -365,7 +368,7 @@ def test_isaac_source_errors_when_the_arm_is_gone():
     sim = _isaac_sim(art)
     spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm"})
     handle = ForceTorqueHandle(
-        sim, spec, isaac_source(sim, spec, lambda arm, joint: JointFrame("wrist_3_link"))
+        sim, spec, isaac_source(sim, spec, lambda arm, joint, paths: JointFrame(WRIST))
     )
     del sim._handles["pick-arm"]
     with pytest.raises(RuntimeError, match="not attached"):
@@ -376,3 +379,383 @@ def test_create_force_torque_names_a_missing_arm_in_isaac_mode(manager):
     manager.mock = False
     with pytest.raises(ValueError, match="not attached"):
         manager.create_force_torque("ft", {"arm": "nope", "world": "w"})
+
+
+# --- review fixes -------------------------------------------------------------
+
+
+def test_remote_frame_parent_uses_the_resource_name():
+    config = _config("ft", {"world": "w"}, parent="remote:a")
+    assert IsaacForceTorque.validate_config(config) == (["w", "a"], [])
+    config = _config("ft", {"world": "w", "arm": "a"}, parent="rem:ote:a")
+    assert IsaacForceTorque.validate_config(config) == (["w", "a"], [])
+
+
+def test_frame_with_translation_or_orientation_is_rejected():
+    config = _config("ft", {"world": "w", "arm": "a"}, "a")
+    config.frame.translation.z = 50
+    with pytest.raises(ValueError, match="no translation or orientation"):
+        IsaacForceTorque.validate_config(config)
+    config = _config("ft", {"world": "w", "arm": "a"}, "a")
+    config.frame.orientation.vector_degrees.z = 1
+    config.frame.orientation.vector_degrees.theta = 90
+    with pytest.raises(ValueError, match="no translation or orientation"):
+        IsaacForceTorque.validate_config(config)
+    # the identity viam-server fills in is fine
+    config = _config("ft", {"world": "w", "arm": "a"}, "a")
+    config.frame.orientation.vector_degrees.z = 1
+    assert IsaacForceTorque.validate_config(config) == (["w", "a"], [])
+
+
+def test_rewinding_clock_restarts_the_filter():
+    sim = _Sim()
+    sim.wrench, sim.t = (0, 0, 10.0, 0, 0, 0), 5.0
+    handle = _handle(sim, filter_s=0.1)
+    assert handle.readings()["force"]["z"] == 10.0
+    # world.reset(): time goes back to ~0 and the wrench is different
+    sim.wrench, sim.t = (0, 0, 2.0, 0, 0, 0), 0.0
+    assert handle.readings()["force"]["z"] == 2.0
+    handle.tare()
+    assert handle._tare[2] == 2.0
+    sim.t = 0.05
+    sim.wrench = (0, 0, 4.0, 0, 0, 0)
+    assert handle.readings()["force"]["z"] == pytest.approx(
+        4.0 - 2.0 - (4.0 - 2.0) * math.exp(-0.5)
+    )
+
+
+def test_on_world_reset_clears_the_filter_not_the_tare():
+    sim = _Sim()
+    sim.wrench = (0, 0, 10.0, 0, 0, 0)
+    handle = _handle(sim, filter_s=0.1)
+    handle.tare()
+    handle.on_world_reset()
+    assert handle._filtered is None
+    sim.wrench = (0, 0, 13.0, 0, 0, 0)
+    assert handle.readings()["force"]["z"] == pytest.approx(3.0)
+
+
+class _Stepper:
+    """A fake sim whose physics steps call the registered callbacks."""
+
+    mock = False
+
+    def __init__(self):
+        self.t = 0.0
+        self.wrench = (0.0,) * 6
+        self.callbacks = {}
+        self.world = SimpleNamespace(
+            add_physics_callback=self.callbacks.__setitem__,
+            remove_physics_callback=self.callbacks.pop,
+        )
+        self.runs = 0
+
+    def run(self, fn, timeout=None):
+        self.runs += 1
+        return fn()
+
+    def source(self):
+        return self.wrench, self.t
+
+    def step(self, dt=0.01):
+        self.t += dt
+        for callback in list(self.callbacks.values()):
+            callback(dt)
+
+
+def test_filter_runs_per_physics_step_and_reads_do_not_sample():
+    sim = _Stepper()
+    spec = ForceTorqueSpec.from_attrs({"arm": "a", "filter_s": 0.05})
+    handle = ForceTorqueHandle(sim, spec, sim.source, "ft_cb")
+    handle.attach()
+    sim.step()  # first sample seeds the filter at zero
+    sim.wrench = (0, 0, 10.0, 0, 0, 0)
+    for _ in range(10):
+        sim.step(0.01)
+    expected = 10.0 * (1 - math.exp(-0.1 / 0.05))
+    runs = sim.runs
+    assert handle.readings()["force"]["z"] == pytest.approx(expected)
+    assert handle.readings()["force"]["z"] == pytest.approx(expected)
+    assert sim.runs == runs  # reads never hop to the sim thread
+    handle.close()
+    assert "ft_cb" not in sim.callbacks
+    handle.close()
+
+
+def test_filter_zero_is_the_latest_raw_step_value():
+    sim = _Stepper()
+    spec = ForceTorqueSpec.from_attrs({"arm": "a", "filter_s": 0})
+    handle = ForceTorqueHandle(sim, spec, sim.source, "ft_cb")
+    handle.attach()
+    sim.wrench = (0, 0, 3.0, 0, 0, 0)
+    sim.step()
+    sim.wrench = (0, 0, 7.0, 0, 0, 0)
+    sim.step()
+    assert handle.readings()["force"]["z"] == 7.0
+
+
+def test_first_read_samples_when_no_step_has_run_and_after_reset():
+    sim = _Stepper()
+    sim.wrench = (0, 0, 5.0, 0, 0, 0)
+    spec = ForceTorqueSpec.from_attrs({"arm": "a", "filter_s": 0.05})
+    handle = ForceTorqueHandle(sim, spec, sim.source, "ft_cb")
+    handle.attach()
+    assert handle.readings()["force"]["z"] == 5.0
+    sim.step()
+    sim.wrench, sim.t = (0, 0, 1.0, 0, 0, 0), 0.0  # reset, paused: no step yet
+    handle.on_world_reset()
+    assert handle.readings()["force"]["z"] == 1.0
+
+
+def test_step_errors_surface_on_read_and_clear_on_recovery():
+    sim = _Stepper()
+    spec = ForceTorqueSpec.from_attrs({"arm": "a", "filter_s": 0})
+    calls = {"fail": False}
+
+    def source():
+        if calls["fail"]:
+            raise RuntimeError("no physics view")
+        return sim.source()
+
+    handle = ForceTorqueHandle(sim, spec, source, "ft_cb")
+    handle.attach()
+    sim.step()
+    calls["fail"] = True
+    sim.step()  # must not raise into the physics step
+    with pytest.raises(RuntimeError, match="no physics view"):
+        handle.readings()
+    calls["fail"] = False
+    sim.step()
+    handle.readings()
+
+
+def test_reset_world_clears_force_torque_filters(manager):
+    manager.mock = False
+    handle = ForceTorqueHandle(manager, ForceTorqueSpec.from_attrs({"arm": "a"}), lambda: ((0.0,) * 6, 0.0))
+    handle._filtered = [1.0] * 6
+    manager._handles["ft"] = ({}, handle)
+    manager.world = SimpleNamespace(reset=lambda: None)
+    manager._restore_shared_base_gains = lambda: None
+    manager._reset_world()
+    assert handle._filtered is None
+
+
+def test_stopped_sim_raises_a_clear_error():
+    art = _FakeArticulation((0,) * 6)
+    art.forces_available = False
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm"})
+    handle = ForceTorqueHandle(
+        sim, spec, isaac_source(sim, spec, lambda arm, joint, paths: JointFrame(WRIST))
+    )
+    with pytest.raises(RuntimeError, match="not running"):
+        handle.readings()
+
+
+def test_isaac_construction_requires_an_end_effector_prim(manager):
+    manager.mock = False
+    arm = IsaacArmHandle(SimpleNamespace(), _FakeArticulation((0,) * 6), None, "/World/arm")
+    manager._handles["pick-arm"] = ({}, arm)
+    with pytest.raises(ValueError, match="end_effector_prim"):
+        manager.create_force_torque("ft", {"arm": "pick-arm", "world": "w"})
+
+
+def test_link_row_is_by_path_with_duplicate_leaf_names():
+    paths = ["/World/arm/base_link", "/World/arm/wrist_3_link", "/World/gripper/base_link"]
+    assert ft.link_row(paths, "/World/gripper/base_link") == 2
+    assert ft.link_row(paths, "/World/arm/base_link") == 0
+    with pytest.raises(ValueError, match="not in the arm's articulation"):
+        ft.link_row(paths, "/World/other/base_link")
+    # and the source reads that row
+    art = _FakeArticulation((0,) * 6)
+    art._articulation_view.link_paths = paths
+    art.rows = np.zeros((3, 6))
+    art.rows[2] = (0, 0, -3.0, 0, 0, 0)
+    art.rows[0] = (0, 0, -99.0, 0, 0, 0)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    handle = ForceTorqueHandle(
+        sim,
+        spec,
+        isaac_source(
+            sim, spec, lambda arm, joint, p: JointFrame("/World/gripper/base_link")
+        ),
+    )
+    assert handle.readings()["force"]["z"] == pytest.approx(3.0)
+
+
+def test_isaac_source_re_resolves_when_the_links_change():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    seen = []
+
+    def resolve(arm, joint, paths):
+        seen.append(len(paths))
+        return JointFrame(paths[-1])
+
+    handle = ForceTorqueHandle(sim, spec, isaac_source(sim, spec, resolve))
+    handle.readings()
+    handle.readings()
+    assert seen == [7]
+    art._articulation_view.link_paths = PATHS + ["/World/gripper/base_link"]
+    art.rows = np.zeros((8, 6))
+    handle.readings()
+    assert seen == [7, 8]
+
+
+# --- usd_joint_frame, against a stand-in for pxr ----------------------------
+
+
+class _Attr:
+    def __init__(self, value):
+        self.value = value
+
+    def Get(self):
+        return self.value
+
+
+class _Rel:
+    def __init__(self, target):
+        self.target = target
+
+    def GetTargets(self):
+        return [self.target] if self.target else []
+
+
+class _Prim:
+    def __init__(self, path, kinds=(), body0=None, body1=None, rot=(1, 0, 0, 0), pos=(0, 0, 0)):
+        self.path, self.kinds = path, set(kinds)
+        self.body0, self.body1, self.rot, self.pos = body0, body1, rot, pos
+        self.children = []
+
+    def GetName(self):
+        return self.path.rsplit("/", 1)[-1]
+
+    def IsA(self, kind):
+        return kind in self.kinds
+
+    def GetStage(self):
+        return self.stage
+
+
+class _Quat:
+    def __init__(self, q):
+        self.q = q
+
+    def GetReal(self):
+        return self.q[0]
+
+    def GetImaginary(self):
+        return self.q[1:]
+
+
+@pytest.fixture
+def fake_pxr(monkeypatch):
+    import sys
+    import types
+
+    class Joint:
+        def __init__(self, prim):
+            self.prim = prim
+
+        def GetBody0Rel(self):
+            return _Rel(self.prim.body0)
+
+        def GetBody1Rel(self):
+            return _Rel(self.prim.body1)
+
+        def GetLocalRot1Attr(self):
+            return _Attr(_Quat(self.prim.rot))
+
+        def GetLocalPos1Attr(self):
+            return _Attr(self.prim.pos)
+
+    class FixedJoint(Joint):
+        pass
+
+    class PrimRange:
+        def __init__(self, root):
+            self.items = list(root.stage.prims)
+
+        def __iter__(self):
+            return iter(self.items)
+
+    pxr = types.ModuleType("pxr")
+    usd = types.SimpleNamespace(PrimRange=PrimRange)
+    physics = types.SimpleNamespace(Joint=Joint, FixedJoint=FixedJoint)
+    pxr.Usd, pxr.UsdPhysics = usd, physics
+    monkeypatch.setitem(sys.modules, "pxr", pxr)
+    return physics
+
+
+def _fake_stage(prims, poses, ee_pose, joint_names=("wrist_3_joint",)):
+    stage = SimpleNamespace(prims=prims, GetPseudoRoot=lambda: SimpleNamespace(stage=stage))
+    for prim in prims:
+        prim.stage = stage
+    root = SimpleNamespace(GetStage=lambda: stage, stage=stage)
+    isaac = SimpleNamespace(
+        get_prim_at_path=lambda path: root,
+        SingleXFormPrim=lambda path: SimpleNamespace(get_world_pose=lambda: poses[path]),
+    )
+    arm = SimpleNamespace(
+        _sim=SimpleNamespace(_isaac=isaac),
+        _prim_path="/World/arm",
+        _ee=SimpleNamespace(get_world_pose=lambda: ee_pose),
+        joint_names=lambda: joint_names,
+    )
+    return arm
+
+
+def test_usd_joint_frame_applies_local_rot1_and_pos1(fake_pxr):
+    turn = quat_from_axis_angle((0, 0, 1), math.pi / 2)
+    joint = _Prim(
+        "/World/arm/wrist_3_joint",
+        {fake_pxr.Joint},
+        body0="/World/arm/wrist_2_link",
+        body1=WRIST,
+        rot=turn,
+        pos=(0.0, 0.0, 0.1),
+    )
+    arm = _fake_stage(
+        [joint],
+        {WRIST: ((1.0, 0.0, 0.0), (1, 0, 0, 0))},
+        ((1.0, 0.0, 0.3), (1, 0, 0, 0)),
+    )
+    frame = ft.usd_joint_frame(arm, None, PATHS)
+    assert frame.link == WRIST
+    # joint frame at (1, 0, 0.1) turned 90 deg about z; it sits 0.2 below the ee
+    assert frame.origin == pytest.approx((0.0, 0.0, -0.2))
+    assert frame.rotation == pytest.approx(turn)
+
+
+def test_usd_joint_frame_defaults_to_the_gripper_mount(fake_pxr):
+    gripper = "/World/robotiq/base_link"
+    wrist = _Prim(
+        "/World/arm/wrist_3_joint", {fake_pxr.Joint}, body0="/World/arm/wrist_2_link", body1=WRIST
+    )
+    mount = _Prim(
+        "/World/robotiq/WristFixedJoint",
+        {fake_pxr.Joint, fake_pxr.FixedJoint},
+        body0=WRIST,
+        body1=gripper,
+        pos=(0.0, 0.0, 0.0),
+    )
+    other = _Prim(
+        "/World/camera/MountJoint",
+        {fake_pxr.Joint, fake_pxr.FixedJoint},
+        body0=WRIST,
+        body1="/World/camera/base_link",
+    )
+    poses = {
+        WRIST: ((0, 0, 1.0), (1, 0, 0, 0)),
+        gripper: ((0, 0, 1.1), (1, 0, 0, 0)),
+    }
+    arm = _fake_stage([wrist, other, mount], poses, ((0, 0, 1.1), (1, 0, 0, 0)))
+    paths = [*PATHS, gripper]
+    assert ft.usd_joint_frame(arm, None, paths).link == gripper
+    # an explicit joint wins; no mount in the articulation falls back to the wrist
+    assert ft.usd_joint_frame(arm, "wrist_3_joint", paths).link == WRIST
+    assert ft.usd_joint_frame(arm, None, PATHS).link == WRIST
+    with pytest.raises(ValueError, match="not found"):
+        ft.usd_joint_frame(arm, "nope", paths)

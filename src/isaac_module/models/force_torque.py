@@ -1,7 +1,9 @@
 """viam-labs:isaac-sim:force_torque - a six-axis wrist force-torque sensor.
 
 Matches viam-labs:mujoco-sim:force_torque, so MuJoCo cell configs and scripts
-port unchanged apart from the `arm` attribute.
+port unchanged apart from the `arm` attribute. The frame, if set, must have the
+arm as parent and no translation or orientation. The arm needs
+end_effector_prim. Readings are low-passed on every physics step.
 
 Attributes:
   world (string, required)   - name of the viam-labs:isaac-sim:world component
@@ -12,10 +14,13 @@ Attributes:
   force_noise_n (float)      - gaussian noise per force axis, N, default 0
   torque_noise_nm (float)    - gaussian noise per torque axis, N*m, default 0
   seed (int)                 - seeds the noise, default 0
-  joint (string)             - measure the incoming force of this arm-articulation
-                               joint's child link instead of the arm's last
-                               joint, e.g. a gripper's fixed mount joint to
-                               leave the last arm link's weight out
+  joint (string)             - measure the incoming force of this joint's child
+                               link. Default: the tool's mount (a fixed joint,
+                               e.g. the Robotiq's WristFixedJoint, from the last
+                               arm link to a link of the arm's articulation), so
+                               the last arm link's weight is left out; with no
+                               such mount, the arm's last joint (which then
+                               includes that link's weight)
   mock_mass_kg (float)       - mock mode only: a tool of this mass hangs from
                                the flange (default 0, a zero wrench)
 
@@ -39,7 +44,13 @@ from viam.utils import SensorReading, ValueTypes
 from .. import FAMILY, NAMESPACE
 from ..force_torque import ForceTorqueHandle, ForceTorqueSpec
 from ..sim_manager import SimManager
-from .utils import get_attrs
+from .utils import frame_pose, get_attrs
+
+
+def _frame_parent(config: ComponentConfig) -> str:
+    """The parent's resource name: the part after the last ':' (a remote
+    parent reads remote:name)."""
+    return config.frame.parent.rsplit(":", 1)[-1]
 
 
 def _attrs(config: ComponentConfig) -> dict:
@@ -47,7 +58,7 @@ def _attrs(config: ComponentConfig) -> dict:
     MuJoCo config (which names the arm only as the frame parent) ports as is."""
     attrs = get_attrs(config)
     if "arm" not in attrs and config.HasField("frame") and config.frame.parent:
-        parent = config.frame.parent.split(":")[0]
+        parent = _frame_parent(config)
         if parent != "world":
             attrs["arm"] = parent
     return attrs
@@ -82,10 +93,19 @@ class IsaacForceTorque(Sensor, EasyResource):
             spec = ForceTorqueSpec.from_attrs(attrs)
         except ValueError as exc:
             raise ValueError(f"{config.name}: {exc}") from None
-        if config.HasField("frame") and config.frame.parent.split(":")[0] != spec.arm:
-            raise ValueError(
-                f"{config.name}: frame.parent must be the measured arm {spec.arm!r}"
-            )
+        if config.HasField("frame"):
+            if _frame_parent(config) != spec.arm:
+                raise ValueError(
+                    f"{config.name}: frame.parent must be the measured arm {spec.arm!r}"
+                )
+            position, quat = frame_pose(config)
+            if any(abs(v) > 1e-9 for v in position or ()) or (
+                quat is not None and abs(abs(quat[0]) - 1.0) > 1e-9
+            ):
+                raise ValueError(
+                    f"{config.name}: frame must have no translation or orientation; "
+                    "the sensor frame is the arm's end-effector frame"
+                )
         return [world, spec.arm], []
 
     def reconfigure(
@@ -122,5 +142,7 @@ class IsaacForceTorque(Sensor, EasyResource):
         raise ValueError(f"unknown command: {command}")
 
     async def close(self) -> None:
-        self._handle = None
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            await asyncio.to_thread(handle.close)
         SimManager.get().remove_handle(self.name)

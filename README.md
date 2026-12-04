@@ -494,20 +494,22 @@ grippers keep their jaw box.
 
 A six-axis wrist force-torque sensor, compatible with
 `viam-labs:mujoco-sim:force_torque` so MuJoCo cell configs and scripts port
-unchanged. It reads the wrench the arm's last joint transmits to the last link
-and everything attached beyond it (the gripper, what it holds, what it
-touches), as PhysX's incoming joint force for that link. It adds no mass or
-geometry.
+unchanged. It reads PhysX's incoming joint force for the tool's mount link: the
+wrench the arm transmits to the gripper, what it holds and what it touches. The
+mount is the gripper's fixed joint (the Robotiq's `WristFixedJoint`) when it is
+a link of the arm's articulation; otherwise the arm's last joint, which also
+carries the last arm link's weight. It adds no mass or geometry. The arm needs
+`end_effector_prim`.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `world` | string | Yes | | The world component's name. |
 | `arm` | string | Yes* | the frame parent | The arm component to measure. Set the frame's `parent` to the same arm, with no translation or orientation. |
-| `filter_s` | float | No | `0.02` | Low-pass time constant in simulator seconds, applied on each read. `0` reads the raw value. |
+| `filter_s` | float | No | `0.02` | Low-pass time constant in simulator seconds, applied on every physics step. `0` reads the latest raw step value. |
 | `force_noise_n` | float | No | `0` | Force noise, a standard deviation in N on each axis. |
 | `torque_noise_nm` | float | No | `0` | Torque noise, a standard deviation in N·m on each axis. |
 | `seed` | int | No | `0` | Seeds the noise so a run repeats. |
-| `joint` | string | No | the arm's last joint | Measure the incoming force of this joint's child link instead, for example a gripper's fixed mount joint to leave the last arm link's weight out. |
+| `joint` | string | No | the gripper mount joint, else the arm's last joint | Measure the incoming force of this joint's child link instead. |
 | `mock_mass_kg` | float | No | `0` | Mock mode only: a tool of this mass hangs from the flange. |
 
 `GetReadings` returns `force` `{x, y, z}` in N and `torque` `{x, y, z}` in N·m
@@ -516,9 +518,9 @@ flange) and about its origin, minus any tare, plus `tared`. A hanging gripper
 reads its weight along +Z. Readings error until the arm is in the scene.
 `DoCommand` `{"command": "tare"}` returns `{"tared": true}` and later readings
 subtract the current one; `{"command": "untare"}` returns `{"tared": false}`.
-The measured link includes the arm's last link, so tare (or name the gripper's
-mount joint in `joint`) to read the tool alone; a tare holds for the pose it was
-taken in, since the last link's weight rotates with it.
+With no gripper mount the measured link includes the arm's last link, so tare to
+read the tool alone; that tare holds for the pose it was taken in, since the last
+link's weight rotates with it. `world.reset()` restarts the filter and keeps the tare.
 
 ```json
 {

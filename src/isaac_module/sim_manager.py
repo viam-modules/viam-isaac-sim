@@ -38,6 +38,7 @@ from .bodies import (
     MovementSensorHandle,
     MovementSensorSpec,
 )
+from .force_torque import ForceTorqueHandle
 from .world_state import (
     MAX_MESH_BYTES,
     Collider,
@@ -47,7 +48,6 @@ from .world_state import (
 )
 
 if TYPE_CHECKING:
-    from .force_torque import ForceTorqueHandle
     from .lidar import LidarHandle
     from .swerve import SwerveDrive
 
@@ -2511,6 +2511,9 @@ class SimManager:
             if isinstance(handle, IsaacArmHandle):
                 handle._target = None
                 handle._commanded = None
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, ForceTorqueHandle):
+                handle.on_world_reset()  # reset rewinds sim time
         swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
         for handle in swerve:  # before: no physics step during the reset drives a stale goal
             handle.on_world_reset()
@@ -2521,6 +2524,8 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, IsaacArmHandle):
                 handle.refresh_dofs()
+            elif isinstance(handle, ForceTorqueHandle):
+                handle.on_world_reset()  # drop anything sampled during the reset
 
     def reset(self) -> None:
         self._require_booted()
@@ -3289,7 +3294,6 @@ class SimManager:
         """A wrist wrench sensor on an already-created arm. Not cached: a
         reconfigure restarts the sensor, dropping its tare and filter state."""
         from .force_torque import (
-            ForceTorqueHandle,
             ForceTorqueSpec,
             isaac_source,
             mock_source,
@@ -3302,8 +3306,24 @@ class SimManager:
             raise ValueError(
                 f"force_torque {name!r}: arm {spec.arm!r} is not attached to the sim"
             )
+        if not self.mock:
+            arm = entry[1]
+            if not isinstance(arm, IsaacArmHandle):
+                raise ValueError(
+                    f"force_torque {name!r}: arm {spec.arm!r} is not an Isaac arm"
+                )
+            if arm._ee is None:
+                raise ValueError(
+                    f"force_torque {name!r}: set end_effector_prim on arm "
+                    f"{spec.arm!r}; the sensor frame is the arm's end-effector frame"
+                )
+        previous = self._handles.get(name)
+        if previous is not None and isinstance(previous[1], ForceTorqueHandle):
+            previous[1].close()  # a reconfigure: stop the old sampler first
         source = mock_source(self, spec) if self.mock else isaac_source(self, spec)
-        handle = ForceTorqueHandle(self, spec, source)
+        handle = ForceTorqueHandle(self, spec, source, f"force_torque_{name}")
+        if not self.mock:
+            self.run(handle.attach)
         self._handles[name] = (dict(attrs), handle)
         return handle
 
