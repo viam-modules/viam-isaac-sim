@@ -113,20 +113,24 @@ def _visual_material_properties(name: Any) -> dict[str, Any]:
 # stiffness 5e5), so a joint rings and reads as stuck or colliding. These
 # absolute gains held 0.10 deg with the shoulder at 31-37 N m. Arm attributes
 # drive_stiffness/drive_damping override them.
-_UR_DRIVE_GAINS: dict[str, float] = {"drive_stiffness": 20000.0, "drive_damping": 300.0}
+# Isaac's UR5e asset authors stiff drives (~5e5) with damping [21.7, 23.6, 234.5,
+# 90.4, 3.5, 0.25]: far underdamped, so joints ring and a move "fails to converge"
+# (seen in the sandbox on every rail-tending run). Measured on a UR5e + Robotiq
+# 2F-85: the authored stiffness with this damping passed rail-tending 4/4 and
+# depalletize 12/12. A softer stiffness (2e4) sagged 0.9 deg on the wrist.
+_UR5E_DRIVE_DAMPING: list[float] = [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]
 
 # Isaac's UR USDs reach +X at zero joints; ur5e.json and ur20.json reach -X,
 # so those assets spawn turned to match (ur3e.json already matches its USD).
 KNOWN_ASSETS: dict[str, dict[str, Any]] = {
     "ur3e": {
-        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur3e/ur3e.usd"],
         "kinematics": f"{_UR_KINEMATICS}/ur3e.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur5e": {
-        **_UR_DRIVE_GAINS,
+        "drive_damping": _UR5E_DRIVE_DAMPING,
         "usd": ["/Isaac/Robots/UniversalRobots/ur5e/ur5e.usd"],
         "kinematics": f"{_UR_KINEMATICS}/ur5e.json",
         "joint_names": UR_JOINT_NAMES,
@@ -134,25 +138,21 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "base_yaw_offset_deg": 180.0,
     },
     "ur10": {
-        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur10/ur10.usd"],
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur10e": {
-        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur10e/ur10e.usd"],
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur16e": {
-        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur16e/ur16e.usd"],
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur20": {
-        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur20/ur20.usd"],
         "kinematics": f"{_UR_KINEMATICS}/ur20.json",
         "joint_names": UR_JOINT_NAMES,

@@ -185,15 +185,13 @@ def test_usd_authoring_rejects_missing_joint():
         _author_arm_drive_gains(stage.GetPrimAtPath("/World/r"), ["a", "nope"], [1.0, 1.0], None)
 
 
-def test_only_ur_assets_default_to_the_stable_gains():
-    ur = {k for k, v in KNOWN_ASSETS.items() if k.startswith("ur") and "joint_names" in v}
-    assert ur == {"ur3e", "ur5e", "ur10", "ur10e", "ur16e", "ur20"}
-    for name in ur:
-        assert KNOWN_ASSETS[name]["drive_stiffness"] == 20000.0
-        assert KNOWN_ASSETS[name]["drive_damping"] == 300.0
-    for name in ("lite6", "uf850_g2", "franka"):
+def test_only_the_ur5e_defaults_its_damping():
+    assert KNOWN_ASSETS["ur5e"]["drive_damping"] == [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]
+    assert "drive_stiffness" not in KNOWN_ASSETS["ur5e"]
+    for name in ("ur3e", "ur10", "ur10e", "ur16e", "ur20", "lite6", "uf850_g2", "franka"):
         if name in KNOWN_ASSETS:
             assert "drive_stiffness" not in KNOWN_ASSETS[name]
+            assert "drive_damping" not in KNOWN_ASSETS[name]
 
 
 def _spawn(attrs, monkeypatch):
@@ -218,8 +216,8 @@ def _spawn(attrs, monkeypatch):
 
 def test_ur_asset_default_applied_and_attributes_override(monkeypatch):
     _, art = _spawn({"asset": "ur5e"}, monkeypatch)
-    assert art.controller.kps.reshape(-1).tolist() == [20000.0] * 6
-    assert art.controller.kds.reshape(-1).tolist() == [300.0] * 6
+    assert art.controller.kps.reshape(-1).tolist() == [7.0] * 6  # authored stiffness kept
+    assert art.controller.kds.reshape(-1).tolist() == [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]
     _, art = _spawn({"asset": "ur5e", "drive_stiffness": [1, 2, 3, 4, 5, 6], "drive_damping": 9}, monkeypatch)
     assert art.controller.kps.reshape(-1).tolist() == [1, 2, 3, 4, 5, 6]
     assert art.controller.kds.reshape(-1).tolist() == [9.0] * 6
@@ -236,6 +234,5 @@ def test_non_ur_asset_without_attributes_keeps_authored_drives(monkeypatch):
 def test_mock_arm_reports_gains():
     arm = MockArmHandle(SimpleNamespace(), "a", {"asset": "ur5e", "drive_damping": 12})
     meta = arm.dynamics_metadata()
-    assert meta["drive_stiffness"] == [20000.0] * 6
     assert meta["drive_damping"] == [12.0] * 6
     assert "drive_stiffness" not in MockArmHandle(SimpleNamespace(), "b", {}).dynamics_metadata()
