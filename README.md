@@ -408,6 +408,41 @@ and serves none. Stage units are converted to meters (`metersPerUnit`).
   "planning_geometry": "mesh", "visual_models": true }
 ```
 
+#### Mounting an arm on another robot
+
+`mount_prim` mounts a known `asset` (or a `usd_path`) on a link of a robot
+another component already spawned, such as an arm on a rail's carriage or on a
+mobile base's chassis, without one URDF holding both robots. The module
+references the asset under the mount robot's prim (`/World/rail/<arm name>`),
+removes its own articulation root, and fixes the mount link to the asset's root
+link (the link its first joint hangs off, or `base_link`), the way a gripper
+joins an arm. The asset's joints then appear in the mount robot's articulation
+and this arm drives them with the asset's `joint_names`; `initial_joint_positions_deg`
+and the known asset's kinematics and `base_yaw_offset_deg` keep working.
+`mount_position` (meters) and `mount_orientation_rpy_deg` place the arm's base in the
+mount link's frame. Make the mount robot's component the arm's Viam frame
+parent, with a frame translation equal to `mount_position`, so motion plans the
+combined chain. `position`, `orientation` and `prim_path` are not used.
+
+```json
+[
+  { "name": "rail", "api": "rdk:component:arm", "model": "viam-labs:isaac-sim:arm",
+    "attributes": { "world": "sim-world", "usd_path": "/path/to/rail.urdf",
+                    "joint_names": ["rail_joint"], "prim_path": "/World/rail",
+                    "end_effector_prim": "/World/rail/carriage" },
+    "frame": { "parent": "world" } },
+  { "name": "ur", "api": "rdk:component:arm", "model": "viam-labs:isaac-sim:arm",
+    "attributes": { "world": "sim-world", "asset": "ur5e",
+                    "mount_prim": "/World/rail/carriage",
+                    "mount_position": [0, 0, 0.05] },
+    "frame": { "parent": "rail", "translation": { "x": 0, "y": 0, "z": 50 } } }
+]
+```
+
+The mount robot is spawned first (the frame parent becomes a dependency). The
+mount link must be a rigid body of that robot's articulation; renaming the
+mounted arm needs a module restart.
+
 For timestamped controllers, arm `DoCommand` accepts
 `{"command":"set_joint_targets_radians","values":[q0,...,qN]}`. It validates
 one finite radians target per arm joint, latches them, and returns immediately without waiting

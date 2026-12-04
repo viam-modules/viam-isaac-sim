@@ -23,6 +23,16 @@ Attributes:
                                      overrides the known asset's joints (default:
                                      all DOFs). Lets several arms share one
                                      prim_path, each owning a joint subset.
+  mount_prim (string)              - mount this arm on a link of an articulation another
+                                     component already spawned (e.g. "/World/rail/carriage"):
+                                     the asset is spawned under that robot, fixed to the
+                                     link, and its joints join the robot's articulation.
+                                     Needs asset or usd_path; the mount robot's component
+                                     must be the frame parent (or in depends_on). Ignores
+                                     position/orientation (the link sets the pose).
+  mount_position ([x,y,z] meters)  - pose of the arm's base in the mount link's frame
+  mount_orientation_rpy_deg ([r,p,y]) - its orientation there (a known asset's
+                                     base_yaw_offset_deg is applied on top)
   move_timeout_sec (float)         - max time to wait for a move (default 30)
   max_joint_deg_s (float)          - optional positive per-joint velocity limit: latched
                                      joint targets ramp at this speed, and it is the
@@ -238,6 +248,48 @@ def _scales(handle: Any, count: int) -> list[float]:
     return [1000.0 if flag else 180.0 / math.pi for flag in flags]
 
 
+def _mount_dependency(config: ComponentConfig, attrs: Mapping[str, Any]) -> str | None:
+    """Validate the mount_prim attributes; return the mount robot's component
+    name (the frame parent, else the one depends_on entry)."""
+    mount_prim = attrs.get("mount_prim")
+    if mount_prim is None:
+        for key in ("mount_position", "mount_orientation_rpy_deg"):
+            if key in attrs:
+                raise ValueError(f"{config.name}: {key} needs mount_prim")
+        return None
+    name = config.name
+    if not isinstance(mount_prim, str) or not mount_prim.startswith("/"):
+        raise ValueError(f"{name}: mount_prim must be an absolute prim path")
+    if not (attrs.get("asset") or attrs.get("usd_path")):
+        raise ValueError(f'{name}: mount_prim needs "asset" or "usd_path" to mount')
+    for key in ("prim_path", "fixed_base_link"):
+        if attrs.get(key):
+            raise ValueError(f"{name}: {key} cannot be combined with mount_prim")
+    for key in ("mount_position", "mount_orientation_rpy_deg"):
+        value = attrs.get(key)
+        if value is not None and (
+            not isinstance(value, (list, tuple))
+            or len(value) != 3
+            or not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                for v in value
+            )
+        ):
+            raise ValueError(f"{name}: {key} must be three finite numbers")
+    parent = config.frame.parent.split(":")[0] if config.HasField("frame") else ""
+    if parent and parent != "world":
+        return parent
+    depends = [d for d in config.depends_on if d != attrs.get("world")]
+    if len(depends) == 1:
+        return depends[0]
+    raise ValueError(
+        f"{name}: mount_prim needs the mount robot's component as the frame parent "
+        "(so motion plans the combined chain) or as the one depends_on entry"
+    )
+
+
 class IsaacArm(Arm, EasyResource):
     MODEL: ClassVar[Model] = Model(ModelFamily(NAMESPACE, FAMILY), "arm")
 
@@ -274,6 +326,9 @@ class IsaacArm(Arm, EasyResource):
         _max_joint_deg_s2(attrs, config.name)
         _initial_joint_positions_deg(attrs, config.name)
         _joint_names(attrs, config.name)
+        mount = _mount_dependency(config, attrs)
+        if mount is not None and mount not in result[0]:
+            result = [*result[0], mount], result[1]
         if attrs.get("planning_geometry", "shapes") not in ("shapes", "mesh"):
             raise ValueError(f'{config.name}: planning_geometry must be "shapes" or "mesh"')
         if not isinstance(attrs.get("visual_models", False), bool):

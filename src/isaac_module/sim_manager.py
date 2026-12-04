@@ -3071,6 +3071,8 @@ class SimManager:
     def _create_arm_isaac(self, name: str, attrs: dict[str, Any]) -> "IsaacArmHandle":
         from .spatial import to_vec3
 
+        if attrs.get("mount_prim"):
+            return self._create_mounted_arm_isaac(name, attrs)
         usd, meta = self._resolve_usd(attrs)
         prim_path = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
         shared = self._arm_articulations.get(prim_path)
@@ -3174,6 +3176,173 @@ class SimManager:
         self._arm_articulations[prim_path] = art
         if usd:
             self._arm_usd_owners[prim_path] = name
+        return handle
+
+    def _mount_robot_path(self, mount_prim: str) -> str | None:
+        """Prim path of the spawned articulation that owns mount_prim: the
+        longest registered articulation prim containing it."""
+        owners = [
+            path
+            for path in self._arm_articulations
+            if mount_prim == path or mount_prim.startswith(path + "/")
+        ]
+        return max(owners, key=len) if owners else None
+
+    def _create_mounted_arm_isaac(
+        self, name: str, attrs: dict[str, Any]
+    ) -> "IsaacArmHandle":
+        """Mount a known asset (or usd_path) on a link of an articulation another
+        component already spawned, the way a gripper joins an arm: reference the
+        asset under that robot's prim, drop its own articulation roots, and fix
+        the mount link to the asset's root link. The asset's joints then appear
+        in the mount robot's articulation and this arm drives them."""
+        from pxr import Gf, PhysxSchema, Sdf, Usd, UsdPhysics
+
+        from .spatial import quat_from_euler_deg, to_vec3
+
+        mount_prim = str(attrs["mount_prim"])
+        usd, meta = self._resolve_usd(attrs)
+        if usd is None:
+            raise ValueError(f"arm {name!r}: mount_prim needs an asset or usd_path")
+        robot_path = self._mount_robot_path(mount_prim)
+        if robot_path is None:
+            raise ValueError(
+                f"arm {name!r}: mount_prim {mount_prim} is not in an articulation "
+                f"another component spawned (known: {sorted(self._arm_articulations)}); "
+                "list the mount robot's component in depends_on"
+            )
+        self._require_prim(mount_prim)
+        art = self._arm_articulations[robot_path]
+        prim_path = f"{robot_path}/{_prim_name(name)}"
+
+        if prim_path in self._arm_articulations:
+            # the arm was closed and is back: its prims are already mounted
+            handle = self._mounted_arm_handle(name, attrs, meta, art, prim_path)
+            self._arm_usd_owners[prim_path] = name
+            return handle
+
+        self._isaac.add_reference_to_stage(usd_path=usd, prim_path=prim_path)
+        self._require_prim(prim_path)
+        asset_prim = self._isaac.get_prim_at_path(prim_path)
+        for variant_set, selection in meta.get("variants", {}).items():
+            variants = asset_prim.GetVariantSets().GetVariantSet(variant_set)
+            if not variants.SetVariantSelection(selection):
+                raise ValueError(
+                    f"asset {attrs.get('asset')!r}: could not select "
+                    f"{variant_set}={selection!r}"
+                )
+        removed = _remove_articulation_roots(Usd, UsdPhysics, PhysxSchema, asset_prim)
+        LOGGER.info("arm %r removed nested articulation roots: %s", name, removed)
+
+        joint_order = attrs.get("joint_names") or meta.get("joint_names")
+        root_link = self._asset_root_link(Usd, asset_prim, prim_path, joint_order, meta)
+        if root_link is None:
+            raise ValueError(
+                f"arm {name!r}: could not find the asset's root link under "
+                f"{prim_path}; set joint_names (its first joint's parent link is "
+                "the root) or use an asset with a base_link"
+            )
+        pinned = _deactivate_world_joints(Usd, UsdPhysics, asset_prim)
+        if pinned:
+            LOGGER.info("arm %r deactivated world-anchoring joints: %s", name, pinned)
+
+        initial_deg = attrs.get("initial_joint_positions_deg")
+        if initial_deg is not None:
+            if not joint_order:
+                raise ValueError(
+                    f"arm {name!r}: initial_joint_positions_deg needs joint_names "
+                    "or a known asset so the joint order is defined"
+                )
+            _author_initial_joint_state(
+                asset_prim, joint_order, [float(v) for v in initial_deg]
+            )
+
+        local_position = to_vec3(attrs.get("mount_position"))
+        r, p, y = to_vec3(attrs.get("mount_orientation_rpy_deg"))
+        # the same yaw spawn applies to a known asset's root prim, so the asset's
+        # base frame (the one its kinematics are served in) is the mount frame
+        local_quat = _arm_base_orientation(
+            quat_from_euler_deg(r, p, y), float(meta.get("base_yaw_offset_deg", 0.0))
+        )
+        fixed_joint = UsdPhysics.FixedJoint.Define(
+            asset_prim.GetStage(), f"{prim_path}/MountFixedJoint"
+        )
+        fixed_joint.CreateBody0Rel().SetTargets([Sdf.Path(mount_prim)])
+        fixed_joint.CreateBody1Rel().SetTargets([Sdf.Path(root_link)])
+        fixed_joint.CreateLocalPos0Attr(Gf.Vec3f(*local_position))
+        fixed_joint.CreateLocalRot0Attr(
+            Gf.Quatf(local_quat[0], Gf.Vec3f(*local_quat[1:]))
+        )
+        fixed_joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
+        fixed_joint.CreateLocalRot1Attr(Gf.Quatf(1.0, Gf.Vec3f(0.0, 0.0, 0.0)))
+
+        # The mount robot's view was built before these DOFs existed; Isaac's
+        # reset reuses its cached defaults unless the view is invalidated.
+        view = art._articulation_view
+        view._is_initialized = False
+        view._physics_view = None
+        view._default_joints_state = None
+        self._reset_world()
+        self._arm_articulations[prim_path] = art
+        self._arm_usd_owners[prim_path] = name
+        handle = self._mounted_arm_handle(name, attrs, meta, art, prim_path, root_link)
+        return handle
+
+    def _asset_root_link(
+        self,
+        usd: Any,
+        asset_prim: Any,
+        prim_path: str,
+        joint_order: Sequence[str] | None,
+        meta: dict[str, Any],
+    ) -> str | None:
+        """The asset's root rigid link: metadata `root_link`, else the link its
+        first joint hangs off, else a prim named base_link."""
+        if meta.get("root_link"):
+            return f"{prim_path}/{meta['root_link']}"
+        if joint_order:
+            parent = _joint_parent_link(asset_prim, joint_order[0])
+            if parent:
+                return parent
+        base = next(
+            (p for p in _prim_range(usd, asset_prim) if p.GetName() == "base_link"),
+            None,
+        )
+        return str(base.GetPath()) if base is not None else None
+
+    def _mounted_arm_handle(
+        self,
+        name: str,
+        attrs: dict[str, Any],
+        meta: dict[str, Any],
+        art: Any,
+        prim_path: str,
+        root_link: str | None = None,
+    ) -> "IsaacArmHandle":
+        from pxr import Usd
+
+        from .spatial import quat_from_euler_deg
+
+        handle = self._isaac_arm_handle(
+            name, attrs, meta, art, prim_path, link_base=True
+        )
+        if root_link is None:
+            joint_order = attrs.get("joint_names") or meta.get("joint_names")
+            root_link = self._asset_root_link(
+                Usd,
+                self._isaac.get_prim_at_path(prim_path),
+                prim_path,
+                joint_order,
+                meta,
+            )
+        if root_link is not None:
+            # GetEndPosition is reported in the arm's base frame: the mount
+            # link's live pose, un-yawed by the asset's base_yaw_offset_deg
+            handle._base_prim = self._isaac.SingleXFormPrim(root_link)
+            yaw = float(meta.get("base_yaw_offset_deg", 0.0))
+            handle._base_prim_offset = (
+                quat_from_euler_deg(0.0, 0.0, -yaw) if yaw else None
+            )
         return handle
 
     def _isaac_arm_handle(
@@ -4410,6 +4579,7 @@ class ArmHandle:
     _base_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
     _base_orientation: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
     _base_prim: Any = None  # custom arms: the link the first joint hangs off
+    _base_prim_offset: tuple[float, float, float, float] | None = None  # base = link * this
     # per joint_names() entry: True for a prismatic joint (native meters, Viam mm);
     # empty means every joint is revolute (native radians, Viam degrees)
     prismatic: tuple[bool, ...] = ()
@@ -4514,6 +4684,10 @@ class ArmHandle:
 
         def _read():  # both poses from the same physics step
             base_position, base_rotation = _pose_floats(self._base_prim.get_world_pose())
+            if self._base_prim_offset is not None:
+                from .spatial import quat_mul
+
+                base_rotation = quat_mul(base_rotation, self._base_prim_offset)
             return pose_in_frame(
                 base_position, base_rotation, *self._end_pose_on_sim_thread()
             )
@@ -6439,6 +6613,24 @@ def _remove_articulation_roots(
         prim.RemoveAPI(usd_physics.ArticulationRootAPI)
         removed.append(str(prim.GetPath()))
     return removed
+
+
+def _deactivate_world_joints(
+    usd: Any, usd_physics: Any, root_prim: Any
+) -> list[str]:
+    """Deactivate fixed joints under root_prim that anchor a body to the world
+    (no body0): an asset authored standalone pins its base that way, which would
+    hold a mounted arm in place instead of letting it ride its mount link."""
+    anchors = []
+    for prim in _prim_range(usd, root_prim):
+        if prim.IsInstanceProxy() or not prim.IsA(usd_physics.FixedJoint):
+            continue
+        rel = prim.GetRelationship("physics:body0")
+        if not rel or not rel.GetTargets():
+            anchors.append(prim)
+    for prim in anchors:
+        prim.SetActive(False)
+    return [str(prim.GetPath()) for prim in anchors]
 
 
 def _pad_collision_status(
