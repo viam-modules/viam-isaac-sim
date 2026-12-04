@@ -393,17 +393,17 @@ def test_read_nothing_hit_is_max_and_all_own_is_max():
     assert h.readings() == {"distance": 4.0}
 
 
-def test_read_caches_prim_and_links_until_reset():
+def test_read_rereads_pose_and_caches_links_until_reset():
     h, sim, query = make_handle(lambda o, d: [])
+    before = len(FakeXform.created)
     h.readings()
     h.readings()
-    assert len(FakeXform.created) == 1
-    assert FakeXform.created[0].reset is False
+    # the mount's pose is read fresh each time (a cached wrapper went stale in Isaac)
+    assert len(FakeXform.created) - before == 2
     assert h.computed == 1
     sim._reset_epoch += 1
     h.readings()
     assert h.computed == 2
-    assert len(FakeXform.created) == 1
 
 
 def test_read_raises_when_not_playing():
