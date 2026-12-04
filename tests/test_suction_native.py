@@ -59,6 +59,9 @@ class FakeWorld:
     def get_physics_dt(self):
         return 0.01
 
+    def reset(self):
+        self.resets = getattr(self, "resets", 0) + 1
+
 
 @pytest.fixture
 def manager(monkeypatch):
