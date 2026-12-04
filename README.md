@@ -449,12 +449,35 @@ puts the tip in the wrong place.
 | `cup_height_m` | `0.02` | cup length from the mount to the tip |
 | `reach_m` | `0.01` | how far past the tip a part's surface may be and still be picked |
 | `max_payload_kg` | none | a part heavier than this is not picked |
+| `suction_backend` | `"native"` | `"native"` uses Isaac's surface gripper; `"weld"` uses the module's own search and fixed joint (see below) |
+| `coaxial_force_limit_n` | none | native only: pulling the part off along the cup axis with more than this force releases it |
+| `shear_force_limit_n` | none | native only: sliding the part sideways with more than this force releases it |
 
-`reach_m` and `max_payload_kg` apply on reconfigure. The cup's size and mount
+With no force limit set, a hold is effectively unbreakable (1e6 N).
+`reach_m`, `max_payload_kg` and the force limits apply on reconfigure. The cup's size and mount
 are authored into the stage once, so changing them logs a warning and needs a
 module restart; until then `GetGeometries` keeps serving the cup as authored.
 
-`Grab` looks for the free rigid prop that the cup's axis enters nearest the tip:
+By default (`suction_backend: "native"`) the cup runs on Isaac's own
+`isaacsim.robot.surface_gripper` extension, which the module enables the first
+time a suction gripper is created. The module authors an Isaac `SurfaceGripper`
+prim under the cup, with one attachment-point joint at the cup tip (body0 is
+the parent link, the cup axis is the joint's forward axis, all six axes locked).
+`reach_m` is the gripper's max grip distance and the force limits are its
+coaxial and shear limits. `Grab` closes the gripper and waits while it is
+closing, retrying for 0.25 s; it returns `true` if the extension attached a
+part and `false` if none was in reach by then. Isaac decides which part it
+attaches to, so the entry-surface search below does not apply. The module then
+accepts the part only if it is a movable prop declared in the world's `props`
+(not `fixed`, not a kinematic body) and within `max_payload_kg`; otherwise it
+opens the gripper again and `Grab` returns `false`. `meta.held_prop` comes from
+the extension's gripped objects. If the extension or its schema cannot be
+imported, or the gripper cannot be created, the module logs a warning and uses
+the `"weld"` backend instead. The extension's hold breaks when a force limit is
+exceeded, and `IsHoldingSomething` then reports `false`.
+
+With `suction_backend: "weld"`, `Grab` looks for the free rigid prop that the
+cup's axis enters nearest the tip:
 the surface where the axis enters the prop's collider box has to be between 2 mm
 inside the tip and `reach_m` past it (a tip buried deep inside a large collider
 does not match). Equal distances go to the lower prop name. Sphere and capsule
@@ -473,15 +496,16 @@ prop's configured `mass` where that is not authored. When `max_payload_kg` is
 set and neither is known, the prop is still picked and `IsHoldingSomething`
 reports `meta.payload_unknown: true`; it is `false` otherwise.
 
-`Open` and `Stop` remove the joint. `IsHoldingSomething` reports whether a
-joint exists (it ignores `sensorless`), `meta.held_prop` names the prop, and
+`Open` and `Stop` release the part (the native backend opens the gripper; the
+weld backend removes the joint). `IsHoldingSomething` reports whether the
+gripper is holding a part (it ignores `sensorless`), `meta.held_prop` names the prop, and
 there are no `jaw_*` keys because the cup is binary. `GetCurrentInputs` is `[1]`
 while holding and `[0]` otherwise, and `policy_metadata` reports
 `gripper_mode: binary`. A world reset, or moving the held prop with
 `set_prop_pose` or `park_props`, releases it first. The cup only picks props
 declared in the world's `props`.
 
-Mock mode runs the same search from the mock arm's fixed end pose and does not
+Mock mode ignores `suction_backend` and runs the weld backend's search from the mock arm's fixed end pose and does not
 move the prop. Mock cube props are rigid bodies; a mock `usd` prop is one only
 when it has a `mass` or `rigid_body: true`, and `kinematic: true` excludes it.
 
