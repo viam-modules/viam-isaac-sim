@@ -171,8 +171,8 @@ class IsaacGripper(Gripper, EasyResource):
                     config.name,
                 )
             attrs.setdefault("jaw_layout", "wide")
-        if not (meta.get("integrated_arm_asset") or meta.get("joints_on_arm")):
-            attrs.setdefault("parent_prim", _default_parent_prim(str(attrs["arm"])))
+        # parent_prim defaults in the sim to the arm's own prim/wrist_3_link: an
+        # arm mounted on another robot (mount_prim) lives under that robot's prim
         self._timeout = float(attrs.get("grab_timeout_sec", DEFAULT_TIMEOUT_S))
         self._sensorless = sensorless
         self._active_grip = False
