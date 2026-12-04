@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -587,6 +588,71 @@ the component the prim belongs to, not `world` (rejected).
   }
 }
 ```
+
+### range_sensor attributes
+
+A cone of PhysX raycasts cast when you read it, reporting the nearest hit as
+`distance` in meters (like RDK's ultrasonic sensor). Same attributes and
+readings as the MuJoCo module's `range_sensor`, and the same mounting: a MuJoCo
+config that places the sensor with a `frame` whose parent is a base (translation
+in mm, orientation in the base's Viam axes: +X right, +Y forward) works
+unchanged. Isaac wheeled-base frames stay at the spawn, so the sensor is
+attached to a prim and rides with it: `parent_prim` defaults to the frame
+parent base's `chassis_link` under its `prim_path` (just `prim_path` when it has
+no `chassis_link`; swerve bases default to `base_link`). The frame is rotated
+from Viam base axes into that prim's axes (+X forward, the default
+`parent_prim_rpy_deg` of `[0, 0, -90]`); set `parent_prim_rpy_deg` to override,
+e.g. `[0, 0, 0]` for a parent whose axes already match its prim. The frame
+parent is a dependency, so the sensor builds after its base. The sensor's +X is
+the cone axis, so a frame with no orientation points the cone along Viam +X
+(right), as in MuJoCo.
+
+Without a frame (or to mount on a specific link of a base or arm), set
+`parent_prim` and `local_position` / `local_orientation_rpy_deg`; these win over
+the frame. `parent_prim` is required unless the frame's parent is a base.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `frame` | frame | No | | Mount pose relative to a base (see above). |
+| `parent_prim` | string | Unless `frame.parent` is a base | the base's chassis prim | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
+| `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,-90]` for a base parent, else `[0,0,0]` | Rotation from the frame parent's Viam axes into the prim's axes. |
+| `local_position` | [x, y, z] m | No | from `frame`, else `[0,0,0]` | Sensor origin in the parent prim's frame. |
+| `local_orientation_rpy_deg` | [r, p, y] | No | from `frame`, else `[0,0,0]` | Sensor orientation in the parent prim's frame; the sensor's +X is the cone axis. |
+| `cone_deg` | float | No | `20` | Full cone angle, at least 0 and under 180. `0` is a single ray along +X. |
+| `rings` | int | No | `2` | Rings of rays around the axis ray. Ring `i` sits at `i / rings * cone_deg / 2` off the axis. |
+| `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. |
+| `range_min_m` | float | No | `0.02` | At least 0. Nearer hits read as `range_min_m`. |
+| `range_max_m` | float | No | `4` | The reading when nothing is hit within range. |
+| `mock_distance_m` | float | No | `range_max_m` | Mock mode only: the reading, clamped to the range. |
+
+Numeric attributes must be finite. `GetReadings` returns `{"distance": <m>}`;
+`DoCommand` returns `{}`; reading while the simulation is paused returns an
+error rather than a distance. All attributes apply live. A level cone sees the
+floor if it is mounted low: pitch the sensor up by about half the cone, or use
+`cone_deg: 0`.
+
+```json
+{
+  "name": "bumper",
+  "model": "viam-labs:isaac-sim:range_sensor",
+  "type": "sensor",
+  "frame": {
+    "parent": "my-jetbot",
+    "translation": { "x": 0, "y": 60, "z": 20 },
+    "orientation": { "type": "quaternion", "value": { "w": 0.7071, "x": 0, "y": 0, "z": 0.7071 } }
+  },
+  "attributes": {
+    "world": "sim-world",
+    "cone_deg": 0,
+    "range_max_m": 1.5
+  }
+}
+```
+
+The frame is in Viam base axes (60 mm forward along +Y; a +90 degree yaw turns
+the sensor's +X onto the base's +Y), and the base's `chassis_link` supplies the
+mount prim.
 
 ### Policy execution
 

@@ -1,5 +1,5 @@
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from viam.proto.app.robot import ComponentConfig
 from viam.logging import getLogger
@@ -141,6 +141,63 @@ def apply_lidar_frame_to_attrs(
         attrs[f"{prefix}position"] = list(position)
     if quat is not None:
         attrs[f"{prefix}orientation_wxyz"] = list(quat)
+    return attrs
+
+
+# Viam base axes (+X right, +Y forward) -> a prim whose +X is forward, +Y left
+BASE_AXES_TO_PRIM_RPY_DEG = (0.0, 0.0, -90.0)
+
+
+def frame_parent(config: ComponentConfig) -> Optional[str]:
+    """The component the frame hangs off, or None for world / no frame."""
+    if config.HasField("frame") and config.frame.parent not in ("", "world"):
+        return config.frame.parent
+    return None
+
+
+def apply_range_sensor_frame_to_attrs(
+    config: ComponentConfig,
+    attrs: Dict[str, Any],
+    base_mount_prim: Callable[[str], Optional[str]],
+) -> Dict[str, Any]:
+    """Fold a Viam frame into the range sensor's mount. The frame's parent
+    must be what the sensor rides on; its pose is in that parent's Viam axes.
+    When the parent is a base (+Y forward) the pose is rotated into the mount
+    prim's axes (+X forward); `parent_prim_rpy_deg` overrides that rotation
+    (e.g. [0,0,0] for a parent whose axes already match its prim).
+    Explicit parent_prim / local_position / local_orientation_* win over the
+    frame; parent_prim defaults to the base's mount prim."""
+    attrs = dict(attrs)
+    offset = attrs.pop("parent_prim_rpy_deg", None)
+    parent = frame_parent(config)
+    if parent is None:
+        return attrs
+    base_prim = base_mount_prim(parent)
+    if not attrs.get("parent_prim"):
+        if base_prim is None:
+            raise ValueError(
+                f'{config.name}: frame parent "{parent}" is not a configured '
+                'base, so set "parent_prim" to the prim the sensor is mounted on'
+            )
+        attrs["parent_prim"] = base_prim
+    if offset is not None:
+        rpy = tuple(float(v) for v in offset)
+        if len(rpy) != 3 or not all(math.isfinite(v) for v in rpy):
+            raise ValueError(f"{config.name}: parent_prim_rpy_deg must be 3 finite numbers")
+    else:
+        rpy = BASE_AXES_TO_PRIM_RPY_DEG if base_prim is not None else (0.0, 0.0, 0.0)
+    r = quat_from_euler_deg(*rpy)
+    position, quat = frame_pose(config)
+    if position is not None and attrs.get("local_position") is None:
+        attrs["local_position"] = list(quat_rotate(r, position))
+    has_orientation = (
+        attrs.get("local_orientation_rpy_deg") is not None
+        or attrs.get("local_orientation_wxyz") is not None
+    )
+    if not has_orientation:
+        attrs["local_orientation_wxyz"] = list(
+            quat_mul(r, quat if quat is not None else (1.0, 0.0, 0.0, 0.0))
+        )
     return attrs
 
 
