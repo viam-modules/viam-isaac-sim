@@ -82,10 +82,12 @@ def authored(monkeypatch):
             UsdPhysics=SimpleNamespace(
                 Joint=_Joint,
                 RevoluteJoint=_RevoluteJoint,
+                PrismaticJoint=_PrismaticJoint,
                 DriveAPI=SimpleNamespace(
                     Apply=lambda prim, axis: _recorder(prim, f"drive:{axis}")
                 ),
             ),
+            UsdGeom=SimpleNamespace(GetStageMetersPerUnit=lambda stage: 1.0),
             PhysxSchema=SimpleNamespace(
                 JointStateAPI=SimpleNamespace(
                     Apply=lambda prim, axis: _recorder(prim, f"state:{axis}")
@@ -130,11 +132,26 @@ def test_initial_pose_rejects_a_missing_joint(authored):
         _author_initial_joint_state(root, UR_JOINT_NAMES, HOME_DEG)
 
 
-def test_initial_pose_rejects_a_non_revolute_joint(authored):
-    root = _ur_prim({"elbow_joint": _PrismaticJoint})
-    with pytest.raises(ValueError, match="elbow_joint.*not revolute"):
+def test_initial_pose_rejects_a_joint_that_is_neither_revolute_nor_prismatic(authored):
+    root = _ur_prim({"elbow_joint": _Joint})
+    with pytest.raises(ValueError, match="elbow_joint.*neither revolute nor prismatic"):
         _author_initial_joint_state(root, UR_JOINT_NAMES, HOME_DEG)
     assert authored == {}  # validated before any joint was written
+
+
+def test_prismatic_initial_pose_is_mm_authored_as_a_linear_drive_in_meters(authored):
+    root = _Prim("/World/rail", children=[_Prim("/World/rail/rail_joint", _PrismaticJoint)])
+    _author_initial_joint_state(root, ["rail_joint"], [1300.0])
+    assert authored[("rail_joint", "drive:linear.target")] == pytest.approx(1.3)
+    assert authored[("rail_joint", "state:linear.position")] == pytest.approx(1.3)
+    assert authored[("rail_joint", "state:linear.velocity")] == 0.0
+
+
+def test_initial_native_units():
+    assert sim_manager._initial_native([90.0, 500.0], [False, True]) == pytest.approx(
+        [math.pi / 2, 0.5]
+    )
+    assert sim_manager._initial_native([180.0], []) == pytest.approx([math.pi])
 
 
 def test_validation_alone_writes_nothing_and_returns_joints_in_order(authored):
@@ -148,9 +165,9 @@ def test_validation_alone_writes_nothing_and_returns_joints_in_order(authored):
 def test_shared_pose_check_rejects_before_any_handle_or_authoring(authored):
     manager = object.__new__(SimManager)
     manager._isaac = SimpleNamespace(get_prim_at_path=lambda path: _ur_prim(
-        {"shoulder_pan_joint": _PrismaticJoint}
+        {"shoulder_pan_joint": _Joint}
     ))
-    with pytest.raises(ValueError, match="shoulder_pan_joint.*not revolute"):
+    with pytest.raises(ValueError, match="shoulder_pan_joint.*neither revolute nor prismatic"):
         manager._check_shared_initial_pose(
             "arm", {"initial_joint_positions_deg": HOME_DEG}, KNOWN_ASSETS["ur20"],
             "/World/arm",

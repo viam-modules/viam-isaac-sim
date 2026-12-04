@@ -849,7 +849,8 @@ def _validate_initial_joint_state(
 ) -> list[Any]:
     """Check an initial pose against the stage without writing anything: one
     value per joint, every joint present under the prim, every joint revolute
-    (the values are degrees). Returns the joint prims in joint_names order."""
+    (degrees) or prismatic (mm, Viam's unit). Returns the joint prims in
+    joint_names order."""
     from pxr import Usd, UsdPhysics
 
     if len(positions_deg) != len(joint_names):
@@ -870,10 +871,10 @@ def _validate_initial_joint_state(
                 f"initial_joint_positions_deg: joint {name!r} not found under "
                 f"{asset_prim.GetPath()}"
             )
-        if not joint.IsA(UsdPhysics.RevoluteJoint):
+        if not (joint.IsA(UsdPhysics.RevoluteJoint) or joint.IsA(UsdPhysics.PrismaticJoint)):
             raise ValueError(
-                f"initial_joint_positions_deg: joint {name!r} is not revolute "
-                "(only revolute joints are supported)"
+                f"initial_joint_positions_deg: joint {name!r} is neither revolute "
+                "nor prismatic"
             )
         found.append(joint)
     return found
@@ -889,13 +890,34 @@ def _author_initial_joint_state(
     from pxr import PhysxSchema, UsdPhysics
 
     joints = _validate_initial_joint_state(asset_prim, joint_names, positions_deg)
-    for joint, degrees in zip(joints, positions_deg):
-        UsdPhysics.DriveAPI.Apply(joint, "angular").CreateTargetPositionAttr(
-            float(degrees)
-        )
-        state = PhysxSchema.JointStateAPI.Apply(joint, "angular")
-        state.CreatePositionAttr(float(degrees))
+    for joint, value in zip(joints, positions_deg):
+        if joint.IsA(UsdPhysics.PrismaticJoint):
+            # Viam mm -> stage units (USD linear drives and joint state use them)
+            kind, native = "linear", _mm_to_stage_units(joint, float(value))
+        else:
+            kind, native = "angular", float(value)  # USD angular units are degrees
+        UsdPhysics.DriveAPI.Apply(joint, kind).CreateTargetPositionAttr(native)
+        state = PhysxSchema.JointStateAPI.Apply(joint, kind)
+        state.CreatePositionAttr(native)
         state.CreateVelocityAttr(0.0)
+
+
+def _mm_to_stage_units(joint: Any, mm: float) -> float:
+    from pxr import UsdGeom
+
+    stage = joint.GetStage() if hasattr(joint, "GetStage") else None
+    meters_per_unit = UsdGeom.GetStageMetersPerUnit(stage) if stage is not None else 1.0
+    return mm / 1000.0 / (meters_per_unit or 1.0)
+
+
+def _initial_native(values: Sequence[float], prismatic: Sequence[bool]) -> list[float]:
+    """initial_joint_positions_deg in Viam units (deg, or mm for a prismatic
+    joint) as the articulation's native units (rad, or m)."""
+    flags = list(prismatic) + [False] * (len(values) - len(prismatic))
+    return [
+        float(v) / 1000.0 if slide else math.radians(float(v))
+        for v, slide in zip(values, flags)
+    ]
 
 
 def _arm_base_orientation(
@@ -3251,7 +3273,7 @@ class SimManager:
         )
         art = handle._art
         indices = list(handle._joint_indices)
-        radians = np.asarray([math.radians(v) for v in degrees], dtype=float)
+        radians = np.asarray(_initial_native(degrees, handle.prismatic), dtype=float)
         zeros = np.zeros(len(indices), dtype=float)
         default = art.get_joints_default_state()
         if default is not None and default.positions is not None:
@@ -3338,6 +3360,10 @@ class SimManager:
         if hasattr(root, "GetStage"):  # a real USD prim (unit-test stand-ins lack one)
             sliding = _prismatic_joint_names(root)
             handle.prismatic = tuple(joint in sliding for joint in handle.joint_names())
+            if initial_deg is not None and any(handle.prismatic):
+                # the handle was seeded in radians before the joint kinds were known
+                handle._target = _initial_native(initial_deg, handle.prismatic)
+                handle._commanded = list(handle._target)
         # (stand-in roots in some unit tests have no prim API)
         if link_base and not meta and handle.joint_names() and hasattr(root, "GetChildren"):
             base_link = _joint_parent_link(root, handle.joint_names()[0])
