@@ -4,15 +4,24 @@ readings as the MuJoCo module's range_sensor.
 
 Attributes:
   world (string, required)       - name of the viam-labs:isaac-sim:world component
-  parent_prim (string, required) - prim the sensor is mounted on (a link of a
-                                   base or arm, or a world-fixed Xform); it
-                                   ignores that prim's whole robot
-  local_position ([x,y,z] m)     - sensor origin in the parent prim's frame
-  local_orientation_rpy_deg      - [roll, pitch, yaw] of the sensor in that frame;
-                                   the sensor's +X is the cone axis
+  frame                          - mount, as in the MuJoCo module: frame.parent is
+                                   a base (or the component owning parent_prim),
+                                   translation in mm, orientation in the parent's
+                                   Viam axes (+Y forward for a base); the sensor's
+                                   +X is the cone axis. parent_prim defaults to
+                                   the base's chassis_link (else its prim_path)
+  parent_prim (string)           - prim the sensor is mounted on (a link of a
+                                   base or arm, or a world-fixed Xform); required
+                                   unless the frame's parent is a base
+  parent_prim_rpy_deg            - rotation from the frame parent's Viam axes to
+                                   the prim's; default [0,0,-90] (base +Y forward
+                                   -> prim +X forward) when the parent is a base
+  local_position ([x,y,z] m)     - overrides the frame: origin in the prim's frame
+  local_orientation_rpy_deg      - overrides the frame: [roll, pitch, yaw] of the
+                                   sensor in the prim's frame
   cone_deg (float, default 20)   - full cone angle, 0 <= cone < 180; 0 = one ray
   rings (int, default 2), rays_per_ring (int, default 8)
-  range_min_m (0.02), range_max_m (4)
+  range_min_m (0.02, >= 0), range_max_m (4)
   mock_distance_m (float)        - mock mode only: the reading (default range_max_m)
 
 GetReadings: {"distance": meters}. DoCommand returns {}. All attributes apply
@@ -34,7 +43,12 @@ from viam.utils import SensorReading, ValueTypes
 from .. import FAMILY, NAMESPACE
 from ..range_sensor import RangeSensorHandle, RangeSpec
 from ..sim_manager import SimManager
-from .utils import get_attrs, validate_sim_component
+from .utils import (
+    apply_range_sensor_frame_to_attrs,
+    frame_parent,
+    get_attrs,
+    validate_sim_component,
+)
 
 
 class IsaacRangeSensor(Sensor, EasyResource):
@@ -56,16 +70,32 @@ class IsaacRangeSensor(Sensor, EasyResource):
     def validate_config(
         cls, config: ComponentConfig
     ) -> Tuple[Sequence[str], Sequence[str]]:
+        attrs = get_attrs(config)
+        parent = frame_parent(config)
+        if parent is not None and not attrs.get("parent_prim"):
+            attrs["parent_prim"] = "/pending"  # resolved from the base at reconfigure
         try:
-            RangeSpec.from_attrs(get_attrs(config))
+            RangeSpec.from_attrs(attrs)
         except ValueError as e:
             raise ValueError(f"{config.name}: {e}") from None
-        return validate_sim_component(config, needs_source=False)
+        required, optional = validate_sim_component(config, needs_source=False)
+        if parent is not None and parent not in required:
+            required = [*required, parent]  # build after the base it rides on
+        return required, optional
 
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
-        self._handle = SimManager.get().create_range_sensor(self.name, get_attrs(config))
+        manager = SimManager.get()
+        try:
+            attrs = apply_range_sensor_frame_to_attrs(
+                config, get_attrs(config), manager.base_mount_prim
+            )
+            RangeSpec.from_attrs(attrs)
+        except ValueError as e:
+            msg = str(e)
+            raise ValueError(msg if msg.startswith(f"{config.name}:") else f"{config.name}: {msg}") from None
+        self._handle = manager.create_range_sensor(self.name, attrs)
 
     def _h(self) -> RangeSensorHandle:
         if self._handle is None:

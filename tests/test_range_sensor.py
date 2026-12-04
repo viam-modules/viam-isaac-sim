@@ -1,6 +1,8 @@
 import asyncio
 import math
 import threading
+from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 from viam.proto.app.robot import ComponentConfig
@@ -11,11 +13,14 @@ from isaac_module.range_sensor import (
     MockRangeSensorHandle,
     RangeSpec,
     measure,
-    own_root,
+    IsaacRangeSensorHandle,
+    is_own,
+    own_link_paths,
     ray_directions,
     under,
 )
-from isaac_module.sim_manager import SimManager
+from isaac_module.models.utils import apply_range_sensor_frame_to_attrs
+from isaac_module.sim_manager import MockBaseHandle, SimManager
 
 BASE = {"world": "w", "parent_prim": "/World/bot/chassis"}
 
@@ -48,7 +53,14 @@ def manager(monkeypatch):
         {"rings": 0},
         {"rays_per_ring": 0},
         {"rings": 1.5},
-        {"range_min_m": 0},
+        {"range_min_m": -0.1},
+        {"range_min_m": float("nan")},
+        {"range_max_m": float("inf")},
+        {"cone_deg": float("nan")},
+        {"local_position": 0.5},
+        {"local_position": [0, float("inf"), 0]},
+        {"local_orientation_rpy_deg": [0, float("nan"), 0]},
+        {"mock_distance_m": float("nan")},
         {"range_max_m": -1},
         {"range_min_m": 2, "range_max_m": 1},
         {"range_min_m": 1, "range_max_m": 1},
@@ -134,28 +146,6 @@ def test_under():
     assert not under("", "/World/bot")
 
 
-def test_own_root_articulation_on_robot_prim():
-    roots = {"/World/bot"}
-    assert own_root("/World/bot/chassis", roots.__contains__, lambda p: False) == "/World/bot"
-
-
-def test_own_root_on_link_uses_parent():
-    roots = {"/World/arm/base_link"}
-    assert (
-        own_root("/World/arm/base_link/x", roots.__contains__, lambda p: p in roots)
-        == "/World/arm"
-    )
-
-
-def test_own_root_link_directly_under_world_stays():
-    roots = {"/World/bot"}
-    assert own_root("/World/bot/c", roots.__contains__, lambda p: True) == "/World/bot"
-
-
-def test_own_root_none_is_mount_prim():
-    assert own_root("/World/fixture/", lambda p: False, lambda p: False) == "/World/fixture"
-
-
 def test_mock_default_and_override():
     assert MockRangeSensorHandle(spec(range_max_m=2.5)).readings() == {"distance": 2.5}
     assert MockRangeSensorHandle(spec(mock_distance_m=0.8)).readings() == {"distance": 0.8}
@@ -171,3 +161,253 @@ def test_resource_get_readings_and_do_command(manager):
     sensor.reconfigure(cfg2, {})
     assert asyncio.run(sensor.get_readings()) == {"distance": 3.0}
     asyncio.run(sensor.close())
+
+
+# ---- config validation ----
+
+
+def test_range_min_zero_allowed():
+    IsaacRangeSensor.validate_config(config(range_min_m=0))
+    assert spec(range_min_m=0).range_min_m == 0.0
+    assert measure(spec(range_min_m=0), lambda d: 0.0) == 0.0
+
+
+def test_scalar_local_position_names_component():
+    with pytest.raises(ValueError, match="bumper.*local_position"):
+        IsaacRangeSensor.validate_config(config(local_position=0.5))
+
+
+# ---- frame folding ----
+
+# MuJoCo examples/mobile-nav/rover-avoid.json bumper-left
+BUMPER_QUAT = {"w": 0.67189, "x": 0.07707, "y": -0.07062, "z": 0.73324}
+
+
+def frame_config(parent="rover", translation=(-60, 155, 80), quat=BUMPER_QUAT, **attrs):
+    cfg = ComponentConfig(
+        name="bumper-left", attributes=dict_to_struct({"world": "w", **attrs})
+    )
+    cfg.frame.parent = parent
+    cfg.frame.translation.x, cfg.frame.translation.y, cfg.frame.translation.z = translation
+    if quat is not None:
+        q = cfg.frame.orientation.quaternion
+        q.w, q.x, q.y, q.z = quat["w"], quat["x"], quat["y"], quat["z"]
+    return cfg
+
+
+def lookup(name):
+    return {"rover": "/World/rover/chassis"}.get(name)
+
+
+def test_frame_only_config_folds_into_prim_axes():
+    from isaac_module.spatial import quat_rotate
+
+    cfg = frame_config()
+    IsaacRangeSensor.validate_config(cfg)  # no parent_prim needed
+    attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
+    assert attrs["parent_prim"] == "/World/rover/chassis"
+    # Viam base axes (x right, y forward) -> prim axes (x forward, y left)
+    assert attrs["local_position"] == pytest.approx([0.155, 0.06, 0.08])
+    s = RangeSpec.from_attrs(attrs)
+    axis = quat_rotate(s.local_orientation_wxyz, (1.0, 0.0, 0.0))
+    # the bumper's cone points out the front of the rover (prim +X), within ~13 degrees of it
+    assert axis[0] > 0.95 and abs(axis[1]) < 0.1 and 0.15 < axis[2] < 0.25  # tilted up ~12 deg
+
+
+def test_frame_without_orientation_points_along_viam_right():
+    from isaac_module.spatial import quat_rotate
+
+    cfg = frame_config(translation=(0, 100, 0), quat=None)
+    attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
+    assert attrs["local_position"] == pytest.approx([0.1, 0.0, 0.0])
+    axis = quat_rotate(RangeSpec.from_attrs(attrs).local_orientation_wxyz, (1.0, 0.0, 0.0))
+    assert axis == pytest.approx((0.0, -1.0, 0.0))  # Viam +X (right) = prim -Y
+
+
+def test_explicit_attrs_win_over_frame():
+    cfg = frame_config()
+    attrs = apply_range_sensor_frame_to_attrs(
+        cfg,
+        {
+            "world": "w",
+            "parent_prim": "/World/rover/body",
+            "local_position": [0.08, 0, 0.05],
+            "local_orientation_rpy_deg": [0, 0, 0],
+        },
+        lookup,
+    )
+    assert attrs["parent_prim"] == "/World/rover/body"
+    assert attrs["local_position"] == [0.08, 0, 0.05]
+    assert "local_orientation_wxyz" not in attrs
+
+
+def test_parent_prim_rpy_override_and_non_base_parent():
+    cfg = frame_config(parent="arm", translation=(10, 20, 30))
+    with pytest.raises(ValueError, match="bumper-left.*not a configured base"):
+        apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
+    attrs = apply_range_sensor_frame_to_attrs(
+        cfg, {"world": "w", "parent_prim": "/World/arm/flange"}, lookup
+    )
+    assert attrs["local_position"] == pytest.approx([0.01, 0.02, 0.03])  # no base rotation
+    attrs = apply_range_sensor_frame_to_attrs(
+        frame_config(translation=(10, 20, 30)),
+        {"world": "w", "parent_prim_rpy_deg": [0, 0, 0]},
+        lookup,
+    )
+    assert attrs["local_position"] == pytest.approx([0.01, 0.02, 0.03])
+
+
+def test_world_frame_is_ignored():
+    attrs = apply_range_sensor_frame_to_attrs(
+        frame_config(parent="world"), {"world": "w", "parent_prim": "/World/a"}, lookup
+    )
+    assert "local_position" not in attrs
+
+
+def test_frame_parent_is_a_dependency():
+    assert IsaacRangeSensor.validate_config(frame_config()) == (["w", "rover"], [])
+    assert IsaacRangeSensor.validate_config(frame_config(parent="world", parent_prim="/World/a")) == (
+        ["w"],
+        [],
+    )
+    with pytest.raises(ValueError, match="parent_prim"):
+        IsaacRangeSensor.validate_config(frame_config(parent="world"))
+
+
+def test_reconfigure_resolves_base_prim(manager):
+    manager._handles["rover"] = (
+        {"prim_path": "/World/rover", "chassis_link": "chassis"},
+        MockBaseHandle("rover", {}),
+    )
+    assert manager.base_mount_prim("rover") == "/World/rover/chassis"
+    assert manager.base_mount_prim("nope") is None
+    sensor = IsaacRangeSensor.new(frame_config(), {})
+    assert sensor._handle.spec.parent_prim == "/World/rover/chassis"
+    assert sensor._handle.spec.local_position == pytest.approx((0.155, 0.06, 0.08))
+
+
+# ---- own-robot link set ----
+
+
+def test_own_link_paths_articulation_and_joints():
+    bodies = {"/World/bot": ["/World/bot/chassis", "/World/bot/wheel_l"]}
+    links = own_link_paths(
+        "/World/bot/chassis",
+        "/World/bot",
+        lambda r: bodies[r],
+        [("/World/bot/chassis", "/World/bot/wheel_r"), ("", "/World/bot/chassis")],
+        "/World/bot/chassis",
+    )
+    assert links == {
+        "/World/bot/chassis",
+        "/World/bot/wheel_l",
+        "/World/bot/wheel_r",
+    }
+    assert is_own("/World/bot/wheel_r/collision", links)
+    assert not is_own("/World/bot2/wall", links)
+    assert not is_own("/World/bot", links)  # a parent Xform is not a link
+
+
+def test_own_link_paths_no_articulation_is_mount_only():
+    links = own_link_paths("/World/fixture/", None, lambda r: [], [], None)
+    assert links == {"/World/fixture"}
+
+
+# ---- IsaacRangeSensorHandle._read ----
+
+
+class FakeXform:
+    created: ClassVar[list] = []
+
+    def __init__(self, path, reset_xform_properties=True):
+        self.path = path
+        self.reset = reset_xform_properties
+        self.pose = ((1.0, 2.0, 0.0), (1.0, 0.0, 0.0, 0.0))
+        FakeXform.created.append(self)
+
+    def get_world_pose(self):
+        return self.pose
+
+
+class FakeQuery:
+    def __init__(self, hits):
+        self.hits = hits  # fn(origin, direction) -> list of hit objects
+        self.calls = []
+
+    def raycast_all(self, origin, direction, max_d, report):
+        self.calls.append((list(origin), list(direction), max_d))
+        for h in self.hits(origin, direction):
+            report(h)
+
+
+def hit(distance, body="", collision=""):
+    return SimpleNamespace(distance=distance, rigid_body=body, collision=collision)
+
+
+def make_handle(hits, playing=True, links=frozenset({"/World/bot/chassis", "/World/bot/wheel"}), **kw):
+    FakeXform.created = []
+    sim = SimpleNamespace(
+        _isaac=SimpleNamespace(SingleXFormPrim=FakeXform),
+        world=SimpleNamespace(is_playing=lambda: playing),
+        _reset_epoch=0,
+        run=lambda fn: fn(),
+    )
+    h = IsaacRangeSensorHandle(sim, spec(cone_deg=0, **kw), "bumper")
+    query = FakeQuery(hits)
+    h._scene_query = lambda: query
+    h.computed = 0
+
+    def compute():
+        h.computed += 1
+        return links
+
+    h._compute_links = compute
+    return h, sim, query
+
+
+def test_read_composes_pose_and_skips_own_robot(monkeypatch):
+    # parent at (1,2,0) yawed +90deg: local +X points world +Y
+    s = math.sqrt(0.5)
+    monkeypatch.setattr(
+        FakeXform, "get_world_pose", lambda self: ((1.0, 2.0, 0.0), (s, 0.0, 0.0, s))
+    )
+    h, sim, query = make_handle(
+        lambda o, d: [
+            hit(0.1, body="/World/bot/chassis"),
+            hit(0.2, collision="/World/bot/wheel/collision"),
+            hit(1.4, body="/World/wall"),
+            hit(3.0, body="/World/far"),
+        ],
+        local_position=[0.5, 0.0, 0.25],
+    )
+    assert h.readings() == {"distance": 1.4}
+    origin, direction, max_d = query.calls[0]
+    # local (0.5, 0, 0.25) rotated 90deg about z -> (0, 0.5, 0.25)
+    assert origin == pytest.approx([1.0, 2.5, 0.25])
+    assert direction == pytest.approx([0.0, 1.0, 0.0])
+    assert max_d == 4.0
+
+
+def test_read_nothing_hit_is_max_and_all_own_is_max():
+    h, _, _ = make_handle(lambda o, d: [hit(0.3, body="/World/bot/chassis")])
+    assert h.readings() == {"distance": 4.0}
+
+
+def test_read_caches_prim_and_links_until_reset():
+    h, sim, query = make_handle(lambda o, d: [])
+    h.readings()
+    h.readings()
+    assert len(FakeXform.created) == 1
+    assert FakeXform.created[0].reset is False
+    assert h.computed == 1
+    sim._reset_epoch += 1
+    h.readings()
+    assert h.computed == 2
+    assert len(FakeXform.created) == 1
+
+
+def test_read_raises_when_not_playing():
+    h, _, query = make_handle(lambda o, d: [], playing=False)
+    with pytest.raises(RuntimeError, match="bumper.*not playing"):
+        h.readings()
+    assert query.calls == []

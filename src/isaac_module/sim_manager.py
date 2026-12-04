@@ -1086,6 +1086,7 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._reset_epoch = 0  # bumped by every world reset
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -2515,6 +2516,7 @@ class SimManager:
         for handle in swerve:  # before: no physics step during the reset drives a stale goal
             handle.on_world_reset()
         self.world.reset()
+        self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1  # cached per-sensor state (own-robot links) is stale
         for handle in swerve:  # after: brake where the reset put the wheels
             handle.on_world_reset()
         self._restore_shared_base_gains()
@@ -4239,6 +4241,20 @@ class SimManager:
         self._handles[name] = (dict(attrs), handle)
         return handle
 
+    def base_mount_prim(self, name: str) -> Optional[str]:
+        """Prim a sensor framed under base `name` rides on: its chassis_link
+        under its prim_path (just prim_path without one). None when `name` is
+        not a configured base."""
+        entry = self._handles.get(name)
+        if entry is None or not isinstance(entry[1], BaseHandle):
+            return None
+        attrs = entry[0]
+        root = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+        link = attrs.get("chassis_link") or (
+            "base_link" if "swerve_modules" in attrs else None
+        )
+        return f"{root}/{link}" if link else root
+
     def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
         from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec
 
@@ -4249,7 +4265,7 @@ class SimManager:
         else:
             def build() -> "RangeSensorHandle":
                 self._require_prim(spec.parent_prim)
-                return IsaacRangeSensorHandle(self, spec)
+                return IsaacRangeSensorHandle(self, spec, name)
 
             handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)

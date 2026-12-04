@@ -7,7 +7,7 @@ on the sim thread in Isaac mode.
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from .spatial import Quat, Vec3, quat_from_euler_deg, quat_mul, quat_rotate
 
@@ -33,9 +33,10 @@ class RangeSpec:
         if not parent or not isinstance(parent, str):
             raise ValueError(
                 'set "parent_prim" to the prim the sensor is mounted on (a link '
-                "of a base or arm, or a world-fixed Xform)"
+                "of a base or arm, or a world-fixed Xform), or give the component "
+                "a frame whose parent is a base"
             )
-        cone = float(attrs.get("cone_deg", 20.0))
+        cone = _num(attrs, "cone_deg", 20.0)
         if not (0.0 <= cone < 180.0):
             raise ValueError("cone_deg must be at least 0 and under 180")
         rings = _int(attrs, "rings", 2)
@@ -44,19 +45,28 @@ class RangeSpec:
             raise ValueError("rings must be >= 1")
         if per_ring < 1:
             raise ValueError("rays_per_ring must be >= 1")
-        r_min = float(attrs.get("range_min_m", 0.02))
-        r_max = float(attrs.get("range_max_m", 4.0))
-        if r_min <= 0:
-            raise ValueError("range_min_m must be > 0")
+        r_min = _num(attrs, "range_min_m", 0.02)
+        r_max = _num(attrs, "range_max_m", 4.0)
+        if r_min < 0:
+            raise ValueError("range_min_m must be >= 0")
         if r_max <= 0:
             raise ValueError("range_max_m must be > 0")
         if r_min >= r_max:
             raise ValueError("range_min_m must be < range_max_m")
-        pos = _vec3(attrs.get("local_position", (0.0, 0.0, 0.0)), "local_position")
-        rpy = _vec3(
-            attrs.get("local_orientation_rpy_deg", (0.0, 0.0, 0.0)),
-            "local_orientation_rpy_deg",
-        )
+        pos = _vec(attrs.get("local_position", (0.0, 0.0, 0.0)), "local_position", 3)
+        if attrs.get("local_orientation_wxyz") is not None:
+            quat = _vec(attrs["local_orientation_wxyz"], "local_orientation_wxyz", 4)
+            norm = math.sqrt(sum(v * v for v in quat))
+            if norm == 0:
+                raise ValueError("local_orientation_wxyz must not be all zeros")
+            orientation: Quat = tuple(v / norm for v in quat)  # type: ignore[assignment]
+        else:
+            rpy = _vec(
+                attrs.get("local_orientation_rpy_deg", (0.0, 0.0, 0.0)),
+                "local_orientation_rpy_deg",
+                3,
+            )
+            orientation = quat_from_euler_deg(*rpy)
         mock = attrs.get("mock_distance_m")
         return cls(
             parent_prim=parent,
@@ -65,24 +75,45 @@ class RangeSpec:
             rays_per_ring=per_ring,
             range_min_m=r_min,
             range_max_m=r_max,
-            local_position=pos,
-            local_orientation_wxyz=quat_from_euler_deg(*rpy),
-            mock_distance_m=float(mock) if mock is not None else None,
+            local_position=pos,  # type: ignore[arg-type]
+            local_orientation_wxyz=orientation,
+            mock_distance_m=_finite("mock_distance_m", mock) if mock is not None else None,
         )
 
 
+def _finite(key: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{key} must be a number")
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a number") from None
+    if not math.isfinite(out):
+        raise ValueError(f"{key} must be finite")
+    return out
+
+
+def _num(attrs: dict[str, Any], key: str, default: float) -> float:
+    return _finite(key, attrs.get(key, default))
+
+
 def _int(attrs: dict[str, Any], key: str, default: int) -> int:
-    value = float(attrs.get(key, default))
+    value = _num(attrs, key, default)
     if value != int(value):
         raise ValueError(f"{key} must be an integer")
     return int(value)
 
 
-def _vec3(value: Sequence[float], key: str) -> Vec3:
-    vals = [float(v) for v in value]
-    if len(vals) != 3:
-        raise ValueError(f"{key} must have 3 values")
-    return (vals[0], vals[1], vals[2])
+def _vec(value: Any, key: str, n: int) -> tuple[float, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        try:
+            value = list(value)
+        except TypeError:
+            raise ValueError(f"{key} must be a list of {n} numbers") from None
+    vals = [_finite(key, v) for v in value]
+    if len(vals) != n:
+        raise ValueError(f"{key} must have {n} values")
+    return tuple(vals)
 
 
 def ray_directions(spec: RangeSpec) -> list[Vec3]:
@@ -123,24 +154,40 @@ def under(path: str, root: str) -> bool:
     return bool(path) and (path == root or path.startswith(root.rstrip("/") + "/"))
 
 
-def own_root(
-    prim_path: str,
-    has_articulation_root: Callable[[str], bool],
-    is_rigid_body: Callable[[str], bool],
-) -> str:
-    """The prim path whose subtree is the sensor's own robot: the nearest
-    ancestor (or the prim itself) carrying ArticulationRootAPI. When that root
-    is itself a link (a rigid body), the robot is its parent unless the parent
-    is the stage root or /World. With no articulation, the mount prim itself."""
-    path = prim_path.rstrip("/")
-    while path and path != "/":
-        if has_articulation_root(path):
-            parent = path.rsplit("/", 1)[0]
-            if is_rigid_body(path) and parent not in ("", "/World"):
-                return parent
-            return path
-        path = path.rsplit("/", 1)[0]
-    return prim_path.rstrip("/")
+def own_link_paths(
+    mount: str,
+    articulation_root: Optional[str],
+    bodies_under: Callable[[str], Iterable[str]],
+    joints: Iterable[tuple[str, str]],
+    owner_body: Optional[str],
+) -> frozenset[str]:
+    """Prim paths whose subtrees are the sensor's own robot: the mount prim,
+    every rigid body under the articulation root, and every rigid body reachable
+    from the mount's body through joints (links of an articulation whose root
+    sits on one link, e.g. a wheeled base). With no articulation and no body
+    joints, only the mount subtree."""
+    links = {mount.rstrip("/")}
+    if articulation_root:
+        links.update(p.rstrip("/") for p in bodies_under(articulation_root))
+    if owner_body:
+        adjacent: dict[str, set[str]] = {}
+        for b0, b1 in joints:
+            if b0 and b1:
+                adjacent.setdefault(b0, set()).add(b1)
+                adjacent.setdefault(b1, set()).add(b0)
+        todo = [owner_body]
+        seen = {owner_body}
+        while todo:
+            for nxt in adjacent.get(todo.pop(), ()):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    todo.append(nxt)
+        links.update(p.rstrip("/") for p in seen)
+    return frozenset(links)
+
+
+def is_own(path: str, links: frozenset[str]) -> bool:
+    return any(under(path, link) for link in links)
 
 
 class RangeSensorHandle:
@@ -163,42 +210,92 @@ class MockRangeSensorHandle(RangeSensorHandle):
 
 
 class IsaacRangeSensorHandle(RangeSensorHandle):
-    def __init__(self, sim: Any, spec: RangeSpec) -> None:
+    def __init__(self, sim: Any, spec: RangeSpec, name: str = "range sensor") -> None:
         self._sim = sim
         self.spec = spec
+        self.name = name
+        self._xform: Any = None
+        self._links: Optional[frozenset[str]] = None
+        self._links_epoch = -1
 
     def readings(self) -> dict[str, Any]:
         return {"distance": float(self._sim.run(self._read))}
 
-    def _own_root(self) -> str:
-        from pxr import UsdPhysics
+    def _scene_query(self) -> Any:
+        from omni.physx import get_physx_scene_query_interface
 
-        get_prim = self._sim._isaac.get_prim_at_path
+        return get_physx_scene_query_interface()
 
-        def has_root(path: str) -> bool:
-            prim = get_prim(path)
-            return bool(prim and prim.IsValid() and prim.HasAPI(UsdPhysics.ArticulationRootAPI))
+    def _compute_links(self) -> frozenset[str]:
+        """The sensor's own robot, from the stage. Sim thread."""
+        from pxr import Usd, UsdPhysics
 
-        def is_body(path: str) -> bool:
-            prim = get_prim(path)
-            return bool(prim and prim.IsValid() and prim.HasAPI(UsdPhysics.RigidBodyAPI))
+        stage = self._sim.world.stage
+        mount = self.spec.parent_prim.rstrip("/")
+        prim = stage.GetPrimAtPath(mount)
 
-        return own_root(self.spec.parent_prim, has_root, is_body)
+        def ancestor(has) -> Optional[str]:
+            p = prim
+            while p and p.IsValid() and p.GetPath().pathString != "/":
+                if has(p):
+                    return p.GetPath().pathString
+                p = p.GetParent()
+            return None
+
+        art_root = ancestor(lambda p: p.HasAPI(UsdPhysics.ArticulationRootAPI))
+        body = ancestor(lambda p: p.HasAPI(UsdPhysics.RigidBodyAPI))
+
+        def bodies_under(root: str) -> list[str]:
+            return [
+                q.GetPath().pathString
+                for q in Usd.PrimRange(stage.GetPrimAtPath(root))
+                if q.HasAPI(UsdPhysics.RigidBodyAPI)
+            ]
+
+        joints = []
+        if body:
+            for q in stage.Traverse():
+                if q.IsA(UsdPhysics.Joint):
+                    joint = UsdPhysics.Joint(q)
+                    t0 = joint.GetBody0Rel().GetTargets()
+                    t1 = joint.GetBody1Rel().GetTargets()
+                    joints.append(
+                        (
+                            t0[0].pathString if t0 else "",
+                            t1[0].pathString if t1 else "",
+                        )
+                    )
+        return own_link_paths(mount, art_root, bodies_under, joints, body)
+
+    def own_links(self) -> frozenset[str]:
+        """Cached; recomputed after a world reset."""
+        epoch = getattr(self._sim, "_reset_epoch", 0)
+        if self._links is None or epoch != self._links_epoch:
+            self._links = self._compute_links()
+            self._links_epoch = epoch
+        return self._links
 
     def _read(self) -> float:
         """On the sim thread."""
-        from omni.physx import get_physx_scene_query_interface
-
         spec = self.spec
-        pos, quat = self._sim._isaac.SingleXFormPrim(spec.parent_prim).get_world_pose()
+        if not self._sim.world.is_playing():
+            raise RuntimeError(
+                f"{self.name}: the simulation is not playing, so there is no "
+                "physics scene to raycast; play the simulation first"
+            )
+        if self._xform is None:
+            self._xform = self._sim._isaac.SingleXFormPrim(
+                spec.parent_prim, reset_xform_properties=False
+            )
+        pos, quat = self._xform.get_world_pose()
         pos = tuple(float(v) for v in pos)
         quat = tuple(float(v) for v in quat)
         # sensor frame -> world: parent pose composed with the local offset
         off = quat_rotate(quat, spec.local_position)
         origin = [pos[i] + off[i] for i in range(3)]
         sensor_quat = quat_mul(quat, spec.local_orientation_wxyz)
-        root = self._own_root()
-        query = get_physx_scene_query_interface()
+        links = self.own_links()
+        query = self._scene_query()
 
         def cast(direction: Vec3) -> Optional[float]:
             world_dir = list(quat_rotate(sensor_quat, direction))
@@ -207,7 +304,7 @@ class IsaacRangeSensorHandle(RangeSensorHandle):
             def report(hit: Any) -> bool:
                 body = str(getattr(hit, "rigid_body", "") or "")
                 collider = str(getattr(hit, "collision", "") or "")
-                if under(body, root) or under(collider, root):
+                if is_own(body, links) or is_own(collider, links):
                     return True  # the sensor's own robot: keep looking
                 d = float(getattr(hit, "distance", 0.0))
                 if not best or d < best[0]:
@@ -218,4 +315,3 @@ class IsaacRangeSensorHandle(RangeSensorHandle):
             return best[0] if best else None
 
         return measure(spec, cast)
-
