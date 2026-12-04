@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:spawner` | `sensor` | Feeds randomised box parcels onto an infeed spot from a pool of physics cubes. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -847,6 +848,100 @@ clockwise from north; `GetOrientation` is the body's world orientation.
 `position_noise_m`, `heading_noise_deg` and `velocity_noise_mps` add gaussian
 noise (`seed` fixes the stream). `GetReadings` returns all of it plus
 `sim_position_m`, `yaw_deg` and `speed_mps`.
+
+### spawner attributes
+
+Feeds box parcels onto an infeed spot, as a sensor. It mirrors
+`viam-labs:mujoco-sim:spawner` (same classes, draws, readings and commands) and
+answers `viam:workcell-components` `box-detect`'s readings and commands.
+
+```json
+{
+  "name": "feed", "api": "rdk:component:sensor", "model": "viam-labs:isaac-sim:spawner",
+  "attributes": {
+    "world": "sim-world",
+    "spawn_pose": {"position": [0.0, -0.6, 0.8], "yaw_deg": 0},
+    "interval_s": 5, "seed": 42,
+    "classes": [
+      {"name": "small", "weight": 2, "size_m": [0.1, 0.15], "mass_kg": [0.4, 0.8]},
+      {"name": "large", "size_m": [[0.22, 0.3], [0.18, 0.24], [0.14, 0.2]], "mass_kg": [2.5, 3.0],
+       "color": {"min": [0.55, 0.4, 0.25], "max": [0.8, 0.62, 0.42]}}
+    ],
+    "despawn": [{"center": [0.6, 1.5, 0.25], "size": [1.0, 1.0, 0.5]}]
+  }
+}
+```
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `spawn_pose` | object | Yes | | The infeed spot: `{"position": [x, y, z], "yaw_deg": 0}`, meters. `position` is the surface under the parcel; a parcel's underside rests on it. |
+| `classes` | list | Yes | | Parcel classes (at least one): `name`, `weight` (1), `size_m` (`[low, high]` for every side or one range per axis), `mass_kg` `[low, high]`, `color` (`[r, g, b]` or `{"min", "max"}`; default `[0.6, 0.45, 0.3]`), `friction` (1). |
+| `interval_s` | float | No | `4` | Sim seconds between parcels. The first comes at once. |
+| `pool_size` | int | No | `12` | The most parcels live at once. |
+| `seed` | int | No | random | The same seed gives the same parcels, again after a world `reset`. Unseeded, one seed is drawn per spawner name and kept across reconfigures. |
+| `start_paused` | bool | No | `false` | Wait for `resume`. |
+| `despawn` | list | No | `[]` | Boxes `{"center", "size"}` in world meters. A parcel whose centre enters one, or that falls below z = -0.5 m, returns to the pool. |
+
+Differences from the MuJoCo spawner: there is no conveyor component in this
+module yet, so `conveyor` is refused ("conveyor components aren't available in
+this module yet; use spawn_pose") and the infeed spot is `spawn_pose`. A class
+never "does not fit", so `spawn` never returns that reason. Parcels are named
+`<spawner>_<i>`.
+
+The pool is `pool_size` dynamic cube props authored when the spawner is
+created (one internal world reset, like any late-authored prim), registered
+like world props, so `set_prop_pose`, `get_prop_pose`, the world state store
+and rays see them. Isaac invalidates its live physics views when
+physics-relevant USD (scale, mass, friction, kinematic, collision) is edited
+while the simulation plays, so the spawner never does that at run time. Each
+pool slot draws its class, size, mass, colour and friction once, when the pool
+is authored and again on a user world `reset` (inside the reset, so its
+`world.reset()` rebuilds the views). A spawn takes the next free slot in a
+seeded order, so **a slot's size is fixed between user resets** (the MuJoCo
+spawner draws per spawn); the same seed gives the same slots, order and
+parcels. Successive spawns walk through that order (each slot in turn, so
+class weights hold across a pool, even when parcels leave one at a time). Parked parcels stay dynamic, at rest on the
+ground in a grid 50 m out in x (one 200 m lane in y per spawner, spaced wider
+than the largest parcel), so they never touch each other or another spawner's
+and no cell sensor reaches them. The default ground plane is a collision
+half-space, so parcels are not parked below it; a world with no default ground
+plane (`isaac_default_environment: false`, a `usd_stage` or `water`) gets a
+static shelf (`<spawner>_shelf`) at z = -50 m instead. Slots left over when
+`pool_size` shrinks stay parked in their own grid cells. Spawning and
+despawning teleport the cube (pose and zero velocities through the tensor
+API) and drop it on the spot at rest, turned up to 10 degrees. Time is sim
+time, advanced in a physics callback. Parcels appear in the world state store
+only while live. Creating a spawner, or reconfiguring it so its slots change (classes, sizes,
+mass, friction, seed or pool size), resets the world: arms and props go back to
+their defaults (live parcels of other spawners are kept). A colour-only change
+is applied without a reset, and so is an `interval_s` change.
+A scale, or a Lite6 gripper, weighs or feels only the props that existed when
+it was created, so list the spawner in its `depends_on` (or create the spawner
+first). When the sim can release a prop from a gripper attachment, parcels are
+released before they are parked.
+
+A user `reset` of the world returns every parcel to the pool and restarts the
+timer and the random stream. The slots are fixed per seed, so a user reset
+re-parks and restarts with the same parcels; it redraws them only if the seed
+changed. An internal reset (another component spawning) keeps live parcels
+where they were (their last physics-step pose) and the timer running, but
+zeroes their velocities. Reconfiguring the spawner returns its parcels to the pool and
+reuses the authored prims. Readings and commands:
+
+| `GetReadings` key | Meaning |
+|---|---|
+| `spawned`, `active`, `paused`, `pool_exhausted`, `seconds_until_next` | Spawns since the last reset, live parcels, paused, no free parcel, sim seconds to the next. |
+| `enabled`, `box_present`, `interval_seconds` | `box-detect`'s: not paused, a parcel on the spot, `interval_s`. |
+
+| `DoCommand` | Returns |
+|---|---|
+| `{"command": "spawn", "force": false}` | `{"spawned": name}`, or `{"spawned": null, "reason": "infeed occupied" \| "pool exhausted"}`. `force` spawns onto an occupied spot, as in the MuJoCo spawner (the new parcel lands in the occupant). |
+| `{"command": "pause"}` / `{"command": "resume"}` | `{"paused": bool}` |
+| `{"command": "clear"}` | `{"cleared": n}` |
+| `{"command": "get_parcels"}` | `{"parcels": [{name, class, pose: {position, orientation_wxyz}, size, mass_kg}]}` |
+| `{"take": true}` | `{"taken": bool}`: the parcel on the spot returns to the pool. |
+| `{"reset": true}` | Spawns one now, as `spawn`. |
 
 ## Pick-and-place fragment
 
