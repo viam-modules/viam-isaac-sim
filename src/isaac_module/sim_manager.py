@@ -3705,7 +3705,13 @@ class SimManager:
             raise ValueError(f"gripper {name!r}: base_link not found in {usd}")
 
         parent_prim = attrs.get("parent_prim") or f"{arm._prim_path}/wrist_3_link"
-        self._require_prim(str(parent_prim))
+        try:
+            self._require_prim(str(parent_prim))
+        except ValueError as exc:
+            raise ValueError(
+                f"gripper {name!r}: {exc} (arm prim {arm._prim_path}; "
+                f"parent_prim attribute {attrs.get('parent_prim')!r})"
+            ) from exc
         local_position = to_vec3(attrs.get("local_position"))
         r, p, y = to_vec3(attrs.get("local_orientation_rpy_deg"))
         local_quat = quat_from_euler_deg(r, p, y)
