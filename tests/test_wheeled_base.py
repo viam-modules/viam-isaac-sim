@@ -662,3 +662,252 @@ def test_goal_finishes_within_tolerance_when_the_last_bit_cannot_move():
     goal.command(0.0, 0.0, 0.0, 0.0)
     goal.command(0.0, 0.0, math.radians(89.7), 1.0)
     assert goal.done.is_set() and goal.error is None
+
+
+# --- review fixes: superseding, resets, failures, MuJoCo names, forward axis, close ---
+
+
+class GoalHandle(RecordingHandle):
+    """run_goal blocks until `release` is set, then raises or returns."""
+
+    closed_loop = True
+
+    def __init__(self):
+        super().__init__()
+        import threading
+
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.stops = 0
+        self.fail = None
+
+    def run_goal(self, kind, target, rate):
+        self.started.set()
+        self.release.wait(5)
+        if self.fail:
+            raise self.fail
+
+    def stop(self):
+        self.stops += 1
+        super().stop()
+
+
+def test_a_superseded_move_does_not_stop_the_command_that_replaced_it(monkeypatch):
+    handle = GoalHandle()
+    base, _ = _base(monkeypatch, {"max_linear_mps": 1.0}, handle)
+    handle.fail = RuntimeError("move was superseded by a new command")
+
+    async def scenario():
+        a = asyncio.ensure_future(base.move_straight(400, 200))
+        while not handle.started.is_set():
+            await asyncio.sleep(0.01)
+        await base.set_velocity(Vector3(y=100), Vector3())  # B: supersedes A
+        handle.release.set()
+        with pytest.raises(RuntimeError, match="superseded"):
+            await a
+        assert handle.stops == 0  # B keeps running
+        assert handle.commands[-1][0] == pytest.approx(0.1)
+        # a move nothing replaced still stops the base when it ends
+        handle.release.clear()
+        handle.started.clear()
+        handle.fail = None
+        b = asyncio.ensure_future(base.move_straight(400, 200))
+        while not handle.started.is_set():
+            await asyncio.sleep(0.01)
+        handle.release.set()
+        await b
+        assert handle.stops == 1
+
+    asyncio.run(scenario())
+
+
+def test_world_reset_fails_a_running_move_and_zeroes_the_command():
+    import threading
+
+    handle, chassis = _closed()
+    errors = []
+    thread = threading.Thread(target=lambda: errors.append(_try(handle.run_goal, "straight", 0.4, 0.2)))
+    thread.start()
+    while handle._goal is None:
+        thread.join(0.01)
+    handle._on_physics_step(chassis.dt)
+    assert handle.is_moving()
+    handle.before_world_reset()
+    thread.join(5)
+    assert "world was reset" in str(errors[0])
+    assert not handle.is_moving() and handle._yaw is None
+    handle.on_world_reset(user=True)  # idempotent
+
+
+def test_reset_world_calls_the_hooks_by_hand_until_the_shared_one_exists():
+    calls = []
+
+    class H(IsaacBaseHandle):
+        def before_world_reset(self, user=False):
+            calls.append("before")
+
+        def on_world_reset(self, user=False):
+            calls.append("after")
+
+    handle = H(None, None, FakeController(), 0.1, 0.4)
+    sim = SimpleNamespace(
+        _handles={"b": ({}, handle)},
+        world=SimpleNamespace(reset=lambda: calls.append("reset")),
+        _restore_shared_base_gains=lambda: None,
+    )
+    SimManager._reset_world(sim)
+    assert calls == ["before", "reset", "after"]
+    calls.clear()
+    sim._notify_world_reset = lambda *a, **k: None  # the shared hook will call them
+    SimManager._reset_world(sim)
+    assert calls == ["reset"]
+
+
+def test_a_failing_physics_step_fails_the_move_at_once():
+    import threading
+
+    handle, chassis = _closed()
+    errors = []
+    thread = threading.Thread(target=lambda: errors.append(_try(handle.run_goal, "straight", 0.4, 0.2)))
+    thread.start()
+    while handle._goal is None:
+        thread.join(0.01)
+    chassis.get_world_pose = lambda: (_ for _ in ()).throw(RuntimeError("stage gone"))
+    handle._on_physics_step(chassis.dt)
+    thread.join(5)
+    assert not thread.is_alive()
+    assert "stage gone" in str(errors[0])
+    assert not handle.is_moving()
+
+
+@pytest.mark.parametrize(
+    "attr, value, match",
+    [
+        ("max_angular_dps", 90, "max_angular_rps"),
+        ("wheel_radius_m", 0.1, "wheel_radius"),
+        ("move_timeout_margin_sec", 5, "move_timeout_margin_sec"),
+        ("chassis", "base", "chassis_link"),
+        ("drive", "ideal", "closed_loop"),
+        ("drive", "wheels", "closed_loop"),
+        ("mjcf", "x.xml", "usd_path"),
+    ],
+)
+def test_mujoco_attributes_are_refused_not_ignored(attr, value, match):
+    config = ComponentConfig(
+        name="b", attributes=dict_to_struct({"world": "w", "asset": "jackal", attr: value})
+    )
+    with pytest.raises(ValueError, match=match):
+        IsaacBase.validate_config(config)
+
+
+def test_swerve_keeps_wheel_radius_m():
+    config = ComponentConfig(
+        name="b",
+        attributes=dict_to_struct({
+            "world": "w", "prim_path": "/World/x", "wheel_radius_m": 0.04,
+            "swerve_modules": [
+                {"steer_joint": "a", "drive_joint": "b"}, {"steer_joint": "c", "drive_joint": "d"},
+            ],
+        }),
+    )
+    IsaacBase.validate_config(config)
+
+
+def test_a_negative_forward_axis_negates_the_wheel_command():
+    for axis, sign in [("+x", 1.0), ("+y", 1.0), ("-x", -1.0), ("-y", -1.0)]:
+        applied = []
+        robot = SimpleNamespace(apply_wheel_actions=applied.append)
+        handle = IsaacBaseHandle(None, robot, FakeController(), 0.1, 0.4, forward_axis=axis)
+        handle.set_velocity(0.5, 0.0)
+        handle._on_physics_step(1 / 60)
+        assert list(applied[-1].joint_velocities) == pytest.approx([5.0 * sign] * 2), axis
+
+
+def test_refused_spin_does_not_supersede_the_running_command(monkeypatch):
+    base, handle = _base(monkeypatch, {"kinematics": "ackermann", "min_turning_radius_m": 1.0})
+
+    async def scenario():
+        before = base._commands
+        with pytest.raises(ValueError):
+            await base.spin(90, 45)
+        with pytest.raises(ValueError):
+            await base.move_straight(100, 0)
+        with pytest.raises(ValueError, match="sideways"):
+            await base.set_velocity(Vector3(x=100, y=100), Vector3())
+        assert base._commands == before
+
+    asyncio.run(scenario())
+
+
+def test_commands_are_clamped_to_the_max_speeds_and_differential_refuses_sideways(monkeypatch):
+    base, handle = _base(monkeypatch, {"max_linear_mps": 0.3, "max_angular_rps": 1.0})
+
+    async def scenario():
+        await base.set_velocity(Vector3(y=2000), Vector3(z=360))
+        lin, ang, _ = handle.commands[-1]
+        assert (lin, ang) == (pytest.approx(0.3), pytest.approx(1.0))
+        with pytest.raises(ValueError, match="sideways"):
+            await base.set_velocity(Vector3(x=100), Vector3())
+        with pytest.raises(ValueError, match="sideways"):
+            await base.set_power(Vector3(x=0.5), Vector3())
+
+    asyncio.run(scenario())
+
+
+def test_move_speeds_are_clamped_open_loop(monkeypatch):
+    base, handle = _base(monkeypatch, {"max_linear_mps": 0.2})
+    spoken = []
+
+    async def drive(linear, angular, duration):
+        spoken.append((linear, duration))
+
+    base._drive = drive
+
+    async def scenario():
+        await base.move_straight(400, 1000)  # 1 m/s asked, 0.2 allowed: 2 s
+        assert spoken == [(pytest.approx(0.2), pytest.approx(2.0))]
+
+    asyncio.run(scenario())
+
+
+def test_close_stops_and_detaches_and_reconfigure_updates_a_cached_handle(monkeypatch):
+    handle, chassis = _closed(sides=(2, 2), closed_loop=True)
+    base, _ = _base(monkeypatch, {"min_turning_radius_m": 1.0, "kinematics": "ackermann"}, handle)
+    assert handle.turning_radius == 1.0 and handle.closed_loop
+    base.reconfigure(
+        ComponentConfig(
+            name="b", attributes=dict_to_struct({"world": "w", "closed_loop": False, "max_linear_mps": 0.9})
+        ),
+        {},
+    )
+    assert handle.turning_radius is None and not handle.closed_loop
+    assert base._max_linear == 0.9 and base._turning_radius is None
+
+    async def scenario():
+        await base.set_velocity(Vector3(y=100), Vector3())
+        assert handle.is_moving()
+        await base.close()
+        assert not handle.is_moving()
+        with pytest.raises(RuntimeError, match="not attached"):
+            await base.stop()
+
+    asyncio.run(scenario())
+
+
+def test_ackermann_clamps_a_closed_loop_moves_heading_correction():
+    handle, chassis = _closed()
+    handle.turning_radius = 10.0
+    chassis.yaw = 0.0
+    import threading
+
+    thread = threading.Thread(target=lambda: _try(handle.run_goal, "straight", 0.4, 0.2))
+    thread.start()
+    while handle._goal is None:
+        thread.join(0.01)
+    handle._on_physics_step(chassis.dt)  # sets the start heading
+    chassis.yaw = 0.5  # well off it: an unclamped correction would be ~ -1 rad/s
+    handle._on_physics_step(chassis.dt)
+    lin, ang = handle._cmd
+    assert abs(ang) <= abs(lin) / 10.0 + 1e-9
+    handle.stop()
+    thread.join(5)

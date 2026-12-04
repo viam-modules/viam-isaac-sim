@@ -40,6 +40,7 @@ from .bodies import (
 )
 from .wheeled import (
     DiffGoal,
+    ackermann_clamp,
     parse_wheel_sides,
     parse_wheeled_attrs,
     stage_footprint,
@@ -241,7 +242,6 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
     # side, each side at one speed. The radius and track are read from the
     # stage when the base is built; these are Clearpath's published Jackal
     # numbers (wheel radius 0.098 m, track 0.375 m), used if that fails.
-    # TODO: check against the stage in Isaac.
     "jackal": {
         "usd": ["/Isaac/Robots/Clearpath/Jackal/jackal.usd"],
         "wheels": {
@@ -2545,8 +2545,14 @@ class SimManager:
                 handle._target = None
                 handle._commanded = None
         swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
+        # until the shared reset hook exists, call the wheeled bases' by hand
+        if not hasattr(self, "_notify_world_reset"):
+            swerve += [h for _, h in list(self._handles.values()) if isinstance(h, IsaacBaseHandle)]
         for handle in swerve:  # before: no physics step during the reset drives a stale goal
-            handle.on_world_reset()
+            if hasattr(handle, "before_world_reset"):
+                handle.before_world_reset()
+            else:
+                handle.on_world_reset()
         self.world.reset()
         for handle in swerve:  # after: brake where the reset put the wheels
             handle.on_world_reset()
@@ -6019,6 +6025,10 @@ class IsaacBaseHandle(BaseHandle):
         self._chassis = chassis  # the chassis link's xform prim, read for closed-loop moves
         self._forward = (*FORWARD_AXES[forward_axis], 0.0)
         self.closed_loop = closed_loop and chassis is not None
+        # a link whose forward is -x/-y is driven by negative wheel speeds (the wheels'
+        # own positive direction is the link's +x), so a forward command is negated
+        self._drive_sign = -1.0 if forward_axis.startswith("-") else 1.0
+        self.turning_radius: float | None = None  # ackermann: caps the yaw rate of any command
         self._goal: DiffGoal | None = None
         self._yaw: float | None = None  # unwrapped chassis yaw
         self._clock = 0.0  # sim seconds, summed over physics steps
@@ -6036,13 +6046,22 @@ class IsaacBaseHandle(BaseHandle):
                 self._step_goal(float(step_size))
             with self._lock:
                 lin, ang = self._cmd
-            action = self._controller.forward(command=[lin, ang])
+            action = self._controller.forward(command=[lin * self._drive_sign, ang])
             if self._sides != (1, 1):
                 left, right = (float(v) for v in action.joint_velocities)
                 action.joint_velocities = [left] * self._sides[0] + [right] * self._sides[1]
             self._robot.apply_wheel_actions(action)
-        except Exception:
+        except Exception as exc:
             LOGGER.exception("error driving base")
+            self._fail_goal(exc)
+
+    def _fail_goal(self, exc: Exception) -> None:
+        """Fail the running move at once (not after its wall-clock timeout) and stop."""
+        with self._lock:
+            if self._goal is not None:
+                self._goal.finish(RuntimeError(f"base move failed: {exc}"))
+                self._goal = None
+            self._cmd = (0.0, 0.0)
 
     def _step_goal(self, step_size: float) -> None:
         # sim thread: steer the running closed-loop move from the chassis pose
@@ -6051,13 +6070,16 @@ class IsaacBaseHandle(BaseHandle):
         position, orientation = _pose_floats(self._chassis.get_world_pose())
         forward = quat_rotate(orientation, self._forward)  # type: ignore[arg-type]
         yaw = math.atan2(forward[1], forward[0])
-        self._yaw = yaw if self._yaw is None else self._yaw + math.remainder(yaw - self._yaw, math.tau)
         self._clock += step_size
-        with self._lock:
+        with self._lock:  # run_goal restarts the unwrapping under this lock too
+            self._yaw = yaw if self._yaw is None else self._yaw + math.remainder(yaw - self._yaw, math.tau)
             goal = self._goal
             if goal is None:
                 return
-            self._cmd = goal.command(position[0], position[1], self._yaw, self._clock)
+            lin, ang = goal.command(position[0], position[1], self._yaw, self._clock)
+            if self.turning_radius is not None:  # a car-like base's heading correction too
+                ang = ackermann_clamp(lin, ang, self.turning_radius)
+            self._cmd = (lin, ang)
             if goal.done.is_set():
                 self._goal = None
 
@@ -6072,6 +6094,29 @@ class IsaacBaseHandle(BaseHandle):
         if self._goal is not None:
             self._goal.finish(RuntimeError(why))
             self._goal = None
+
+    def configure(self, closed_loop: bool | None, turning_radius: float | None) -> None:
+        """Apply the reconfigurable attributes to this (cached) handle. Closing
+        moves on the chassis pose needs the chassis link the handle was built with."""
+        wanted = wants_closed_loop(closed_loop, self._sides)
+        if wanted and self._chassis is None:
+            LOGGER.warning(
+                "base: closed_loop was off when the base was built, so there is no chassis "
+                "pose to close on; restart the module to turn it on"
+            )
+        self.closed_loop = wanted and self._chassis is not None
+        self.turning_radius = turning_radius
+
+    def before_world_reset(self, user: bool = False) -> None:
+        """A reset teleports the base: a running move would continue from a stale
+        start, so it fails and the command is zeroed."""
+        with self._lock:
+            self._end_goal("move was interrupted: the world was reset")
+            self._cmd = (0.0, 0.0)
+            self._yaw = None
+
+    def on_world_reset(self, user: bool = False) -> None:
+        self.before_world_reset(user)
 
     def run_goal(self, kind: str, target: float, rate: float) -> None:
         """MoveStraight (m) / Spin (rad), closed loop on the chassis pose (a
@@ -6255,7 +6300,7 @@ class SwerveBaseHandle(BaseHandle):
         with self._lock:
             self._drive.set_velocity(-float(left_mps), float(linear_mps), float(angular_rps))
 
-    def on_world_reset(self) -> None:
+    def on_world_reset(self, user: bool = False) -> None:
         with self._lock:
             self._drive.reset()
             self._brake = None

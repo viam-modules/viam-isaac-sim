@@ -114,6 +114,32 @@ def parse_wheeled_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# viam-mujoco-sim attributes this module doesn't read: refused rather than silently
+# ignored, so a ported config doesn't run with different limits than it says.
+MUJOCO_ATTRS = {
+    "max_angular_dps": 'use max_angular_rps (rad/s; degrees per second x 0.01745)',
+    "move_timeout_margin_sec": "there is no such setting; closed-loop moves fail on a 3 s stall or a generous wall-clock budget",
+    "mjcf": "there are no MJCF files here; use asset (jetbot, jackal) or usd_path",
+    "chassis": "use chassis_link",
+}
+MUJOCO_WHEELED_ATTRS = {"wheel_radius_m": "use wheel_radius (metres)"}
+
+
+def reject_mujoco_attrs(attrs: Mapping[str, Any], wheeled: bool) -> None:
+    """Refuse viam-mujoco-sim base attributes that would be silently ignored,
+    naming this module's equivalent. `wheeled`: a wheel-driven base (swerve
+    bases do take wheel_radius_m)."""
+    for key, hint in {**MUJOCO_ATTRS, **(MUJOCO_WHEELED_ATTRS if wheeled else {})}.items():
+        if key in attrs:
+            raise ValueError(f"attribute {key!r} is a viam-mujoco-sim one and has no effect here: {hint}")
+    if "drive" in attrs:
+        raise ValueError(
+            'attribute "drive" is a viam-mujoco-sim one and has no effect here: "ideal" drive is not '
+            "available (wheels are always driven through their joints); MoveStraight and Spin are "
+            "closed on the chassis pose by default for a skid-steer, or set closed_loop: true"
+        )
+
+
 def wants_closed_loop(closed_loop: bool | None, sides: Sequence[int]) -> bool:
     """MoveStraight/Spin close on the chassis pose when closed_loop says so, else
     for a skid-steer (any side with more than one wheel joint), which slips."""

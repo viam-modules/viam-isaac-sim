@@ -641,7 +641,7 @@ through the articulation's velocity targets; a swerve or planar-joint base
 | `kinematics` | `"differential"` | `"differential"` or `"ackermann"`. |
 | `min_turning_radius_m` | | Required with `"ackermann"`: the tightest turn at the base origin. `SetVelocity` and `SetPower` clamp \|yaw rate\| to \|linear speed\| / radius, a turn with no linear speed does nothing, sideways motion (`linear.x`) is rejected, `Spin` fails and `GetProperties` reports the turning radius. It limits the diff-drive command, as in MuJoCo: the wheels don't steer. |
 | `planning_geometry` | `"box"` | What `GetGeometries` serves: `"box"`, one box around the robot's collision geometry, found on the stage when the base is built, in the base's frame (x right, y forward, z up, about the chassis link's origin), in mm. Wheels and anything hanging off a movable joint are left out. `"mesh"` is not implemented and is rejected. Swerve and planar-joint bases serve no geometry. |
-| `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); turns the box into the Viam frame. |
+| `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); turns the box into the Viam frame and sets the axis `MoveStraight` measures progress along. A `"-x"` or `"-y"` link drives forward on negative wheel speeds, so those commands are negated. |
 | `chassis_link` | the asset's (`chassis`; `base_link` for `jackal`) | The link under `prim_path` the markers ride on and the wheels and footprint are read from. |
 | `closed_loop` | `true` for a skid-steer, else `false` | Whether `MoveStraight` and `Spin` are closed on the chassis link's world pose. Unset, a base with more than one wheel joint on a side closes them and a one-wheel-a-side base (the Jetbot) stays open loop; `true` / `false` force either. |
 
@@ -654,7 +654,69 @@ config (Isaac Sim 5.0's asset server has no Husky): a Husky config's
 smaller and slower than a Husky (0.508 x 0.430 m against 0.990 x 0.571 m), so
 set `max_linear_mps` and `max_angular_rps` for the limits you want. A car-like
 vehicle such as MuJoCo's `car-nav.json`:
-`"kinematics": "ackermann", "min_turning_radius_m": 2.0`.
+`"kinematics": "ackermann", "min_turning_radius_m": 0.8`.
+
+#### Porting a viam-mujoco-sim base config
+
+The MuJoCo base's frame is on the floor under the chassis, +Y forward, and a
+`+X`-forward base is turned a quarter turn left so an identity frame faces
+world +Y. Here the frame's orientation goes straight onto the chassis link, so
+**an identity frame faces world +X** (the Jetbot and Jackal drive along their
+link's +x; the spawn is unchanged so existing configs keep working), and the
+frame system's base axes stay Viam's (x right, y forward) for the box only.
+When moving a MuJoCo config:
+
+1. **Heading.** To face the way the MuJoCo config did, add a 90 degree yaw to
+   the base's frame: `"orientation": {"type": "ov_degrees", "value": {"x": 0, "y": 0, "z": 1, "th": 90}}`.
+   The children's frames compose with it, so they turn with the base.
+2. **Children (lidars, cameras).** A child's frame is read in the chassis
+   link's axes (x forward, y left, z up), not the MuJoCo base's (x right, y
+   forward): a MuJoCo offset `(x, y, z)` is `(y, -x, z)` here, and an
+   orientation is turned by -90 degrees about z first. A camera that sets
+   `parent_prim` can instead keep its MuJoCo frame and set
+   `"parent_prim_rpy_deg": [0, 0, -90]` (the sim then mounts it right, but the
+   frame system still reads the frame in the base's axes); a lidar has no such
+   attribute, so give it the converted frame. `parent_prim` is the chassis link
+   (`/World/<base>/base_link` for `jackal`).
+3. **Heights.** MuJoCo's z is from the floor. The box and a child's z here are
+   from the chassis link's origin (Jackal `base_link`, near axle height), so
+   subtract that height from a MuJoCo z.
+4. **The box.** `GetGeometries` serves the chassis box in Viam's axes (long side
+   along y for a link that is long in x), about the link's origin and
+   not the floor, so in the frame system it is turned a quarter turn from the
+   simulated chassis. A square-ish footprint is unaffected; for a long one,
+   plan with the box's dimensions swapped, or ignore it.
+5. **Attributes.** `max_angular_dps`, `wheel_radius_m` (wheeled bases),
+   `move_timeout_margin_sec`, `chassis`, `drive` and `mjcf` are refused at
+   validation rather than ignored: use `max_angular_rps`, `wheel_radius`,
+   nothing, `chassis_link`, `closed_loop` (`drive: "ideal"` has no equivalent)
+   and `asset`/`usd_path`.
+
+MuJoCo's `husky-lidar.json` (a base `husky` with `"asset": "clearpath_husky"`,
+`"drive": "wheels"` and a lidar at `{"x": 0, "y": 250, "z": 420}` mm under it)
+becomes, for a Jackal with its chassis origin 0.1 m up:
+
+```json
+{
+  "name": "husky", "api": "rdk:component:base", "model": "viam-labs:isaac-sim:base",
+  "frame": {
+    "parent": "world",
+    "orientation": {"type": "ov_degrees", "value": {"x": 0, "y": 0, "z": 1, "th": 90}}
+  },
+  "attributes": {"world": "sim-world", "asset": "jackal", "max_linear_mps": 1.0, "max_angular_rps": 1.5}
+},
+{
+  "name": "lidar", "api": "rdk:component:camera", "model": "viam-labs:isaac-sim:lidar",
+  "frame": {"parent": "husky", "translation": {"x": 250, "y": 0, "z": 320}},
+  "attributes": {
+    "world": "sim-world", "sensor": "rplidar_s2e",
+    "parent_prim": "/World/husky/base_link"
+  }
+}
+```
+
+(The lidar offset `(0, 250, 420)` becomes `(250, 0, 320)`: forward 250 mm,
+and 420 mm above the floor is 320 mm above the chassis origin.)
 
 A skid-steer slips when it turns, so wheel speed alone doesn't give the
 distance or angle commanded (a Jackal open loop moved 345 of 400 mm and turned

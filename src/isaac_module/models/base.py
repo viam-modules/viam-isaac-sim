@@ -74,7 +74,13 @@ from viam.resource.types import Model, ModelFamily
 from .. import FAMILY, NAMESPACE
 from ..sim_manager import BaseHandle, SimManager, parse_markers
 from ..swerve import parse_swerve_attrs
-from ..wheeled import ackermann_clamp, parse_wheel_sides, parse_wheeled_attrs
+from ..wheeled import (
+    ackermann_clamp,
+    parse_wheel_sides,
+    parse_wheeled_attrs,
+    reject_mujoco_attrs,
+    wants_closed_loop,
+)
 from .utils import apply_frame_to_attrs, get_attrs, validate_sim_component
 
 
@@ -88,6 +94,7 @@ class IsaacBase(Base, EasyResource):
         self._max_linear = 0.5
         self._max_angular = 2.0
         self._turning_radius: Optional[float] = None  # ackermann only
+        self._holonomic = True  # until reconfigure says it is wheeled
         self._commands = 0  # counts motion commands, so a timed hold sees a newer one
 
     @classmethod
@@ -105,6 +112,7 @@ class IsaacBase(Base, EasyResource):
         deps = validate_sim_component(config)
         attrs = get_attrs(config)
         parse_markers(attrs.get("markers"))
+        reject_mujoco_attrs(attrs, wheeled="swerve_modules" not in attrs and not attrs.get("planar_joints"))
         if "swerve_modules" in attrs:
             parse_swerve_attrs(attrs)
         elif not attrs.get("planar_joints"):
@@ -120,16 +128,43 @@ class IsaacBase(Base, EasyResource):
         self._max_angular = float(attrs.get("max_angular_rps", 2.0))
         self._attrs = attrs
         self._turning_radius = None
-        if "swerve_modules" not in attrs and not attrs.get("planar_joints"):
-            self._turning_radius = parse_wheeled_attrs(attrs)["min_turning_radius_m"]
+        self._holonomic = "swerve_modules" in attrs or bool(attrs.get("planar_joints"))
+        wheeled = None
+        if not self._holonomic:
+            wheeled = parse_wheeled_attrs(attrs)
+            self._turning_radius = wheeled["min_turning_radius_m"]
         self._handle = SimManager.get().create_base(self.name, attrs)
+        configure = getattr(self._handle, "configure", None)
+        if wheeled is not None and configure is not None:
+            # the handle is cached across reconfigures: hand it what may have changed
+            configure(wheeled["closed_loop"], self._turning_radius)
+
+    async def close(self) -> None:
+        """End any running move and stop the base."""
+        self._commands += 1
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            await asyncio.to_thread(handle.stop)
+
+    def _clamp(self, linear: float, angular: float, left: float) -> Tuple[float, float, float]:
+        """Hold a velocity to the max speeds (the linear part as one vector)."""
+        scale = min(1.0, self._max_linear / max(math.hypot(linear, left), 1e-12))
+        angular = max(-self._max_angular, min(self._max_angular, angular))
+        return linear * scale, angular, left * scale
 
     async def _command(self, linear: float, angular: float, left: float):
-        """Send a base-frame velocity (m/s, rad/s, leftward m/s) to the handle. A
-        car-like base turns no tighter than its radius and can't go sideways."""
+        """Send a base-frame velocity (m/s, rad/s, leftward m/s) to the handle,
+        held to the max speeds. A car-like base turns no tighter than its radius
+        and, like any non-holonomic base, can't go sideways."""
+        if left and not self._holonomic:
+            raise ValueError(
+                "an ackermann base can't move sideways"
+                if self._turning_radius is not None
+                else "a differential base can't move sideways (linear.x must be 0)"
+            )
+        self._commands += 1  # a refused command above leaves the running one alone
+        linear, angular, left = self._clamp(linear, angular, left)
         if self._turning_radius is not None:
-            if left:
-                raise ValueError("an ackermann base can't move sideways")
             angular = ackermann_clamp(linear, angular, self._turning_radius)
         await asyncio.to_thread(self._h().set_velocity, linear, angular, left)
 
@@ -139,11 +174,11 @@ class IsaacBase(Base, EasyResource):
         return self._handle
 
     async def move_straight(self, distance: int, velocity: float, **kwargs) -> None:
-        self._commands += 1
         if velocity == 0:
             raise ValueError("velocity must be nonzero")
+        self._commands += 1  # only a command that will run supersedes the current one
         meters = distance / 1000.0
-        speed = abs(velocity) / 1000.0
+        speed = min(abs(velocity) / 1000.0, self._max_linear)
         direction = 1.0 if (meters >= 0) == (velocity >= 0) else -1.0
         if self._closed_loop():
             return await self._goal("straight", direction * abs(meters), speed)
@@ -151,13 +186,13 @@ class IsaacBase(Base, EasyResource):
         await self._drive(direction * speed, 0.0, duration)
 
     async def spin(self, angle: float, velocity: float, **kwargs) -> None:
-        self._commands += 1
         if self._turning_radius is not None:
             raise ValueError("an ackermann base can't spin in place; drive an arc with SetVelocity")
         if velocity == 0:
             raise ValueError("velocity must be nonzero")
+        self._commands += 1
         radians = math.radians(angle)
-        speed = math.radians(abs(velocity))
+        speed = min(math.radians(abs(velocity)), self._max_angular)
         direction = 1.0 if (radians >= 0) == (velocity >= 0) else -1.0
         if self._closed_loop():
             return await self._goal("spin", direction * abs(radians), speed)
@@ -172,13 +207,17 @@ class IsaacBase(Base, EasyResource):
     async def _goal(self, kind: str, target: float, speed: float) -> None:
         """Closed loop on the chassis pose (swerve, skid-steer): lands on target or raises."""
         handle = self._h()
+        mine = self._commands
         try:
             await asyncio.to_thread(handle.run_goal, kind, target, speed)
         finally:
-            await asyncio.to_thread(handle.stop)
+            # a newer command (the one that superseded this move) is not ours to stop
+            if self._commands == mine:
+                await asyncio.to_thread(handle.stop)
 
     async def _drive(self, linear: float, angular: float, duration: float) -> None:
         handle = self._h()
+        mine = self._commands
         try:
             if hasattr(handle, "drive_for"):  # bounded in sim time: exact distance
                 await asyncio.to_thread(handle.drive_for, linear, angular, duration)
@@ -188,17 +227,16 @@ class IsaacBase(Base, EasyResource):
                 await asyncio.to_thread(handle.set_velocity, linear, angular)
                 await asyncio.sleep(duration)
         finally:
-            await asyncio.to_thread(handle.stop)
+            if self._commands == mine:
+                await asyncio.to_thread(handle.stop)
 
     async def set_power(self, linear: Vector3, angular: Vector3, **kwargs) -> None:
-        self._commands += 1
         lin = max(-1.0, min(1.0, linear.y)) * self._max_linear
         ang = max(-1.0, min(1.0, angular.z)) * self._max_angular
         left = -max(-1.0, min(1.0, linear.x)) * self._max_linear  # viam +x is right
         await self._command(lin, ang, left)
 
     async def set_velocity(self, linear: Vector3, angular: Vector3, **kwargs) -> None:
-        self._commands += 1
         # viam: linear mm/s, angular deg/s -> isaac: m/s, rad/s
         await self._command(
             linear.y / 1000.0,
