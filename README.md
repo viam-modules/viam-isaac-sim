@@ -294,7 +294,20 @@ targets move (`MoveToJointPositions`, `MoveThroughJointPositions`,
 joint-space segment, with the fastest joint running at the limit. It is also
 the velocity limit reported to trajectory parameterizers. Streamed trajectories
 follow their own timestamps. Gripper joints on an integrated articulation are
-unchanged. `max_joint_deg_s2` sets the
+unchanged. `drive_stiffness` (N m/rad) and `drive_damping` (N m s/rad) set the
+joint drives: one positive number for every joint of this arm, or a list in
+`joint_names` order. They apply to this arm's joints only (arms can share an
+articulation), are written to USD so a world reset keeps them, and are
+reapplied to the live controller after every reset; `dynamics_metadata`
+reports the values in effect. **UR defaults changed:** `ur3e`, `ur5e`, `ur10`,
+`ur10e`, `ur16e` and `ur20` now default to `drive_stiffness` 20000 and
+`drive_damping` 300 on every joint. Isaac's UR USDs author drives about four
+orders of magnitude underdamped (damping 0.25 to 234 against stiffness up to
+5e5), so joints ring and the arm reports "did not converge ... stuck joints"
+even at slow speeds; the absolute gains hold 0.10 degrees. To get the old
+behaviour, set the attributes to the USD's authored values (read them from
+`dynamics_metadata` on an earlier version). Other assets keep their authored
+drives unless you set the attributes. `max_joint_deg_s2` sets the
 positive finite per-joint acceleration limit reported to trajectory
 parameterizers. `is_moving_velocity_threshold_rad_s` sets the per-joint velocity
 noise floor used by `IsMoving`; it defaults to `0.01` rad/s and must be finite

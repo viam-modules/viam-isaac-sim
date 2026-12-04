@@ -109,16 +109,24 @@ def _visual_material_properties(name: Any) -> dict[str, Any]:
     return VISUAL_MATERIAL_PRESETS[name]
 
 
+# The UR USDs author drives ~4 orders underdamped (damping 0.25..234 against
+# stiffness 5e5), so a joint rings and reads as stuck or colliding. These
+# absolute gains held 0.10 deg with the shoulder at 31-37 N m. Arm attributes
+# drive_stiffness/drive_damping override them.
+_UR_DRIVE_GAINS: dict[str, float] = {"drive_stiffness": 20000.0, "drive_damping": 300.0}
+
 # Isaac's UR USDs reach +X at zero joints; ur5e.json and ur20.json reach -X,
 # so those assets spawn turned to match (ur3e.json already matches its USD).
 KNOWN_ASSETS: dict[str, dict[str, Any]] = {
     "ur3e": {
+        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur3e/ur3e.usd"],
         "kinematics": f"{_UR_KINEMATICS}/ur3e.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur5e": {
+        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur5e/ur5e.usd"],
         "kinematics": f"{_UR_KINEMATICS}/ur5e.json",
         "joint_names": UR_JOINT_NAMES,
@@ -126,21 +134,25 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "base_yaw_offset_deg": 180.0,
     },
     "ur10": {
+        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur10/ur10.usd"],
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur10e": {
+        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur10e/ur10e.usd"],
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur16e": {
+        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur16e/ur16e.usd"],
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur20": {
+        **_UR_DRIVE_GAINS,
         "usd": ["/Isaac/Robots/UniversalRobots/ur20/ur20.usd"],
         "kinematics": f"{_UR_KINEMATICS}/ur20.json",
         "joint_names": UR_JOINT_NAMES,
@@ -746,6 +758,109 @@ def _velocity_drives(
         list(art.dof_names), kps, kds, {j: (0.0, damping) for j in joints}
     )
     controller.set_gains(kps=kps, kds=kds)
+
+
+def parse_drive_gain(
+    raw: Any, name: str, count: int | None = None
+) -> float | list[float] | None:
+    """Validate an arm drive_stiffness/drive_damping attribute: a positive finite
+    number (every joint) or a list of them (one per joint, `count` long when
+    known). Returns None when unset."""
+    if raw is None:
+        return None
+
+    def one(value: Any) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be a number or a list of numbers")
+        number = float(value)
+        if not math.isfinite(number) or number <= 0.0:
+            raise ValueError(f"{name} must be finite and positive")
+        return number
+
+    if isinstance(raw, (list, tuple)):
+        if not raw:
+            raise ValueError(f"{name} must not be an empty list")
+        values = [one(v) for v in raw]
+        if count is not None and len(values) != count:
+            raise ValueError(
+                f"{name} needs one value per joint ({count}), got {len(values)}"
+            )
+        return values
+    return one(raw)
+
+
+def expand_drive_gain(
+    raw: Any, name: str, count: int
+) -> list[float] | None:
+    """parse_drive_gain, with a scalar repeated to one value per joint."""
+    value = parse_drive_gain(raw, name, count)
+    if value is None:
+        return None
+    return list(value) if isinstance(value, list) else [value] * count
+
+
+def _author_arm_drive_gains(
+    root_prim: Any,
+    joint_names: Sequence[str],
+    stiffness: Sequence[float] | None,
+    damping: Sequence[float] | None,
+) -> None:
+    """Write per-joint drive gains (per radian / metre) to the named joints'
+    USD DriveAPI, so they survive a world reset. Angular gains are per DEGREE in
+    USD. Only the named joints are touched; the drive type and target stay."""
+    from pxr import Usd, UsdPhysics
+
+    gains = {
+        name: (
+            stiffness[i] if stiffness is not None else None,
+            damping[i] if damping is not None else None,
+        )
+        for i, name in enumerate(joint_names)
+    }
+    found: set[str] = set()
+    for prim in Usd.PrimRange(root_prim):
+        name = prim.GetName()
+        if name not in gains:
+            continue
+        if prim.IsA(UsdPhysics.RevoluteJoint):
+            kind, scale = "angular", math.pi / 180.0
+        elif prim.IsA(UsdPhysics.PrismaticJoint):
+            kind, scale = "linear", 1.0
+        else:
+            continue
+        found.add(name)
+        kp, kd = gains[name]
+        drive = UsdPhysics.DriveAPI.Apply(prim, kind)
+        if kp is not None:
+            drive.CreateStiffnessAttr().Set(kp * scale)
+        if kd is not None:
+            drive.CreateDampingAttr().Set(kd * scale)
+    missing = [n for n in joint_names if n not in found]
+    if missing:
+        raise ValueError(
+            f"drive gains: joints {missing} not found under {root_prim.GetPath()}"
+        )
+
+
+def _set_dof_gains(
+    kps: Any,
+    kds: Any,
+    indices: Sequence[int],
+    stiffness: Sequence[float] | None,
+    damping: Sequence[float] | None,
+) -> tuple[Any, Any]:
+    """Copy of (kps, kds), (ndof,) or (1, ndof), with only `indices` replaced."""
+    import numpy as np
+
+    kps = np.array(kps, dtype=float).copy()
+    kds = np.array(kds, dtype=float).copy()
+    flat_kp, flat_kd = kps.reshape(-1), kds.reshape(-1)
+    for i, index in enumerate(indices):
+        if stiffness is not None:
+            flat_kp[index] = stiffness[i]
+        if damping is not None:
+            flat_kd[index] = damping[i]
+    return kps, kds
 
 
 def _usd_drive_gains(root_prim: Any, names: set[str]) -> dict[str, tuple[float, float]]:
@@ -2520,6 +2635,7 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, IsaacArmHandle):
                 handle.refresh_dofs()
+                handle.apply_drive_gains()
 
     def reset(self) -> None:
         self._require_booted()
@@ -3121,6 +3237,11 @@ class SimManager:
                 [float(v) for v in initial_deg],
             )
 
+        joint_order = attrs.get("joint_names") or meta.get("joint_names")
+        if joint_order and self._arm_drive_gains(attrs, meta, len(joint_order)) != (None, None):
+            # before the first reset, so PhysX builds the articulation with them
+            self._author_arm_drives(prim_path, attrs, meta, joint_order)
+
         # Set the base pose directly on the USD prim. The `position=` /
         # `orientation=` kwargs on SingleArticulation don't persist across the
         # world.reset() below when another articulation is already in the
@@ -3176,6 +3297,31 @@ class SimManager:
             self._arm_usd_owners[prim_path] = name
         return handle
 
+    @staticmethod
+    def _arm_drive_gains(attrs: dict[str, Any], meta: dict[str, Any], count: int):
+        return (
+            expand_drive_gain(
+                attrs.get("drive_stiffness", meta.get("drive_stiffness")),
+                "drive_stiffness", count,
+            ),
+            expand_drive_gain(
+                attrs.get("drive_damping", meta.get("drive_damping")),
+                "drive_damping", count,
+            ),
+        )
+
+    def _author_arm_drives(
+        self,
+        prim_path: str,
+        attrs: dict[str, Any],
+        meta: dict[str, Any],
+        joint_order: Sequence[str],
+    ) -> None:
+        stiffness, damping = self._arm_drive_gains(attrs, meta, len(joint_order))
+        root = self._isaac.get_prim_at_path(prim_path)
+        if hasattr(root, "GetStage"):  # a real USD prim (unit-test stand-ins lack one)
+            _author_arm_drive_gains(root, joint_order, stiffness, damping)
+
     def _isaac_arm_handle(
         self,
         name: str,
@@ -3228,6 +3374,8 @@ class SimManager:
                 # the Viam frame, not the USD root pose with its base_yaw_offset_deg
                 base_position=to_vec3(attrs.get("position")),
                 base_orientation=attrs.get("orientation_wxyz"),
+                drive_stiffness=attrs.get("drive_stiffness", meta.get("drive_stiffness")),
+                drive_damping=attrs.get("drive_damping", meta.get("drive_damping")),
             )
         except ValueError as exc:
             raise ValueError(f"arm {name!r}: {exc}") from exc
@@ -3235,6 +3383,12 @@ class SimManager:
         if hasattr(root, "GetStage"):  # a real USD prim (unit-test stand-ins lack one)
             sliding = _prismatic_joint_names(root)
             handle.prismatic = tuple(joint in sliding for joint in handle.joint_names())
+        if hasattr(root, "GetStage"):
+            # persist across the next world.reset(); idempotent after the
+            # pre-reset authoring, and the only authoring for a shared arm
+            stiffness, damping = handle.drive_gains()
+            if stiffness is not None or damping is not None:
+                _author_arm_drive_gains(root, handle.joint_names(), stiffness, damping)
         # (stand-in roots in some unit tests have no prim API)
         if link_base and not meta and handle.joint_names() and hasattr(root, "GetChildren"):
             base_link = _joint_parent_link(root, handle.joint_names()[0])
@@ -4533,6 +4687,9 @@ class ArmHandle:
 
 
 class IsaacArmHandle(ArmHandle):
+    _drive_stiffness: list[float] | None = None
+    _drive_damping: list[float] | None = None
+
     def __init__(
         self,
         sim: SimManager,
@@ -4549,6 +4706,8 @@ class IsaacArmHandle(ArmHandle):
         initial_target: Sequence[float] | None = None,
         base_position: Sequence[float] = (0.0, 0.0, 0.0),
         base_orientation: Sequence[float] | None = None,
+        drive_stiffness: float | Sequence[float] | None = None,
+        drive_damping: float | Sequence[float] | None = None,
     ) -> None:
         if (
             not math.isfinite(is_moving_velocity_threshold_rad_s)
@@ -4582,6 +4741,10 @@ class IsaacArmHandle(ArmHandle):
             math.radians(max_joint_deg_s2) if max_joint_deg_s2 is not None else None
         )
         self.refresh_dofs()
+        count = len(self._joint_names)
+        self._drive_stiffness = expand_drive_gain(drive_stiffness, "drive_stiffness", count)
+        self._drive_damping = expand_drive_gain(drive_damping, "drive_damping", count)
+        self.apply_drive_gains()
         self._target: list[float] | None = (
             list(initial_target) if initial_target is not None else None
         )
@@ -4615,6 +4778,24 @@ class IsaacArmHandle(ArmHandle):
         self._joint_indices = [names.index(name) for name in self._joint_names]
         # No PhysX max-velocity clamp: it fights the stiff drive and slows the
         # arm far below the limit, so _on_ramp_step limits speed instead.
+
+    def drive_gains(self) -> tuple[list[float] | None, list[float] | None]:
+        """The (stiffness, damping) this arm applies, per joint; None where unset."""
+        return self._drive_stiffness, self._drive_damping
+
+    def apply_drive_gains(self) -> None:
+        """Set this arm's drive_stiffness/drive_damping on its own DOF indices
+        of the (possibly shared) articulation controller. Sim thread. A world
+        reset re-zeroes controller gains, so SimManager._reset_world calls
+        this again."""
+        if self._drive_stiffness is None and self._drive_damping is None:
+            return
+        controller = self._art.get_articulation_controller()
+        kps, kds = controller.get_gains()
+        kps, kds = _set_dof_gains(
+            kps, kds, self._joint_indices, self._drive_stiffness, self._drive_damping
+        )
+        controller.set_gains(kps=kps, kds=kds)
 
     def _positions_on_sim_thread(self) -> list[float]:
         return [
@@ -5021,6 +5202,14 @@ class MockArmHandle(ArmHandle):
             if len(configured_names) == dof
             else tuple(f"joint{index + 1}" for index in range(dof))
         )
+        self._drive_stiffness = expand_drive_gain(
+            attrs.get("drive_stiffness", meta.get("drive_stiffness")),
+            "drive_stiffness", dof,
+        )
+        self._drive_damping = expand_drive_gain(
+            attrs.get("drive_damping", meta.get("drive_damping")),
+            "drive_damping", dof,
+        )
         raw_acceleration_limit = attrs.get("max_joint_deg_s2")
         self._max_joint_acceleration_rad_s2 = (
             math.radians(float(raw_acceleration_limit))
@@ -5169,6 +5358,10 @@ class MockArmHandle(ArmHandle):
             "joint_names": list(self._joint_names),
             "max_velocity_rad_s": [self.SPEED] * len(self._joint_names),
         }
+        if self._drive_stiffness is not None:
+            result["drive_stiffness"] = list(self._drive_stiffness)
+        if self._drive_damping is not None:
+            result["drive_damping"] = list(self._drive_damping)
         if self._max_joint_acceleration_rad_s2 is not None:
             result["max_acceleration_rad_s2"] = [
                 self._max_joint_acceleration_rad_s2

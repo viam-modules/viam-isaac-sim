@@ -62,6 +62,13 @@ Attributes:
   visual_models (bool)             - derived kinematics: serve each link's visible
                                      prims as a GLB through Get3DModels, for the 3D
                                      viewer (default false)
+  drive_stiffness (float | [float]) - optional joint drive stiffness (N m/rad, N/m
+                                     for prismatic): one positive number for every
+                                     joint of this arm, or a list in joint_names
+                                     order. Applied to this arm's joints only, in
+                                     USD (survives world resets) and live. Known UR
+                                     assets default to 20000 (see README).
+  drive_damping (float | [float])  - same shape, N m s/rad; UR default 300
   initial_joint_positions_deg ([float]) - joint positions the arm spawns at
                                      and returns to on world reset, in the
                                      asset's joint order (default all zero;
@@ -104,6 +111,7 @@ from ..sim_manager import (
     ArmHandle,
     JointTrajectoryPoint,
     SimManager,
+    parse_drive_gain,
 )
 from ..spatial import quat_to_ov
 from ..stage_geometry import build_urdf, visual_glbs
@@ -273,7 +281,14 @@ class IsaacArm(Arm, EasyResource):
         _max_joint_deg_s(attrs, config.name)
         _max_joint_deg_s2(attrs, config.name)
         _initial_joint_positions_deg(attrs, config.name)
-        _joint_names(attrs, config.name)
+        names = _joint_names(attrs, config.name) or KNOWN_ASSETS.get(
+            str(attrs.get("asset", "")), {}
+        ).get("joint_names")
+        for key in ("drive_stiffness", "drive_damping"):
+            try:
+                parse_drive_gain(attrs.get(key), key, len(names) if names else None)
+            except ValueError as exc:
+                raise ValueError(f"{config.name}: {exc}") from exc
         if attrs.get("planning_geometry", "shapes") not in ("shapes", "mesh"):
             raise ValueError(f'{config.name}: planning_geometry must be "shapes" or "mesh"')
         if not isinstance(attrs.get("visual_models", False), bool):
