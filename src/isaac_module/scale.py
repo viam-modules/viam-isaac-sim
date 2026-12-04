@@ -18,6 +18,8 @@ SCALE_TAU_S = 0.1
 SCALE_STABLE_S = 0.3
 SCALE_STABLE_KG = 0.005
 DEFAULT_COLOR = (0.6, 0.6, 0.62)
+# consecutive physics steps without a contact reading before readings() raises
+MAX_MISSED_STEPS = 30
 
 
 def _numbers(value: Any, size: int) -> bool:
@@ -128,16 +130,17 @@ class ScaleFilter:
 
 class ScaleHandle:
     """What the scale component holds. `load` returns the kilograms pressing
-    on the platform right now (None: no reading this step). `reinitialize`
-    rebuilds the physics view after a world reset; `detach` removes the
-    physics callback."""
+    on the platform right now (None: no reading this step; it may also raise,
+    e.g. on a stale physics view). `reinitialize(user)` rebuilds the physics
+    view after a world reset (user: the world `reset` DoCommand, not an
+    internal reset); `detach` removes the physics callback."""
 
     def __init__(
         self,
         name: str,
         spec: ScaleSpec,
         load: Callable[[], Optional[float]],
-        reinitialize: Optional[Callable[[], None]] = None,
+        reinitialize: Optional[Callable[[bool], None]] = None,
         detach: Optional[Callable[[], None]] = None,
     ) -> None:
         self.name = name
@@ -148,6 +151,7 @@ class ScaleHandle:
         self._filter = ScaleFilter()
         self._lock = threading.Lock()
         self.tare_kg = 0.0
+        self.missed_steps = 0
 
     @property
     def size(self) -> Sequence[float]:
@@ -159,22 +163,38 @@ class ScaleHandle:
 
     def on_step(self, dt: float) -> None:
         """Physics callback (sim thread)."""
-        load = self._load()
-        if load is None:
-            return
+        try:
+            load = self._load()
+        except Exception as e:  # a stale view must not break the physics step
+            load = None
+            self._last_error = e
         with self._lock:
+            if load is None:
+                self.missed_steps += 1
+                self._filter.stable = False
+                return
+            self.missed_steps = 0
             self._filter.step(load, dt)
 
-    def on_world_reset(self) -> None:
-        """world.reset() restarts the filter, keeps the tare, and leaves the
-        contact view stale."""
+    _last_error: Optional[BaseException] = None
+
+    def on_world_reset(self, user: bool = False) -> None:
+        """Any world.reset() (the user's or an internal one) restarts the
+        filter, keeps the tare, and leaves the contact view stale; user resets
+        also let the view pick up changed props."""
         with self._lock:
             self._filter.reset()
+            self.missed_steps = 0
         if self._reinitialize is not None:
-            self._reinitialize()
+            self._reinitialize(user)
 
     def readings(self) -> dict[str, Any]:
         with self._lock:
+            if self.missed_steps >= MAX_MISSED_STEPS:
+                raise RuntimeError(
+                    f"scale {self.name}: no contact reading for {self.missed_steps} "
+                    f"physics steps (stale physics view?): {self._last_error or 'view returned None'}"
+                )
             weight, stable = self._filter.weight_kg, self._filter.stable
         # to 0.1 g: the filter decays to denormals on an empty platform; + 0.0 drops -0.0
         return {"weight_kg": round(float(weight - self.tare_kg), 4) + 0.0, "stable": stable}
@@ -201,5 +221,5 @@ class MockScaleHandle(ScaleHandle):
     def on_step(self, dt: float) -> None:
         pass
 
-    def on_world_reset(self) -> None:
+    def on_world_reset(self, user: bool = False) -> None:
         pass

@@ -26,6 +26,8 @@ def manager(monkeypatch):
     m._booted.set()
     m._sim_thread_id = threading.get_ident()
     monkeypatch.setattr(SimManager, "_instance", m)
+    # close() hops to a worker thread; there is no sim thread to hop onto here
+    monkeypatch.setattr(m, "run", lambda fn, timeout=30.0: fn())
     return m
 
 
@@ -202,7 +204,7 @@ def test_world_reset_reinitializes_view_via_hook(manager):
 
     view = View()
     load = [1.0]
-    h = make(load, reinitialize=view.initialize)
+    h = make(load, reinitialize=lambda user: view.initialize())
     run_steps(h, load, 1.0)
     manager._handles["scale"] = ({}, h)
     manager.world = SimpleNamespace(reset=lambda: None)
@@ -212,7 +214,7 @@ def test_world_reset_reinitializes_view_via_hook(manager):
 
 
 def test_reset_hook_failure_does_not_break_reset(manager):
-    def boom():
+    def boom(user):
         raise RuntimeError("stale")
 
     h = make([0.0], reinitialize=boom)
@@ -299,3 +301,162 @@ def test_stable_with_an_uneven_step_size():
         f.step(0.03, dt)
     assert f.stable
     assert abs(f.weight_kg - 0.03) < 1e-4
+
+
+# --- review fixes -----------------------------------------------------------
+
+
+def test_stale_view_counts_misses_then_readings_raise():
+    state = {"mode": "ok"}
+
+    def load():
+        if state["mode"] == "raise":
+            raise RuntimeError("stale view")
+        if state["mode"] == "none":
+            return None
+        return 0.03
+
+    h = ScaleHandle("scale", ScaleSpec.from_attrs(ATTRS), load)
+    for _ in range(120):
+        h.on_step(DT)
+    assert h.readings()["stable"] is True
+    state["mode"] = "raise"
+    h.on_step(DT)  # does not propagate
+    assert h.readings()["stable"] is False
+    for _ in range(28):
+        h.on_step(DT)
+    h.readings()  # 29 misses: still fine
+    h.on_step(DT)
+    with pytest.raises(RuntimeError, match="stale view"):
+        h.readings()
+    state["mode"] = "none"
+    with pytest.raises(RuntimeError, match="no contact reading"):
+        h.readings()
+    state["mode"] = "ok"
+    h.on_step(DT)  # a good step recovers
+    assert h.readings()["weight_kg"] > 0
+
+
+def test_reset_hook_gets_user_flag():
+    seen = []
+    h = make([0.0], reinitialize=seen.append)
+    h.on_world_reset()
+    h.on_world_reset(user=True)
+    assert seen == [False, True]
+
+
+class FakeView:
+    def __init__(self, fail_init=False):
+        self.inits = 0
+        self.fail_init = fail_init
+
+    def initialize(self):
+        self.inits += 1
+        if self.fail_init:
+            raise RuntimeError("stale")
+
+    def get_contact_force_matrix(self, dt):
+        import numpy as np
+
+        return np.array([[[0.0, 0.0, 0.03 * GRAVITY]]])
+
+
+class FakeWorld:
+    """Refuses duplicate physics callback names, as Isaac does."""
+
+    def __init__(self):
+        self.callbacks = {}
+
+    def add_physics_callback(self, name, fn):
+        if name in self.callbacks:
+            raise ValueError(f"callback {name} already exists")
+        self.callbacks[name] = fn
+
+    def remove_physics_callback(self, name):
+        del self.callbacks[name]
+
+    def get_physics_dt(self):
+        return DT
+
+    def reset(self):
+        pass
+
+
+@pytest.fixture
+def isaac(manager, monkeypatch):
+    manager.mock = False
+    manager.world = FakeWorld()
+    manager._prop_specs = {"block": {"name": "block", "type": "cube"}}
+    authored = []
+    views = []
+    monkeypatch.setattr(
+        manager, "_author_scale_platform", lambda spec, path: authored.append(path)
+    )
+
+    def new_view(**kw):
+        views.append(FakeView())
+        return views[-1]
+
+    manager._isaac = SimpleNamespace(RigidContactView=new_view)
+    manager.authored, manager.views = authored, views
+    return manager
+
+
+def test_reconfigure_replaces_the_physics_callback(isaac):
+    first = isaac.create_scale("scale", ATTRS)
+    assert list(isaac.world.callbacks) == ["scale:scale"]
+    second = isaac.create_scale("scale", dict(ATTRS, size_m=[0.35, 0.35, 0.45]))
+    assert second is not first
+    assert list(isaac.world.callbacks) == ["scale:scale"]
+    assert isaac.world.callbacks["scale:scale"] == second.on_step
+    assert len(isaac.authored) == 1  # the platform prim was reused
+    for _ in range(120):
+        second.on_step(DT)
+    assert second.readings()["weight_kg"] == pytest.approx(0.03, abs=1e-3)
+
+
+def test_close_then_readd_initializes_the_cached_view(isaac):
+    isaac.create_scale("scale", ATTRS)
+    view = isaac.views[0]
+    assert view.inits == 1
+    isaac.remove_scale("scale")
+    assert isaac.world.callbacks == {}
+    isaac.create_scale("scale", ATTRS)
+    assert len(isaac.views) == 1 and view.inits == 2
+
+
+def test_stale_cached_view_is_rebuilt(isaac):
+    isaac.create_scale("scale", ATTRS)
+    isaac.views[0].fail_init = True
+    isaac.remove_scale("scale")
+    isaac.create_scale("scale", ATTRS)
+    assert len(isaac.views) == 2
+
+
+def test_user_reset_rebuilds_the_filter_list(isaac):
+    handle = isaac.create_scale("scale", ATTRS)
+    isaac._handles["scale"] = ({}, handle)
+    isaac._prop_specs["parcel"] = {"name": "parcel", "type": "cube"}
+    isaac._reset_world()  # internal: re-initialize only
+    assert len(isaac.views) == 1
+    isaac._reset_world(user=True)
+    assert len(isaac.views) == 2
+
+
+def test_platform_pose_is_kept_and_refused(manager):
+    IsaacScale.new(config(ATTRS), {})
+    spec = manager._prop_specs["scale"]
+    assert spec["position"] == pytest.approx((0.0, 0.55, 0.225))
+    assert spec["orientation_wxyz"] == (1.0, 0.0, 0.0, 0.0)
+    with pytest.raises(ValueError, match="scale's platform"):
+        manager.set_prop_pose("scale", [0, 0, 0], [1, 0, 0, 0])
+    with pytest.raises(ValueError, match="scale's platform"):
+        manager.park_props(["scale"])
+
+
+def test_remove_scale_drops_the_world_state_entry(manager):
+    manager._prop_specs = {}
+    scale = IsaacScale.new(config(ATTRS), {})
+    assert len(manager.world_state_obstacles()) == 1
+    asyncio.run(scale.close())
+    assert manager.world_state_obstacles() == []

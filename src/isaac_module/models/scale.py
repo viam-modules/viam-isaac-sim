@@ -19,9 +19,10 @@ and keeps the tare. RDK never asks a sensor for its shape: give the frame a
 geometry box for the planner (the module logs the one to paste); the world
 state store shows the platform in the 3D scene.
 
-Adding a scale (or changing its size, color or frame) re-authors the platform
-and rebuilds the physics view with a world reset, which puts every prop back at
-its spawn pose. The platform prim stays in the stage when the scale is closed.
+The scale weighs the world's dynamic (non-fixed) props, not every contact as
+the MuJoCo model does. Adding a scale (or changing its size or frame)
+re-authors the platform and rebuilds the physics view with a world reset, which
+puts every prop back at its spawn pose; a color change applies on restart. The platform prim stays in the stage when the scale is closed.
 """
 
 import asyncio

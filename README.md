@@ -610,9 +610,20 @@ platform box or the motion planner can't see the scale. When the frame has no
 geometry the module logs the one to paste. The platform is also published to the
 [world state store](#world-state-store), so the 3D scene shows it.
 
-The platform is a kinematic box, so adding a scale (or changing its size, color
-or frame) re-authors it and resets the world, which puts every prop back at its
-spawn pose. The prim stays in the stage after the scale is removed.
+The scale weighs the world's **dynamic props** (non-fixed props at
+`/World/<name>`), not every contact: a body that isn't a world prop, or a fixed
+prop, adds nothing, where `viam-labs:mujoco-sim:scale` weighs any contact. The
+list of props is read when the scale is created and again on each world `reset`
+DoCommand, so props added later are weighed after the next reset. If the physics
+view goes stale, `GetReadings` returns an error after 30 consecutive physics
+steps without a contact reading rather than the last weight.
+
+The platform is a kinematic box, so adding a scale (or changing its size or
+frame) re-authors it and resets the world, which puts every prop back at its
+spawn pose. A `color` change applies on the next restart of viam-server, not on
+reconfigure. The prim stays in the stage after the scale is removed. The
+platform can't be moved with `set_prop_pose` or `park_props` (they refuse it);
+change the scale's frame instead.
 
 ```json
 {
