@@ -15,6 +15,7 @@ import hashlib
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import sys
@@ -1099,6 +1100,10 @@ class SimManager:
         self._prop_specs: dict[str, dict[str, Any]] = {}
         # spawner name -> how many pool cube props are authored for it
         self._spawner_pools: dict[str, int] = {}
+        # spawner name -> its park lane, and the seed drawn once for an
+        # unseeded spawner so a reconfigure doesn't redraw its slots
+        self._spawner_lanes: dict[str, int] = {}
+        self._spawner_seeds: dict[str, int] = {}
         self._mock_prop_poses: dict[str, dict[str, Any]] = {}
         # prims added with add_usd, by obstacle name: {"prim_path", "position",
         # "world_state", "collider"}
@@ -3957,11 +3962,30 @@ class SimManager:
             taken = [n for n in fresh if n in self._prop_specs]
             if taken:
                 raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
-            backend = SimSpawnerBackend(self, names, shelf)
+            slots = max(have, config.pool_size)
+            all_names = pool_names(name, slots, _prim_name)
+            lane = self._spawner_lanes.setdefault(name, len(self._spawner_lanes))
+            seed = self._spawner_seeds.setdefault(name, random.SystemRandom().randrange(2**32))
+            cfg = self.cfg
+            # the default ground plane is a collision half-space to park on;
+            # any other world gets a shelf
+            ground = bool(
+                cfg is not None and cfg.isaac_default_environment
+                and cfg.water is None and not cfg.usd_stage
+            )
+            widest = 0.0  # leftover prims of a larger pool keep their old size
+            for orphan in all_names[config.pool_size:]:
+                scale = self._prop_specs.get(orphan, {}).get("scale")
+                if isinstance(scale, (list, tuple)):
+                    widest = max(widest, *scale)
+            backend = SimSpawnerBackend(self, all_names, shelf)
             # authoring (creation, or edits to reused prims) is the only time a
             # spawner touches physics-relevant USD; the reset after it rebuilds
             # Isaac's physics views, which any such edit invalidates
-            core = Spawner(config, backend, names, shelf_slots=max(have, config.pool_size))
+            core = Spawner(
+                config, backend, names, shelf_slots=slots, lane=lane, ground=ground,
+                seed=seed, min_edge=widest,
+            )
             self._spawner_pools[name] = max(have, config.pool_size)
             if backend.dirty and not self.mock:
                 # live parcels of other spawners ride it out through their

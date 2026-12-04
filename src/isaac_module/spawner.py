@@ -17,13 +17,20 @@ Isaac invalidates its live physics tensor views whenever physics-relevant USD
 plays. So nothing of the kind is authored at run time: every pool slot draws
 its class, size, mass, colour and friction when the pool is authored (and
 again on a user world reset, inside the reset), and spawning or despawning is
-only a teleport through the tensor API. Parked parcels rest, dynamic, on a
-static shelf far below the floor.
+only a teleport through the tensor API. Parked parcels rest, dynamic, on the
+ground far outside the cell (on a static shelf when the world has no default
+ground plane, which is a collision half-space a body below it would be pushed
+out of).
+
+Isaac also invalidates the views of every body when another component's
+authoring resets the world, so pose reads are only trusted from the physics
+step: each live parcel's last pose is cached there, and the reset hooks save
+and restore from that cache.
 """
 
 from __future__ import annotations
 
-import itertools
+import logging
 import math
 import random
 from dataclasses import dataclass
@@ -36,16 +43,20 @@ DEFAULT_COLOR = (0.6, 0.45, 0.3)
 MAX_SPAWN_YAW_DEG = 10.0
 # a parcel whose centre falls below this height (m) returns to the pool
 DESPAWN_BELOW_M = -0.5
-# parked parcels rest on a static shelf whose top is this far below the floor
-# (rays from cameras, photo eyes and range sensors never reach them)
+LOGGER = logging.getLogger(__name__)
+# parked parcels rest on the ground in a grid starting this far out in x (m),
+# one lane of PARK_LANE_M in y per spawner; with no default ground plane they
+# rest on a static shelf whose top is PARK_Z_M instead
+PARK_X_M = 50.0
+PARK_LANE_M = 200.0
 PARK_Z_M = -50.0
+# physics steps after a reset whose pose reads are not checked for despawning
+GRACE_STEPS = 2
 # clear gap between neighbouring parked parcels (m), and the shelf thickness
 PARK_GAP_M = 0.1
 SHELF_THICKNESS_M = 0.2
 # gap between a new parcel's underside and the infeed surface (m)
 SPAWN_CLEARANCE_M = 0.0005
-
-_PARCEL_SERIALS = itertools.count(1)
 
 
 # ----------------------------------------------------------------------------
@@ -219,13 +230,16 @@ class Parcel:
     mass: float
     color: Vec3
     friction: float
-    serial: int = 0
 
 
 class Backend(Protocol):
     """What the core needs from the sim for one pool slot. All sim thread."""
 
     def author_shelf(self, center: Vec3, size: Vec3) -> None: ...
+
+    def author_orphan(
+        self, index: int, position_xy: tuple[float, float], floor: float
+    ) -> None: ...
 
     def author(self, index: int, parcel: Parcel, position: Vec3) -> None: ...
 
@@ -251,21 +265,39 @@ class Spawner:
         backend: Backend,
         names: Sequence[str],
         shelf_slots: int | None = None,
+        lane: int = 0,
+        ground: bool = False,
+        seed: int | None = None,
+        min_edge: float = 0.0,
     ) -> None:
-        """Authors the shelf and every pool slot through `backend` (physics
-        edits: creation time only). `shelf_slots` is how many slots the shelf
-        has to hold (at least the pool, more when a smaller pool reuses the
-        prims of a larger one)."""
+        """Authors the shelf (no ground plane only), the orphan slots and every
+        pool slot through `backend` (physics edits: creation time only).
+        `shelf_slots` is how many slots the park grid holds (at least the pool;
+        more when a smaller pool leaves orphan prims of a larger one parked at
+        indices past the pool, each in its own cell). `lane` keeps this
+        spawner's grid clear of other spawners'; `ground` says the world has a
+        ground plane to rest on; `seed` is the stream when the config has none;
+        `min_edge` is the widest leftover orphan prim."""
         if len(names) != config.pool_size:
             raise ValueError("one name per pool slot")
         self.config = config
         self.backend = backend
         self.names = list(names)
-        self.layout = ParkLayout(config, max(shelf_slots or 0, config.pool_size))
-        backend.author_shelf(*self.layout.shelf())
-        self._seed = config.seed if config.seed is not None else random.SystemRandom().randrange(2**32)
+        slots = max(shelf_slots or 0, config.pool_size)
+        self.layout = ParkLayout(config, slots, lane, ground, min_edge)
+        if not ground:
+            backend.author_shelf(*self.layout.shelf())
+        for i in range(config.pool_size, slots):
+            backend.author_orphan(i, self.layout.xy(i), self.layout.floor)
+        if config.seed is not None:
+            self._seed = config.seed
+        else:
+            self._seed = seed if seed is not None else random.SystemRandom().randrange(2**32)
         self._live: dict[int, Parcel] = {}
+        self._last: dict[int, tuple[Vec3, Quat]] = {}  # last valid pose of each live parcel
         self._saved: dict[int, tuple[Vec3, Quat]] | None = None
+        self._grace = 0
+        self._warned = False
         self.restart()
 
     # -- state ---------------------------------------------------------------
@@ -284,11 +316,14 @@ class Spawner:
         self._next_s = 0.0  # the first parcel comes at once
         self.spawned = 0
         self.pool_exhausted = False
+        self._cursor = 0
+        self._grace = GRACE_STEPS
         self._pending: tuple[int, float] | None = None  # (slot, yaw) chosen, waiting for the infeed
 
     def _park(self, indices: Sequence[int]) -> None:
         for i in indices:
             self._live.pop(i, None)
+            self._last.pop(i, None)
             self.backend.park(i)
 
     # -- random draws ----------------------------------------------------------
@@ -309,12 +344,25 @@ class Spawner:
 
     # -- geometry --------------------------------------------------------------
 
+    def _pose(self, i: int) -> tuple[Vec3, Quat]:
+        """A live parcel's pose: fresh when the sim will give it, else the last
+        good one (views are invalid for a while after another component's
+        authoring resets the world)."""
+        try:
+            pose = self.backend.pose(i)
+        except Exception:
+            if i not in self._last:
+                raise
+            return self._last[i]
+        self._last[i] = pose
+        return pose
+
     def _on_infeed(self, radius: float) -> int | None:
         """A live parcel at or above the infeed surface whose footprint overlaps a
         footprint of `radius` (a half diagonal) on the infeed spot."""
         sx, sy, sz = self.config.spawn_position
         for i, parcel in sorted(self._live.items()):
-            (x, y, z), _ = self.backend.pose(i)
+            (x, y, z), _ = self._pose(i)
             if z > sz and math.hypot(x - sx, y - sy) < radius + math.hypot(
                 parcel.size[0] / 2, parcel.size[1] / 2
             ):
@@ -328,9 +376,22 @@ class Spawner:
 
     def on_step(self, dt: float) -> None:
         """One physics step of sim time: despawn, then the timer."""
-        gone = [i for i in sorted(self._live) if self._despawned(self.backend.pose(i)[0])]
-        if gone:
-            self._park(gone)
+        try:
+            poses = {i: self.backend.pose(i) for i in sorted(self._live)}
+        except Exception as e:
+            if not self._warned:
+                self._warned = True
+                LOGGER.warning("spawner %s: parcel pose read failed (%s); skipping steps until it works",
+                               self.config.name, e)
+            return
+        self._last.update(poses)
+        if self._grace > 0:
+            self._grace -= 1  # just after a reset: poses may still be the defaults
+        else:
+            gone = [i for i, (position, _) in poses.items() if self._despawned(position)]
+            if gone:
+                self._park(gone)
+        self.pool_exhausted = len(self._live) >= self.config.pool_size
         if self.paused:
             return
         self._next_s -= dt
@@ -343,7 +404,13 @@ class Spawner:
             self.pool_exhausted = True
             return None, "pool exhausted"
         if self._pending is None:
-            free = next(i for i in self._order if i not in self._live)
+            count = len(self._order)
+            for step in range(count):
+                slot = self._order[(self._cursor + step) % count]
+                if slot not in self._live:
+                    break
+            self._cursor = (self._cursor + step + 1) % count
+            free = slot
             self._pending = (free, self.draw_yaw())
         index, yaw = self._pending
         parcel = self.slots[index]
@@ -352,8 +419,8 @@ class Spawner:
         sx, sy, sz = self.config.spawn_position
         position = (sx, sy, sz + parcel.size[2] / 2 + SPAWN_CLEARANCE_M)
         quat = yaw_quat(math.radians(self.config.spawn_yaw_deg) + yaw)
-        parcel.serial = next(_PARCEL_SERIALS)
         self._live[index] = parcel
+        self._last[index] = (position, quat)
         self.backend.activate(index, parcel, position, quat)
         self._pending = None
         self.spawned += 1
@@ -403,7 +470,7 @@ class Spawner:
     def parcels(self) -> list[dict[str, Any]]:
         out = []
         for i, parcel in sorted(self._live.items()):
-            position, quat = self.backend.pose(i)
+            position, quat = self._pose(i)
             out.append(
                 {
                     "name": self.names[i],
@@ -429,12 +496,15 @@ class Spawner:
             self._park(sorted(self._live))
             self.restart()
         else:
-            self._saved = {i: self.backend.pose(i) for i in self._live}
+            # the views are already invalid here: use the poses the last
+            # physics step saw
+            self._saved = {i: self._last[i] for i in self._live if i in self._last}
 
     def on_world_reset(self, user: bool = False) -> None:
         """An internal reset keeps live parcels where they were (pose only:
         their velocities are zero afterwards) and the timer running."""
         saved, self._saved = self._saved, None
+        self._grace = GRACE_STEPS
         if not user and saved:
             for i, (position, quat) in saved.items():
                 if i in self._live:
@@ -544,26 +614,39 @@ def pool_prop(name: str, parcel: Parcel, position: Vec3) -> dict[str, Any]:
 
 
 class ParkLayout:
-    """Where parked parcels rest: a grid of slots on a static shelf, spaced by
-    the largest edge any class can draw plus a gap, so they never touch."""
+    """Where parked parcels rest: a grid of cells, one per pool slot (orphans
+    included), spaced by the largest edge any class (or leftover prim) can have
+    plus a gap, so they never touch. The grid starts at x = PARK_X_M, in this
+    spawner's own lane in y. It rests on the ground, or on a static shelf when
+    the world has no ground plane."""
 
-    def __init__(self, config: SpawnerConfig, slots: int) -> None:
-        self.spacing = max(hi for c in config.classes for _, hi in c.size) + PARK_GAP_M
+    def __init__(
+        self, config: SpawnerConfig, slots: int, lane: int = 0, ground: bool = False,
+        min_edge: float = 0.0,
+    ) -> None:
+        biggest = max(hi for c in config.classes for _, hi in c.size)
+        self.spacing = max(biggest, min_edge) + PARK_GAP_M
         self.cols = math.ceil(math.sqrt(slots))
         self.rows = math.ceil(slots / self.cols)
+        self.origin = (PARK_X_M, lane * PARK_LANE_M)
+        self.floor = 0.0 if ground else PARK_Z_M
+
+    def xy(self, index: int) -> tuple[float, float]:
+        return (
+            self.origin[0] + (index % self.cols) * self.spacing,
+            self.origin[1] + (index // self.cols) * self.spacing,
+        )
 
     def position(self, index: int, height: float) -> Vec3:
-        """Centre of a parked parcel `height` tall, resting on the shelf top."""
-        return (
-            (index % self.cols) * self.spacing,
-            (index // self.cols) * self.spacing,
-            PARK_Z_M + height / 2 + SPAWN_CLEARANCE_M,
-        )
+        """Centre of a parked parcel `height` tall, resting on the floor."""
+        x, y = self.xy(index)
+        return (x, y, self.floor + height / 2 + SPAWN_CLEARANCE_M)
 
     def shelf(self) -> tuple[Vec3, Vec3]:
         """(centre, size) of the shelf: its top surface is at PARK_Z_M."""
         return (
-            ((self.cols - 1) * self.spacing / 2, (self.rows - 1) * self.spacing / 2,
+            (self.origin[0] + (self.cols - 1) * self.spacing / 2,
+             self.origin[1] + (self.rows - 1) * self.spacing / 2,
              PARK_Z_M - SHELF_THICKNESS_M / 2),
             (self.cols * self.spacing, self.rows * self.spacing, SHELF_THICKNESS_M),
         )
@@ -580,20 +663,31 @@ class SimSpawnerBackend:
     at rest on the shelf."""
 
     def __init__(self, sim: Any, names: Sequence[str], shelf_name: str) -> None:
+        """`names` has one entry per park-grid cell: the pool, then any orphan
+        prims left by a larger pool."""
         self.sim = sim
         self.names = list(names)
         self.shelf_name = shelf_name
         self.dirty = False
         self._park_positions: dict[int, Vec3] = {}
 
-    def _edit(self, name: str, spec: dict[str, Any], edits: Callable[[Any], None]) -> None:
+    def _edit(
+        self, name: str, spec: dict[str, Any], edits: Callable[[Any], None],
+        visual: Callable[[Any], None] | None = None,
+    ) -> None:
         """Author a prop's spec: create it, or edit it in place when it differs
-        (the caller resets the world afterwards)."""
+        (the caller resets the world afterwards). A colour-only difference is
+        visual: applied through `visual` with no reset."""
         old = self.sim._prop_specs.get(name)
         keep = {"world_state": False}
-        if old is not None and {k: v for k, v in old.items() if k not in keep} == {
-            k: v for k, v in spec.items() if k not in keep
-        }:
+        a = {k: v for k, v in (old or {}).items() if k not in keep}
+        b = {k: v for k, v in spec.items() if k not in keep}
+        if old is not None and a == b:
+            return
+        if old is not None and visual is not None and {k for k in a.keys() | b.keys() if a.get(k) != b.get(k)} == {"color"}:
+            old["color"] = spec["color"]
+            if not self.sim.mock:
+                visual(self.sim.world.scene.get_object(name))
             return
         self.dirty = True
         self.sim._prop_specs[name] = spec
@@ -620,6 +714,22 @@ class SimSpawnerBackend:
         }
         self._edit(self.shelf_name, spec, lambda obj: self._set_scale(obj, size))
 
+    def author_orphan(
+        self, index: int, position_xy: tuple[float, float], floor: float
+    ) -> None:
+        """Park a leftover prim of a larger pool in its own cell of the grid."""
+        name = self.names[index]
+        old = self.sim._prop_specs.get(name)
+        if old is None:
+            return
+        height = old["scale"][2] if isinstance(old.get("scale"), (list, tuple)) else old.get("size", 1.0)
+        position = (position_xy[0], position_xy[1], floor + height / 2 + SPAWN_CLEARANCE_M)
+        self._park_positions[index] = position
+        spec = dict(old, position=list(position), world_state=False)
+        self._edit(name, spec, lambda obj: None)
+        old = self.sim._prop_specs[name]
+        old["world_state"] = False
+
     def author(self, index: int, parcel: Parcel, position: Vec3) -> None:
         self._park_positions[index] = position
         spec = pool_prop(self.names[index], parcel, position)
@@ -634,7 +744,12 @@ class SimSpawnerBackend:
             material.set_static_friction(parcel.friction)
             material.set_dynamic_friction(parcel.friction)
 
-        self._edit(self.names[index], spec, edits)
+        def visual(obj: Any) -> None:
+            import numpy as np
+
+            obj.get_applied_visual_material().set_color(np.array(parcel.color))
+
+        self._edit(self.names[index], spec, edits, visual)
 
     @staticmethod
     def _set_scale(obj: Any, size: Sequence[float]) -> None:
@@ -649,6 +764,12 @@ class SimSpawnerBackend:
 
     def park(self, index: int) -> None:
         name = self.names[index]
+        release = getattr(self.sim, "release_prop", None)  # a gripper attachment, if any
+        if release is not None:
+            try:
+                release(name)
+            except Exception as e:
+                LOGGER.warning("releasing %s before parking failed: %s", name, e)
         self.sim._prop_specs[name]["world_state"] = False
         self.sim._set_prop_pose(name, self._park_positions[index], (1.0, 0.0, 0.0, 0.0))
 

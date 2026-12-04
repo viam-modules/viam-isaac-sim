@@ -9,7 +9,9 @@ import pytest
 
 from isaac_module.sim_manager import SimManager
 from isaac_module.spawner import (
+    PARK_X_M,
     PARK_Z_M,
+    ParkLayout,
     Spawner,
     SpawnerHandle,
     do_command,
@@ -46,9 +48,14 @@ class FakeBackend:
         self.log = []
         self.authored = []
         self.shelves = []
+        self.orphans = []
+        self.fail_pose = False
 
     def author_shelf(self, center, size):
         self.shelves.append((center, size))
+
+    def author_orphan(self, index, position_xy, floor):
+        self.orphans.append((index, position_xy, floor))
 
     def author(self, index, parcel, position):
         self.authored.append((index, parcel, position))
@@ -62,6 +69,8 @@ class FakeBackend:
         self.log.append(("park", index))
 
     def pose(self, index):
+        if self.fail_pose:
+            raise RuntimeError("Failed to get rigid body transforms")
         return self.poses[index]
 
     def restore(self, index, position, quat):
@@ -170,6 +179,7 @@ def test_parked_grid_never_touches_and_sits_on_the_shelf():
     spots = [(a[2], a[1]) for a in b.authored]
     for (p, parcel) in spots:
         assert p[2] == pytest.approx(PARK_Z_M + parcel.size[2] / 2, abs=1e-3)
+        assert p[0] >= PARK_X_M
     biggest = max(hi for c in s.config.classes for _, hi in c.size)
     for i, (p, _) in enumerate(spots):
         for q, _ in spots[i + 1:]:
@@ -179,6 +189,66 @@ def test_parked_grid_never_touches_and_sits_on_the_shelf():
     for (p, parcel) in spots:
         assert abs(p[0] - center[0]) + parcel.size[0] / 2 <= size[0] / 2
         assert abs(p[1] - center[1]) + parcel.size[1] / 2 <= size[1] / 2
+
+
+def test_ground_parking_rests_on_the_ground_without_a_shelf():
+    config = parse_config("feed", attrs(pool_size=5))
+    b = FakeBackend()
+    Spawner(config, b, [f"feed_{i}" for i in range(5)], ground=True)
+    assert b.shelves == []
+    for _, parcel, p in b.authored:
+        assert p[2] == pytest.approx(parcel.size[2] / 2, abs=1e-3) and p[0] >= PARK_X_M
+
+
+def test_lanes_keep_two_spawners_apart_and_orphans_get_their_own_cells():
+    config = parse_config("feed", attrs(pool_size=2))
+    a, b = FakeBackend(), FakeBackend()
+    names = ["feed_0", "feed_1"]
+    Spawner(config, a, names, lane=0)
+    Spawner(config, b, names, lane=1)
+    assert {p[1] for _, _, p in a.authored}.isdisjoint({p[1] for _, _, p in b.authored})
+    c = FakeBackend()
+    s = Spawner(config, c, names, shelf_slots=6)
+    cells = [pos[:2] for _, _, pos in c.authored] + [xy for _, xy, _ in c.orphans]
+    assert [i for i, _, _ in c.orphans] == [2, 3, 4, 5] and len(set(cells)) == 6
+    assert s.layout.floor == PARK_Z_M
+
+
+def test_cursor_cycles_through_every_slot_for_one_at_a_time_flows():
+    s, b = make(pool_size=3, interval_s=100)
+    names = []
+    for _ in range(6):
+        names.append(s.spawn_now(force=True)[0])
+        s.clear()
+    assert names == [f"feed_{i}" for i in s._order] * 2
+
+
+def test_pose_read_failure_in_a_reset_keeps_the_parcel():
+    s, b = make(interval_s=100)
+    s.on_step(0.1)
+    s.on_step(0.1)
+    where = b.poses[0]
+    b.fail_pose = True  # another component's authoring invalidated the views
+    s.before_world_reset(user=False)
+    b.poses[0] = ((50.0, 0.0, 0.1), where[1])  # world.reset() parks it
+    b.fail_pose = False
+    s.on_world_reset(user=False)
+    assert b.poses[0] == where
+    b.poses[0] = ((50.0, 0.0, -60.0), where[1])  # stale default pose right after
+    s.on_step(0.1)  # grace: not despawned
+    assert s.readings()["active"] == 1 and s.spawned == 1
+
+
+def test_step_pose_failure_skips_the_step_and_logs_once():
+    s, b = make(interval_s=1)
+    s.on_step(0.1)
+    s.on_step(0.1)
+    b.fail_pose = True
+    left = s.readings()["seconds_until_next"]
+    for _ in range(5):
+        s.on_step(1.0)
+    assert s.readings()["seconds_until_next"] == left and s.readings()["active"] == 1
+    assert s.parcels()  # readings fall back to the cached pose
 
 
 def test_different_seeds_differ():
@@ -296,6 +366,7 @@ def test_names_use_the_pool_index():
 
 def test_despawn_box_and_fall_return_parcels_to_the_pool():
     s, b = make(despawn=[{"center": [5, 5, 0.5], "size": [1, 1, 1]}], interval_s=100)
+    s._grace = 0  # the steps after a reset skip the despawn check
     s.spawn_now(force=True)
     s.spawn_now(force=True)
     s.spawn_now(force=True)
@@ -595,3 +666,63 @@ def test_user_reset_redraws_nothing_new_for_the_same_seed_and_is_deterministic()
     assert [(p.cls, p.size) for p in s.slots] == first and s._order == order
     assert len(b.authored) == 6  # authored again, inside the reset
     assert s.readings()["active"] == 0
+
+
+def test_grace_steps_skip_despawn_then_it_applies():
+    s, b = make(interval_s=100)
+    s.on_step(0.1)
+    (i,) = s._live
+    b.poses[i] = ((0.0, 0.0, -1.0), b.poses[i][1])
+    s.on_step(0.1)
+    assert s.readings()["active"] == 1
+    s.on_step(0.1)
+    assert s.readings()["active"] == 0 and s.spawned == 1
+
+
+def test_pool_exhausted_is_recomputed_each_step():
+    s, b = make(pool_size=1, interval_s=1)
+    s._grace = 0
+    s.on_step(0.1)
+    s.on_step(0.1)
+    assert s.pool_exhausted is True
+    s.take()
+    s.on_step(0.1)
+    assert s.pool_exhausted is False
+
+
+def test_park_releases_a_gripper_attachment_when_the_sim_has_one():
+    m = sim_manager(True)
+    released = []
+    m.release_prop = released.append
+    handle = m.create_spawner("feed", attrs())
+    handle.spawn_now(force=True)
+    handle.clear()
+    assert released == ["feed_" + str(handle.core._order[0])]
+
+
+def test_unseeded_spawner_keeps_its_stream_across_reconfigures_and_colour_is_visual():
+    m = sim_manager(False)
+    a = attrs(seed=None)
+    del a["seed"]
+    first = m.create_spawner("feed", a)
+    sizes = [p.size for p in first.core.slots]
+    resets = m.resets
+    second = m.create_spawner("feed", dict(a, interval_s=9))
+    assert [p.size for p in second.core.slots] == sizes and m.resets == resets
+    c = [dict(CLASSES[0], color=[0.1, 0.2, 0.3]), CLASSES[1]]
+    third = m.create_spawner("feed", dict(a, classes=c))
+    assert [p.size for p in third.core.slots] == sizes
+    assert m.resets == resets  # colour only: applied without a world reset
+    assert m._prop_specs["feed_0"]["color"] != list(CLASSES[0].get("color", []))
+
+
+def test_two_spawners_get_separate_lanes_and_a_shrunk_pool_parks_orphans():
+    m = sim_manager(True)
+    m.create_spawner("a", attrs(pool_size=4))
+    m.create_spawner("b", attrs(pool_size=2))
+    ya = {m._prop_specs[f"a_{i}"]["position"][1] for i in range(4)}
+    yb = {m._prop_specs[f"b_{i}"]["position"][1] for i in range(2)}
+    assert ya.isdisjoint(yb)
+    m.create_spawner("a", attrs(pool_size=2))
+    cells = [tuple(m._prop_specs[f"a_{i}"]["position"][:2]) for i in range(4)]
+    assert len(set(cells)) == 4 and all(not m._prop_specs[f"a_{i}"]["world_state"] for i in range(4))
