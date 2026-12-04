@@ -285,3 +285,17 @@ def test_close_removes_handle(manager):
 
 def test_gravity_constant():
     assert GRAVITY == 9.81
+
+
+def test_stable_with_an_uneven_step_size():
+    """Isaac's physics dt is float32 1/60 s (0.016666668): never stable before."""
+    import numpy as np
+
+    from isaac_module.scale import ScaleFilter
+
+    f = ScaleFilter()
+    dt = float(np.float32(1.0 / 60.0))
+    for _ in range(240):  # 4 s of a constant 0.03 kg load
+        f.step(0.03, dt)
+    assert f.stable
+    assert abs(f.weight_kg - 0.03) < 1e-4

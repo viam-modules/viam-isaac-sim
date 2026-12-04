@@ -114,7 +114,10 @@ class ScaleFilter:
         # exact for any dt: 1 - exp(-dt/tau)
         self.weight_kg += (1.0 - math.exp(-dt / self.tau_s)) * (load_kg - self.weight_kg)
         self._history.append((self._now, self.weight_kg))
-        while self._history[0][0] < self._now - self.stable_s - 1e-9:
+        # keep one sample at or before the window's start, so a full window is
+        # seen with any physics step size (dropping everything older than the
+        # window left it a hair short of stable_s with Isaac's float32 1/60 s step)
+        while len(self._history) > 1 and self._history[1][0] <= self._now - self.stable_s:
             self._history.popleft()
         values = [v for _, v in self._history]
         self.stable = bool(
