@@ -795,6 +795,16 @@ def _joint_parent_link(root_prim: Any, joint_name: str) -> str | None:
     return None
 
 
+def _loader_base_is_link(attrs: dict[str, Any]) -> bool:
+    """Whether the arm that loads a robot file reports against a link instead of
+    its spawn pose: a .urdf robot, or a USD robot of which this arm drives a
+    joint subset (joint_names), as its sibling arms on the same prim_path do."""
+    usd_path = str(attrs.get("usd_path") or "")
+    if not usd_path:
+        return False
+    return usd_path.lower().endswith(".urdf") or bool(attrs.get("joint_names"))
+
+
 def _prismatic_joint_names(root_prim: Any) -> set[str]:
     """Names of the prismatic joints under an articulation (DOF names in Isaac)."""
     from pxr import Usd, UsdPhysics
@@ -3169,7 +3179,7 @@ class SimManager:
             meta,
             art,
             prim_path,
-            link_base=str(attrs.get("usd_path") or "").lower().endswith(".urdf"),
+            link_base=_loader_base_is_link(attrs),
         )
         self._arm_articulations[prim_path] = art
         if usd:

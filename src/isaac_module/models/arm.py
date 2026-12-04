@@ -49,7 +49,8 @@ Attributes:
                                      URDF; file:// URLs work). Known assets with
                                      official Viam kinematics fetch them automatically.
                                      Without one, an arm whose base is a link (a .urdf
-                                     usd_path, or joint_names on a shared prim_path)
+                                     usd_path, joint_names with a usd_path, or
+                                     joint_names on a shared prim_path)
                                      derives URDF kinematics from the live stage: its
                                      joints from the first joint's parent link to
                                      end_effector_prim, each link's collision prims'

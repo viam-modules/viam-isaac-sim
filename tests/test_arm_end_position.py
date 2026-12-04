@@ -151,7 +151,8 @@ def test_no_parent_link_found_falls_back_to_the_spawn_pose():
     assert _wired_base(root=_prim("robot", [_prim("other")])) is None
 
 
-def test_create_arm_wires_link_base_for_urdf_and_shared_arms(monkeypatch):
+def _spawn_recording_link_base(monkeypatch):
+    """A manager whose _create_arm_isaac records the link_base each arm gets."""
     calls = {}
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
@@ -171,7 +172,44 @@ def test_create_arm_wires_link_base_for_urdf_and_shared_arms(monkeypatch):
         calls.setdefault(name, link_base)
     )
     manager._resolve_usd = lambda a: (a.get("usd_path") and "/cache/x.usd", {})
+    return manager, calls
+
+
+def test_create_arm_wires_link_base_for_urdf_and_shared_arms(monkeypatch):
+    manager, calls = _spawn_recording_link_base(monkeypatch)
     manager._create_arm_isaac("single", {"usd_path": "/r/arm.usd", "prim_path": "/World/a"})
     manager._create_arm_isaac("urdf", {"usd_path": "/r/bot.URDF", "prim_path": "/World/b"})
     manager._create_arm_isaac("sibling", {"prim_path": "/World/b"})
     assert calls == {"single": False, "urdf": True, "sibling": True}
+
+
+def test_usd_loader_with_joint_names_gets_link_base_like_its_siblings(monkeypatch):
+    # a multi-limb robot loaded from a USD (not a URDF): the arm that loads it
+    # drives a joint subset, so its base is a link that moves with the robot,
+    # exactly like the sibling arms that attach to the same prim_path
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    manager._create_arm_isaac(
+        "torso",
+        {"usd_path": "/r/robot.usda", "prim_path": "/World/g2", "joint_names": ["j1"]},
+    )
+    manager._create_arm_isaac("left", {"prim_path": "/World/g2", "joint_names": ["j2"]})
+    assert calls == {"torso": True, "left": True}
+
+
+@pytest.mark.parametrize("joint_names", [None, []])
+def test_usd_loader_without_joint_names_keeps_the_spawn_pose_base(
+    monkeypatch, joint_names
+):
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    attrs = {"usd_path": "/r/arm.USD", "prim_path": "/World/a"}
+    if joint_names is not None:
+        attrs["joint_names"] = joint_names
+    manager._create_arm_isaac("single", attrs)
+    assert calls == {"single": False}
+
+
+def test_prim_path_arm_without_usd_keeps_the_spawn_pose_base(monkeypatch):
+    # joint_names on an articulation already in the stage (no usd_path): unchanged
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    manager._create_arm_isaac("staged", {"prim_path": "/World/a", "joint_names": ["j1"]})
+    assert calls == {"staged": False}
