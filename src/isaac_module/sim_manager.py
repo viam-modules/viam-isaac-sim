@@ -48,6 +48,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .spawner import SpawnerHandle
     from .swerve import SwerveDrive
 
 LOGGER = getLogger("viam-isaac-sim")
@@ -1096,6 +1097,8 @@ class SimManager:
         # turns every non-wheel joint into a damper; re-apply their USD gains after resets.
         self._shared_bases: list[tuple[Any, str, tuple[str, ...]]] = []
         self._prop_specs: dict[str, dict[str, Any]] = {}
+        # spawner name -> how many pool cube props are authored for it
+        self._spawner_pools: dict[str, int] = {}
         self._mock_prop_poses: dict[str, dict[str, Any]] = {}
         # prims added with add_usd, by obstacle name: {"prim_path", "position",
         # "world_state", "collider"}
@@ -3917,6 +3920,79 @@ class SimManager:
             entry[1].close()
 
         self.run(_close, timeout=60.0)
+
+    # ------------------------------------------------------------------
+    # spawner
+    # ------------------------------------------------------------------
+
+    def _add_step_callback(self, key: str, fn: Callable[[float], None]) -> None:
+        """A per-physics-step callback (Isaac refuses a duplicate name)."""
+        if self.mock:
+            self._step_callbacks[key] = fn
+        else:
+            self.world.add_physics_callback(key, fn)
+
+    def _remove_step_callback(self, key: str) -> None:
+        if self.mock:
+            self._step_callbacks.pop(key, None)
+        elif self.world.physics_callback_exists(key):
+            self.world.remove_physics_callback(key)
+
+    def create_spawner(self, name: str, attrs: dict[str, Any]) -> "SpawnerHandle":
+        """Build (or rebuild) a parcel spawner. A rebuild returns the old
+        spawner's parcels to the pool and reuses its authored prims."""
+        from .spawner import SimSpawnerBackend, Spawner, SpawnerHandle, parse_config, pool_names, pool_prop
+
+        self._require_booted()
+        config = parse_config(name, attrs)
+        names = pool_names(name, config.pool_size, _prim_name)
+
+        def build() -> SpawnerHandle:
+            entry = self._handles.pop(name, None)
+            if entry is not None:
+                entry[1].close()
+            have = self._spawner_pools.get(name, 0)
+            if have < config.pool_size:
+                taken = [n for n in names[have:] if n in self._prop_specs]
+                if taken:
+                    raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
+            backend = SimSpawnerBackend(self, names)
+            authored = False
+            for i in range(have, config.pool_size):
+                prop = pool_prop(names[i], i)
+                self._prop_specs[names[i]] = prop
+                self._mock_prop_poses[names[i]] = {
+                    "position": tuple(prop["position"]),
+                    "orientation_wxyz": (1.0, 0.0, 0.0, 0.0),
+                }
+                if not self.mock:
+                    self._spawn_prop(prop)
+                backend.mark_parked(i)
+                self._spawner_pools[name] = i + 1
+                authored = True
+            if authored and not self.mock:
+                # new bodies need a world reset to get physics views, as any
+                # late-authored prim does; live parcels of other spawners
+                # ride it out through their world-reset hooks
+                self._reset_world()
+            core = Spawner(config, backend, names)
+            key = f"{name}_spawner"
+            handle = SpawnerHandle(
+                core, self.run, on_close=lambda: self._remove_step_callback(key)
+            )
+            self._add_step_callback(key, handle.on_step)
+            self._handles[name] = (dict(attrs), handle)
+            return handle
+
+        return self.run(build, timeout=120.0)
+
+    def remove_spawner(self, name: str) -> None:
+        """Forget a closed spawner and return its parcels to the pool (its
+        prims stay authored for the next spawner of this name)."""
+        entry = self._handles.get(name)
+        if entry is not None and hasattr(entry[1], "core"):
+            self._handles.pop(name, None)
+            entry[1].close()
 
     def _require_prim(self, prim_path: str) -> None:
         """Raise a helpful error if prim_path doesn't exist in the stage."""
