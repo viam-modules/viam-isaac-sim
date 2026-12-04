@@ -429,8 +429,9 @@ grip point 172 mm past the flange.
 
 `GetGeometries` serves the 2F-85 jaw box as 36 x 146 x 153 mm. With the
 default mounting its longest extent, across the jaws, runs along the gripper
-frame's y axis, so check a grasp planner that assumes the jaws open along x
-against it.
+frame's y axis: the jaws open along y. A grasp planner that assumes they open
+along x closes them across the wrong side of a part, so configure it for y or
+turn its grasps 90 degrees about the tool's z axis.
 
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
