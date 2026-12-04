@@ -9,8 +9,28 @@ Attributes:
   position ([x,y,z] meters)    - spawn position
   wheel_joints ([left, right]) - wheel joint names (required unless the asset
                                  provides them)
-  wheel_radius (meters)        - default from asset, else 0.05
-  wheel_base (meters)          - default from asset, else 0.3
+  wheels ({left: [...], right: [...]})
+                               - the same with several joints per side (a
+                                 skid-steer's four wheels): every joint on a
+                                 side gets that side's wheel speed. Not with
+                                 wheel_joints; MuJoCo's attribute of that name
+  wheel_radius (meters)        - default from asset (jackal: read from the
+                                 stage), else 0.05
+  wheel_base (meters)          - the track; same defaults, else 0.3
+  kinematics (string)          - "differential" (default) or "ackermann": a car-like
+                                 limit on the diff-drive command. The wheels
+                                 don't steer
+  min_turning_radius_m (float) - with "ackermann": |yaw rate| is clamped to
+                                 |speed| / radius, a turn with no speed does
+                                 nothing, sideways motion is rejected, Spin
+                                 fails and GetProperties reports the radius
+  planning_geometry (string)   - "box" (default): GetGeometries serves one box
+                                 around the chassis's collision geometry
+                                 (wheels, casters and arms left out), in the
+                                 base's frame. "mesh" isn't implemented
+  forward_axis (string)        - the chassis link's forward axis, "+x" (default),
+                                 "-x", "+y" or "-y"; turns the box into the
+                                 Viam frame (+y forward)
   max_linear_mps (float)       - full-power linear speed, default 0.5
   max_angular_rps (float)      - full-power angular speed (rad/s), default 2.0
   markers (list)               - visual-only colored squares riding on the
@@ -19,8 +39,10 @@ Attributes:
                                  [{name, color: [r,g,b] 0-1, position:
                                  [x,y,z] m in the chassis link, size_m
                                  (0.03), thickness_m (0.002)}]
-  chassis_link (string)        - link the markers ride on, under prim_path
-                                 (the asset's, e.g. "chassis" for jetbot)
+  chassis_link (string)        - link the markers ride on and the footprint and
+                                 wheels are read from, under prim_path (the
+                                 asset's: "chassis" for jetbot, "base_link"
+                                 for jackal)
   planar_joints ([x, y, yaw])  - holonomic mode: drive these joints of the
                                  articulation an arm on prim_path loads (e.g.
                                  RidgebackFranka's dummy_base_* joints) instead of
@@ -41,7 +63,7 @@ from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 from typing_extensions import Self
 from viam.components.base import Base
 from viam.proto.app.robot import ComponentConfig
-from viam.proto.common import ResourceName, Vector3
+from viam.proto.common import Geometry, Pose, RectangularPrism, ResourceName, Vector3
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
@@ -49,6 +71,7 @@ from viam.resource.types import Model, ModelFamily
 from .. import FAMILY, NAMESPACE
 from ..sim_manager import BaseHandle, SimManager, parse_markers
 from ..swerve import parse_swerve_attrs
+from ..wheeled import ackermann_clamp, parse_wheel_sides, parse_wheeled_attrs
 from .utils import apply_frame_to_attrs, get_attrs, validate_sim_component
 
 
@@ -61,6 +84,7 @@ class IsaacBase(Base, EasyResource):
         self._attrs: Dict[str, Any] = {}
         self._max_linear = 0.5
         self._max_angular = 2.0
+        self._turning_radius: Optional[float] = None  # ackermann only
         self._commands = 0  # counts motion commands, so a timed hold sees a newer one
 
     @classmethod
@@ -80,6 +104,9 @@ class IsaacBase(Base, EasyResource):
         parse_markers(attrs.get("markers"))
         if "swerve_modules" in attrs:
             parse_swerve_attrs(attrs)
+        elif not attrs.get("planar_joints"):
+            parse_wheel_sides(attrs)
+            parse_wheeled_attrs(attrs)
         return deps
 
     def reconfigure(
@@ -89,7 +116,19 @@ class IsaacBase(Base, EasyResource):
         self._max_linear = float(attrs.get("max_linear_mps", 0.5))
         self._max_angular = float(attrs.get("max_angular_rps", 2.0))
         self._attrs = attrs
+        self._turning_radius = None
+        if "swerve_modules" not in attrs and not attrs.get("planar_joints"):
+            self._turning_radius = parse_wheeled_attrs(attrs)["min_turning_radius_m"]
         self._handle = SimManager.get().create_base(self.name, attrs)
+
+    async def _command(self, linear: float, angular: float, left: float):
+        """Send a base-frame velocity (m/s, rad/s, leftward m/s) to the handle. A
+        car-like base turns no tighter than its radius and can't go sideways."""
+        if self._turning_radius is not None:
+            if left:
+                raise ValueError("an ackermann base can't move sideways")
+            angular = ackermann_clamp(linear, angular, self._turning_radius)
+        await asyncio.to_thread(self._h().set_velocity, linear, angular, left)
 
     def _h(self) -> BaseHandle:
         if self._handle is None:
@@ -110,6 +149,8 @@ class IsaacBase(Base, EasyResource):
 
     async def spin(self, angle: float, velocity: float, **kwargs) -> None:
         self._commands += 1
+        if self._turning_radius is not None:
+            raise ValueError("an ackermann base can't spin in place; drive an arc with SetVelocity")
         if velocity == 0:
             raise ValueError("velocity must be nonzero")
         radians = math.radians(angle)
@@ -146,13 +187,12 @@ class IsaacBase(Base, EasyResource):
         lin = max(-1.0, min(1.0, linear.y)) * self._max_linear
         ang = max(-1.0, min(1.0, angular.z)) * self._max_angular
         left = -max(-1.0, min(1.0, linear.x)) * self._max_linear  # viam +x is right
-        await asyncio.to_thread(self._h().set_velocity, lin, ang, left)
+        await self._command(lin, ang, left)
 
     async def set_velocity(self, linear: Vector3, angular: Vector3, **kwargs) -> None:
         self._commands += 1
         # viam: linear mm/s, angular deg/s -> isaac: m/s, rad/s
-        await asyncio.to_thread(
-            self._h().set_velocity,
+        await self._command(
             linear.y / 1000.0,
             math.radians(angular.z),
             -linear.x / 1000.0,  # viam +x is right
@@ -199,16 +239,29 @@ class IsaacBase(Base, EasyResource):
             return {}
         raise ValueError(f"unknown command {cmd!r}; supported: status (swerve), set_velocity")
 
-    async def get_geometries(self, **kwargs):
-        # needed so the motion service can build a world state when this
-        # base has a frame; not modeling the chassis yet
-        return []
+    async def get_geometries(self, **kwargs) -> list[Geometry]:
+        """A wheeled base's chassis as one box (planning_geometry "box"), in the
+        base's frame (x right, y forward, z up, from the chassis link's origin),
+        read from the stage when the base was built. Planar-joint and swerve
+        bases, and bases with no collision geometry, serve none."""
+        footprint = getattr(self._handle, "footprint", None)
+        if footprint is None:
+            return []
+        dims, center = footprint
+        mm = lambda v: v * 1000.0
+        return [
+            Geometry(
+                center=Pose(x=mm(center[0]), y=mm(center[1]), z=mm(center[2]), o_z=1, theta=0),
+                box=RectangularPrism(dims_mm=Vector3(x=mm(dims[0]), y=mm(dims[1]), z=mm(dims[2]))),
+                label=self.name,
+            )
+        ]
 
     async def get_properties(self, **kwargs) -> Base.Properties:
         wheel_radius = getattr(self._h(), "wheel_radius", 0.05)
         wheel_base = getattr(self._h(), "wheel_base", 0.3)
         return Base.Properties(
             width_meters=wheel_base,
-            turning_radius_meters=0.0,
+            turning_radius_meters=self._turning_radius or 0.0,
             wheel_circumference_meters=2 * math.pi * wheel_radius,
         )

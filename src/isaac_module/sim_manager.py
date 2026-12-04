@@ -38,6 +38,12 @@ from .bodies import (
     MovementSensorHandle,
     MovementSensorSpec,
 )
+from .wheeled import (
+    parse_wheel_sides,
+    parse_wheeled_attrs,
+    stage_footprint,
+    stage_wheels,
+)
 from .world_state import (
     MAX_MESH_BYTES,
     Collider,
@@ -228,7 +234,33 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "wheel_radius": 0.03,
         "wheel_base": 0.1125,
     },
+    # Clearpath Jackal: the closest skid-steer on the Isaac 5.0 asset server to
+    # MuJoCo's clearpath_husky (there is no Husky there). Four wheels, two per
+    # side, each side at one speed. The radius and track are read from the
+    # stage when the base is built; these are Clearpath's published Jackal
+    # numbers (wheel radius 0.098 m, track 0.375 m), used if that fails.
+    # TODO: check against the stage in Isaac.
+    "jackal": {
+        "usd": ["/Isaac/Robots/Clearpath/Jackal/jackal.usd"],
+        "wheels": {
+            "left": ["front_left_wheel_joint", "rear_left_wheel_joint"],
+            "right": ["front_right_wheel_joint", "rear_right_wheel_joint"],
+        },
+        "chassis_link": "base_link",
+        "forward_axis": "+x",
+        "derive_wheels": True,
+        "wheel_radius": 0.098,
+        "wheel_base": 0.375,
+    },
 }
+
+
+def wheeled_defaults(attrs: dict[str, Any], meta: dict[str, Any]) -> tuple[float, float]:
+    """(wheel radius, track) in metres: the attributes, else the asset's, else 0.05 and 0.3."""
+    return (
+        float(attrs.get("wheel_radius", meta.get("wheel_radius", 0.05))),
+        float(attrs.get("wheel_base", meta.get("wheel_base", 0.3))),
+    )
 
 
 def _finite(attrs: dict[str, Any], key: str, default: float | None = None) -> float:
@@ -3914,20 +3946,23 @@ class SimManager:
             return self._create_swerve_base_isaac(name, attrs)
         usd, meta = self._resolve_usd(attrs)
         prim_path = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
-        wheel_joints = attrs.get("wheel_joints") or meta.get("wheel_joints")
-        if not wheel_joints or len(wheel_joints) != 2:
+        sides = parse_wheel_sides(attrs, meta)
+        if sides is None:
             raise ValueError(
-                "base needs wheel_joints: [left_joint_name, right_joint_name] "
-                "(known assets like 'jetbot' provide defaults)"
+                "base needs wheel_joints: [left_joint_name, right_joint_name] or "
+                'wheels: {"left": [...], "right": [...]} '
+                "(known assets like 'jetbot' and 'jackal' provide defaults)"
             )
-        wheel_radius = float(attrs.get("wheel_radius", meta.get("wheel_radius", 0.05)))
-        wheel_base = float(attrs.get("wheel_base", meta.get("wheel_base", 0.3)))
+        left, right = sides
+        wheel_joints = [*left, *right]
+        wheeled = parse_wheeled_attrs({**attrs, "forward_axis": attrs.get("forward_axis") or meta.get("forward_axis")})
+        wheel_radius, wheel_base = wheeled_defaults(attrs, meta)
         position = to_vec3(attrs.get("position"))
 
         base_kwargs: dict[str, Any] = dict(
             prim_path=prim_path,
             name=name,
-            wheel_dof_names=list(wheel_joints),
+            wheel_dof_names=wheel_joints,
             create_robot=usd is not None,
             usd_path=usd,
             position=list(position),
@@ -3945,18 +3980,65 @@ class SimManager:
             self._shared_bases.append((robot, prim_path, non_wheel))
             self._restore_shared_base_gains()
 
+        # the chassis link: the attribute (which must exist), else the asset's
+        explicit = attrs.get("chassis_link")
+        chassis_link = explicit or meta.get("chassis_link", "chassis")
+        chassis_path = f"{prim_path}/{chassis_link}"
+        have_chassis = False
+        try:
+            self._require_prim(chassis_path)
+            have_chassis = True
+        except ValueError:
+            if explicit or attrs.get("markers"):
+                raise
+            LOGGER.info(
+                "base %s: no link %s to read the wheels and footprint from; set chassis_link",
+                name, chassis_path,
+            )
+        root = self._isaac.get_prim_at_path(prim_path)
+        derived = ""
+        if (
+            have_chassis
+            and (meta.get("derive_wheels") or not meta)
+            and not ("wheel_radius" in attrs and "wheel_base" in attrs)
+        ):
+            # a preset's numbers are the published ones; the stage is what's simulated
+            try:
+                track, radius = stage_wheels(
+                    root, chassis_path, left, right, wheeled["forward_axis"]
+                )
+                wheel_base = float(attrs.get("wheel_base", track))
+                wheel_radius = float(attrs.get("wheel_radius", radius))
+                derived = " (read from the stage)"
+            except Exception as exc:
+                LOGGER.warning(
+                    "base %s: wheel radius and track from the stage failed (%s); using %.3f m "
+                    "and %.3f m", name, exc, wheel_radius, wheel_base,
+                )
+        footprint = None
+        if have_chassis and wheeled["planning_geometry"] == "box":
+            try:
+                footprint = stage_footprint(root, chassis_path, wheeled["forward_axis"])
+            except Exception as exc:
+                LOGGER.warning("base %s: no footprint box from the stage: %s", name, exc)
+        LOGGER.info(
+            "base %s: wheels left %s right %s, radius %.3f m, track %.3f m%s, footprint %s",
+            name, left, right, wheel_radius, wheel_base, derived, footprint,
+        )
+
         controller = self._isaac.DifferentialController(
             name=f"{name}_controller",
             wheel_radius=wheel_radius,
             wheel_base=wheel_base,
         )
-        handle = IsaacBaseHandle(self, robot, controller, wheel_radius, wheel_base)
+        handle = IsaacBaseHandle(
+            self, robot, controller, wheel_radius, wheel_base, (len(left), len(right))
+        )
+        handle.footprint = footprint
         self.world.add_physics_callback(f"{name}_drive", handle._on_physics_step)
         markers = parse_markers(attrs.get("markers"))
         if markers:
-            chassis = f"{prim_path}/{attrs.get('chassis_link') or meta.get('chassis_link', 'chassis')}"
-            self._require_prim(chassis)
-            self._add_markers(chassis, markers)
+            self._add_markers(chassis_path, markers)
         return handle
 
     def _add_markers(self, parent_path: str, markers: list[dict[str, Any]]) -> None:
@@ -5898,14 +5980,25 @@ class BaseHandle:
 
 
 class IsaacBaseHandle(BaseHandle):
+    """A differential or skid-steer base: the controller's left and right wheel
+    speeds go to every joint on that side."""
+
     def __init__(
-        self, sim: SimManager, robot, controller, wheel_radius: float, wheel_base: float
+        self,
+        sim: SimManager,
+        robot,
+        controller,
+        wheel_radius: float,
+        wheel_base: float,
+        sides: tuple[int, int] = (1, 1),
     ) -> None:
         self._sim = sim
         self._robot = robot
         self._controller = controller
         self.wheel_radius = wheel_radius
         self.wheel_base = wheel_base
+        self._sides = sides  # joints per side; the robot's wheel_dof_names are left, then right
+        self.footprint = None  # (dims, center) of the chassis box in the base frame, m
         self._cmd = (0.0, 0.0)
         self._lock = threading.Lock()
 
@@ -5914,9 +6007,11 @@ class IsaacBaseHandle(BaseHandle):
         with self._lock:
             lin, ang = self._cmd
         try:
-            self._robot.apply_wheel_actions(
-                self._controller.forward(command=[lin, ang])
-            )
+            action = self._controller.forward(command=[lin, ang])
+            if self._sides != (1, 1):
+                left, right = (float(v) for v in action.joint_velocities)
+                action.joint_velocities = [left] * self._sides[0] + [right] * self._sides[1]
+            self._robot.apply_wheel_actions(action)
         except Exception:
             LOGGER.exception("error driving base")
 
@@ -6160,8 +6255,9 @@ def planar_step(
 class MockBaseHandle(BaseHandle):
     def __init__(self, name: str, attrs: dict[str, Any]) -> None:
         self.name = name
-        self.wheel_radius = float(attrs.get("wheel_radius", 0.05))
-        self.wheel_base = float(attrs.get("wheel_base", 0.3))
+        meta = KNOWN_ASSETS.get(attrs.get("asset") or "", {})
+        self.wheel_radius, self.wheel_base = wheeled_defaults(attrs, meta)
+        self.footprint = None
         self._cmd = (0.0, 0.0)
         self._lock = threading.Lock()
 

@@ -25,7 +25,7 @@ What it is/does
 | `viam-labs:isaac-sim:gripper` | `gripper` | Exposes a supported parallel gripper, including the Lite 6's integrated gripper. |
 | `viam-labs:isaac-sim:camera` | `camera` | Creates (or attaches to) a camera prim and serves RGB, and optionally depth and point clouds. |
 | `viam-labs:isaac-sim:lidar` | `camera` | An RTX lidar (RPLidar S2E, Ouster OS1-32) served as a point-cloud camera. |
-| `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
+| `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive or skid-steer robot (jetbot, jackal) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
 
@@ -627,9 +627,33 @@ whose FK falls below the configured floor.
 
 ### base attributes
 
-`world` (required), `asset` (e.g. `jetbot`, which brings wheel defaults) or
-`usd_path`/`prim_path` plus `wheel_joints: [left, right]`, `wheel_radius`,
-`wheel_base`. `max_linear_mps` / `max_angular_rps` scale `SetPower`.
+`world` (required), `asset` (`jetbot` or `jackal`, which bring wheel defaults) or
+`usd_path`/`prim_path` plus the wheels. `max_linear_mps` / `max_angular_rps`
+scale `SetPower`. A differential or skid-steer base drives its wheel joints
+through the articulation's velocity targets; a swerve or planar-joint base
+(below) uses its own attributes.
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `wheel_joints` | the asset's | `[left, right]` joint names, one wheel a side. |
+| `wheels` | the asset's | `{"left": [...], "right": [...]}`: every joint on a side gets that side's wheel speed (a skid-steer's four wheels). MuJoCo's attribute of the same name; not with `wheel_joints`. |
+| `wheel_radius`, `wheel_base` | asset's, else 0.05, 0.3 | Wheel radius and track in meters. For `jackal` (and a `usd_path` base given neither) they are read from the stage when the base is built: the track from where the wheel joints sit in the chassis link, the radius from the wheels' collision geometry; if that fails the asset's numbers are used and a warning is logged. Set either to override. |
+| `kinematics` | `"differential"` | `"differential"` or `"ackermann"`. |
+| `min_turning_radius_m` | | Required with `"ackermann"`: the tightest turn at the base origin. `SetVelocity` and `SetPower` clamp \|yaw rate\| to \|linear speed\| / radius, a turn with no linear speed does nothing, sideways motion (`linear.x`) is rejected, `Spin` fails and `GetProperties` reports the turning radius. It limits the diff-drive command, as in MuJoCo: the wheels don't steer. |
+| `planning_geometry` | `"box"` | What `GetGeometries` serves: `"box"`, one box around the robot's collision geometry, found on the stage when the base is built, in the base's frame (x right, y forward, z up, about the chassis link's origin), in mm. Wheels and anything hanging off a movable joint are left out. `"mesh"` is not implemented and is rejected. Swerve and planar-joint bases serve no geometry. |
+| `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); turns the box into the Viam frame. |
+| `chassis_link` | the asset's (`chassis`; `base_link` for `jackal`) | The link under `prim_path` the markers ride on and the wheels and footprint are read from. |
+
+`jackal` is the Clearpath Jackal from the Isaac asset server
+(`/Isaac/Robots/Clearpath/Jackal/jackal.usd`): a four-wheel skid-steer, wheels
+`front_left`/`rear_left` on the left and `front_right`/`rear_right` on the
+right. It stands in for MuJoCo's `clearpath_husky` when porting a mobile-nav
+config (Isaac Sim 5.0's asset server has no Husky): a Husky config's
+`"asset": "clearpath_husky"` becomes `"asset": "jackal"`, and a Jackal is
+smaller and slower than a Husky (0.508 x 0.430 m against 0.990 x 0.571 m), so
+set `max_linear_mps` and `max_angular_rps` for the limits you want. A car-like
+vehicle such as MuJoCo's `car-nav.json`:
+`"kinematics": "ackermann", "min_turning_radius_m": 2.0`.
 
 `markers` adds visual-only colored squares (no collision) that ride on the
 base, e.g. fiducials a camera finds to place objects on it. Each is `{name,
