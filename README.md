@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:force_torque` | `sensor` | A six-axis wrist force-torque sensor on an arm, like `viam-labs:mujoco-sim:force_torque`. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -488,6 +489,56 @@ grippers keep their jaw box.
 { "arm": "franka", "joint_names": ["panda_finger_joint1", "panda_finger_joint2"],
   "open_position": 0.04, "closed_position": 0.0 }
 ```
+
+### force_torque attributes
+
+A six-axis wrist force-torque sensor, compatible with
+`viam-labs:mujoco-sim:force_torque` so MuJoCo cell configs and scripts port
+unchanged. It reads PhysX's incoming joint force for the tool's mount link: the
+wrench the arm transmits to the gripper, what it holds and what it touches. The
+mount is the gripper's fixed joint (the Robotiq's `WristFixedJoint`) when it is
+a link of the arm's articulation; otherwise the arm's last joint, which also
+carries the last arm link's weight. It adds no mass or geometry. The arm needs
+`end_effector_prim`.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `arm` | string | Yes* | the frame parent | The arm component to measure. Set the frame's `parent` to the same arm, with no translation or orientation. |
+| `filter_s` | float | No | `0.02` | Low-pass time constant in simulator seconds, applied on every physics step. `0` reads the latest raw step value. |
+| `force_noise_n` | float | No | `0` | Force noise, a standard deviation in N on each axis. |
+| `torque_noise_nm` | float | No | `0` | Torque noise, a standard deviation in N·m on each axis. |
+| `seed` | int | No | `0` | Seeds the noise so a run repeats. |
+| `joint` | string | No | the gripper mount joint, else the arm's last joint | Measure the incoming force of this joint's child link instead. |
+| `mock_mass_kg` | float | No | `0` | Mock mode only: a tool of this mass hangs from the flange. |
+
+`GetReadings` returns `force` `{x, y, z}` in N and `torque` `{x, y, z}` in N·m
+of the tool on the flange, in the arm's end-effector frame (z out of the
+flange) and about its origin, minus any tare, plus `tared`. A hanging gripper
+reads its weight along +Z. Readings error until the arm is in the scene.
+`DoCommand` `{"command": "tare"}` returns `{"tared": true}` and later readings
+subtract the current one; `{"command": "untare"}` returns `{"tared": false}`.
+With no gripper mount the measured link includes the arm's last link, so tare to
+read the tool alone; that tare holds for the pose it was taken in, since the last
+link's weight rotates with it. `world.reset()` restarts the filter and keeps the tare.
+
+```json
+{
+  "name": "wrist-ft",
+  "type": "sensor",
+  "model": "viam-labs:isaac-sim:force_torque",
+  "frame": { "parent": "my-ur5e" },
+  "attributes": {
+    "world": "sim-world",
+    "arm": "my-ur5e",
+    "force_noise_n": 0.1,
+    "torque_noise_nm": 0.005
+  }
+}
+```
+
+Use it with an arm that has `"asset": "ur5e"` and a `viam-labs:isaac-sim:gripper`
+(`robotiq_2f_85`, the default) naming the same arm.
 
 ### camera attributes
 
