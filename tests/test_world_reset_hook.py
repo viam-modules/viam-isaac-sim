@@ -9,7 +9,11 @@ from isaac_module.sim_manager import SimManager
 class _Hook:
     def __init__(self, fail=False):
         self.calls = []
+        self.befores = []
         self.fail = fail
+
+    def before_world_reset(self, user=False):
+        self.befores.append(user)
 
     def on_world_reset(self, user=False):
         self.calls.append(user)
@@ -55,5 +59,65 @@ def test_mock_reset_notifies_user():
     m = _manager(h)
     m.mock = True
     m._booted.set()
+    ran = []
+    m.run = lambda fn: (ran.append(1), fn())[1]
     m.reset()
-    assert h.calls == [True]
+    assert ran and h.calls == [True] and h.befores == [True]
+    assert not hasattr(m, "resets")
+
+
+def test_before_hook_runs_before_world_reset_and_after_hook_after():
+    order = []
+
+    class H:
+        def before_world_reset(self, user=False):
+            order.append("before")
+
+        def on_world_reset(self, user=False):
+            order.append("after")
+
+    m = _manager(H())
+    m.world = SimpleNamespace(reset=lambda: order.append("reset"))
+    m._reset_world()
+    assert order == ["before", "reset", "after"]
+
+
+def test_failing_before_hook_does_not_stop_the_reset():
+    class H:
+        def before_world_reset(self, user=False):
+            raise RuntimeError("boom")
+
+    good = _Hook()
+    m = _manager(H(), good)
+    m._reset_world()
+    assert m.resets == [1] and good.calls == [False]
+
+
+def test_nested_reset_is_skipped_with_a_warning(caplog):
+    class Spawner:
+        def on_world_reset(self, user=False):
+            m._reset_world()
+
+    m = _manager(Spawner())
+    with caplog.at_level("WARNING"):
+        m._reset_world()
+    assert m.resets == [1]
+    assert "nested" in caplog.text
+    m._reset_world()  # the guard is released afterwards
+    assert m.resets == [1, 1]
+
+
+def test_after_hooks_run_and_error_propagates_when_post_reset_work_raises():
+    import pytest
+
+    h = _Hook()
+    m = _manager(h)
+
+    def boom():
+        raise RuntimeError("restore failed")
+
+    m._restore_shared_base_gains = boom
+    with pytest.raises(RuntimeError, match="restore failed"):
+        m._reset_world()
+    assert h.calls == [False]
+    assert m._in_reset is False

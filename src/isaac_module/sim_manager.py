@@ -2500,50 +2500,78 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
-    def _notify_world_reset(self, user: bool) -> None:
-        """Call ``on_world_reset(user=...)`` on every handle that defines it.
-        One failing hook must not abort the reset or starve the other hooks.
-        SwerveBaseHandle is excluded: its zero-arg on_world_reset is called
-        explicitly before and after world.reset()."""
+    _in_reset = False  # True while a world reset is running (re-entrancy guard)
+
+    def _notify_world_reset(self, user: bool, phase: str = "after") -> None:
+        """Run the world-reset hooks on every handle that defines them.
+
+        ``phase="before"`` calls ``before_world_reset(user=...)`` ahead of
+        ``world.reset()``; ``phase="after"`` calls ``on_world_reset(user=...)``
+        once the reset and the shared-articulation fix-ups are done. Both take
+        ``user`` (True for the user-facing ``reset`` DoCommand, False for
+        internal resets). One failing hook must not abort the reset or starve
+        the other hooks."""
+        name = "before_world_reset" if phase == "before" else "on_world_reset"
         for _, handle in list(self._handles.values()):
-            if isinstance(handle, SwerveBaseHandle):
-                continue
-            hook = getattr(handle, "on_world_reset", None)
+            hook = getattr(handle, name, None)
             if hook is None:
                 continue
             try:
                 hook(user=user)
             except Exception:
-                LOGGER.exception("on_world_reset hook failed for %r", handle)
+                LOGGER.exception("%s hook failed for %r", name, handle)
+
+    def _guarded_reset(self, user: bool, body: Callable[[], None]) -> None:
+        """Run before hooks, ``body`` (the reset itself), then after hooks.
+
+        The after hooks run even if ``body`` raises, and the error still
+        propagates. A reset requested while one is running (a hook that spawns
+        a component, say) is logged and skipped rather than recursed into."""
+        if self._in_reset:
+            LOGGER.warning("world reset requested during a world reset; skipping the nested reset")
+            return
+        self._in_reset = True
+        try:
+            self._notify_world_reset(user, "before")
+            try:
+                body()
+            finally:
+                self._notify_world_reset(user, "after")
+        finally:
+            self._in_reset = False
 
     def _reset_world(self, user: bool = False) -> None:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
         arm gains, and every arm's DOF indices (a gripper can add DOFs ahead of
-        a sibling arm's joints)."""
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, IsaacArmHandle):
-                handle._target = None
-                handle._commanded = None
-        swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
-        for handle in swerve:  # before: no physics step during the reset drives a stale goal
-            handle.on_world_reset()
-        self.world.reset()
-        for handle in swerve:  # after: brake where the reset put the wheels
-            handle.on_world_reset()
-        self._restore_shared_base_gains()
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, IsaacArmHandle):
-                handle.refresh_dofs()
-        self._notify_world_reset(user)
+        a sibling arm's joints).
+
+        Handles may define ``before_world_reset(self, user=False)`` (called
+        before world.reset()) and ``on_world_reset(self, user=False)`` (called
+        after the fix-ups, even if they raise). Hooks are isolated from each
+        other; a nested _reset_world from a hook is skipped with a warning."""
+
+        def body() -> None:
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, IsaacArmHandle):
+                    handle._target = None
+                    handle._commanded = None
+            self.world.reset()
+            self._restore_shared_base_gains()
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, IsaacArmHandle):
+                    handle.refresh_dofs()
+
+        self._guarded_reset(user, body)
 
     def reset(self) -> None:
         """The user-facing reset (world ``reset`` DoCommand). Internal resets
-        (component spawns) call ``_reset_world()`` with user=False."""
+        (component spawns) call ``_reset_world()`` with user=False. Mock mode
+        has no world to reset but runs the same hooks on the sim loop."""
         self._require_booted()
         if self.mock:
-            self._notify_world_reset(user=True)
+            self.run(lambda: self._guarded_reset(True, lambda: None))
         else:
             self.run(lambda: self._reset_world(user=True))
 
@@ -6106,7 +6134,16 @@ class SwerveBaseHandle(BaseHandle):
         with self._lock:
             self._drive.set_velocity(-float(left_mps), float(linear_mps), float(angular_rps))
 
-    def on_world_reset(self) -> None:
+    def before_world_reset(self, user: bool = False) -> None:
+        """Clear motion state before world.reset() so no physics step during
+        the reset drives a stale goal."""
+        self._clear_motion_state()
+
+    def on_world_reset(self, user: bool = False) -> None:
+        """Brake where the reset put the wheels."""
+        self._clear_motion_state()
+
+    def _clear_motion_state(self) -> None:
         with self._lock:
             self._drive.reset()
             self._brake = None
