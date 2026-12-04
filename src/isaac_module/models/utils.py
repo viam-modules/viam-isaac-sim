@@ -159,6 +159,7 @@ def apply_range_sensor_frame_to_attrs(
     config: ComponentConfig,
     attrs: Dict[str, Any],
     base_mount_prim: Callable[[str], Optional[str]],
+    component_prim: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Fold a Viam frame into the range sensor's mount. The frame's parent
     must be what the sensor rides on; its pose is in that parent's Viam axes.
@@ -166,7 +167,9 @@ def apply_range_sensor_frame_to_attrs(
     prim's axes (+X forward); `parent_prim_rpy_deg` overrides that rotation
     (e.g. [0,0,0] for a parent whose axes already match its prim).
     Explicit parent_prim / local_position / local_orientation_* win over the
-    frame; parent_prim defaults to the base's mount prim."""
+    frame; parent_prim defaults to the base's mount prim, else (when given)
+    the prim component_prim(parent) names, taking that prim's axes as the
+    frame's."""
     attrs = dict(attrs)
     offset = attrs.pop("parent_prim_rpy_deg", None)
     parent = frame_parent(config)
@@ -174,12 +177,13 @@ def apply_range_sensor_frame_to_attrs(
         return attrs
     base_prim = base_mount_prim(parent)
     if not attrs.get("parent_prim"):
-        if base_prim is None:
+        mount = base_prim or (component_prim(parent) if component_prim else None)
+        if mount is None:
             raise ValueError(
                 f'{config.name}: frame parent "{parent}" is not a configured '
                 'base, so set "parent_prim" to the prim the sensor is mounted on'
             )
-        attrs["parent_prim"] = base_prim
+        attrs["parent_prim"] = mount
     if offset is not None:
         rpy = tuple(float(v) for v in offset)
         if len(rpy) != 3 or not all(math.isfinite(v) for v in rpy):
