@@ -294,7 +294,21 @@ targets move (`MoveToJointPositions`, `MoveThroughJointPositions`,
 joint-space segment, with the fastest joint running at the limit. It is also
 the velocity limit reported to trajectory parameterizers. Streamed trajectories
 follow their own timestamps. Gripper joints on an integrated articulation are
-unchanged. `max_joint_deg_s2` sets the
+unchanged. `drive_stiffness` (N m/rad) and `drive_damping` (N m s/rad) set the
+joint drives: one positive number for every joint of this arm, or a list in
+`joint_names` order. They apply to this arm's joints only (arms can share an
+articulation), are written to USD so a world reset keeps them, and are
+reapplied to the live controller after every reset; `dynamics_metadata`
+reports the values in effect. **UR5e default changed:** `ur5e` now defaults to
+`drive_damping` `[2000, 2000, 2000, 800, 800, 200]` and keeps its authored
+stiffness. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
+0.25]` against stiffness up to 5e5, so joints ring and moves report "did not
+converge ... stuck joints" even at 30 deg/s. Measured with a Robotiq 2F-85 in the
+simulation sandbox, this damping passed a rail + UR5e machine-tending cell twice (4 of
+4 parts each time; the authored drives stalled every run) and a 12-carton depalletize; a
+softer stiffness (20000) sagged 0.9 degrees on the wrist and failed. To get the
+old behaviour, set `drive_damping` to the authored values above. Other assets keep their authored
+drives unless you set the attributes. `max_joint_deg_s2` sets the
 positive finite per-joint acceleration limit reported to trajectory
 parameterizers. `is_moving_velocity_threshold_rad_s` sets the per-joint velocity
 noise floor used by `IsMoving`; it defaults to `0.01` rad/s and must be finite
