@@ -2504,7 +2504,23 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
-    def _reset_world(self) -> None:
+    def _notify_world_reset(self, user: bool) -> None:
+        """Call ``on_world_reset(user=...)`` on every handle that defines it.
+        One failing hook must not abort the reset or starve the other hooks.
+        SwerveBaseHandle is excluded: its zero-arg on_world_reset is called
+        explicitly before and after world.reset()."""
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, SwerveBaseHandle):
+                continue
+            hook = getattr(handle, "on_world_reset", None)
+            if hook is None:
+                continue
+            try:
+                hook(user=user)
+            except Exception:
+                LOGGER.exception("on_world_reset hook failed for %r", handle)
+
+    def _reset_world(self, user: bool = False) -> None:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
@@ -2524,23 +2540,16 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, IsaacArmHandle):
                 handle.refresh_dofs()
-        # handles holding a physics view or state that world.reset() leaves
-        # stale (swerve bases were already told, before and after, above)
-        for name, (_, handle) in list(self._handles.items()):
-            if isinstance(handle, SwerveBaseHandle):
-                continue
-            hook = getattr(handle, "on_world_reset", None)
-            if hook is None:
-                continue
-            try:
-                hook()
-            except Exception:
-                LOGGER.exception("%s: on_world_reset failed", name)
+        self._notify_world_reset(user)
 
     def reset(self) -> None:
+        """The user-facing reset (world ``reset`` DoCommand). Internal resets
+        (component spawns) call ``_reset_world()`` with user=False."""
         self._require_booted()
-        if not self.mock:
-            self.run(self._reset_world)
+        if self.mock:
+            self._notify_world_reset(user=True)
+        else:
+            self.run(lambda: self._reset_world(user=True))
 
     def sim_time_s(self) -> float:
         """Simulator seconds since boot; safe to call from any thread."""
