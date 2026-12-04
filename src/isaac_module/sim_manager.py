@@ -3941,7 +3941,7 @@ class SimManager:
     def create_spawner(self, name: str, attrs: dict[str, Any]) -> "SpawnerHandle":
         """Build (or rebuild) a parcel spawner. A rebuild returns the old
         spawner's parcels to the pool and reuses its authored prims."""
-        from .spawner import SimSpawnerBackend, Spawner, SpawnerHandle, parse_config, pool_names, pool_prop
+        from .spawner import SimSpawnerBackend, Spawner, SpawnerHandle, parse_config, pool_names
 
         self._require_booted()
         config = parse_config(name, attrs)
@@ -3952,30 +3952,21 @@ class SimManager:
             if entry is not None:
                 entry[1].close()
             have = self._spawner_pools.get(name, 0)
-            if have < config.pool_size:
-                taken = [n for n in names[have:] if n in self._prop_specs]
-                if taken:
-                    raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
-            backend = SimSpawnerBackend(self, names)
-            authored = False
-            for i in range(have, config.pool_size):
-                prop = pool_prop(names[i], i)
-                self._prop_specs[names[i]] = prop
-                self._mock_prop_poses[names[i]] = {
-                    "position": tuple(prop["position"]),
-                    "orientation_wxyz": (1.0, 0.0, 0.0, 0.0),
-                }
-                if not self.mock:
-                    self._spawn_prop(prop)
-                backend.mark_parked(i)
-                self._spawner_pools[name] = i + 1
-                authored = True
-            if authored and not self.mock:
-                # new bodies need a world reset to get physics views, as any
-                # late-authored prim does; live parcels of other spawners
-                # ride it out through their world-reset hooks
+            shelf = _prim_name(f"{name}_shelf")
+            fresh = names[have:] + ([shelf] if have == 0 else [])
+            taken = [n for n in fresh if n in self._prop_specs]
+            if taken:
+                raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
+            backend = SimSpawnerBackend(self, names, shelf)
+            # authoring (creation, or edits to reused prims) is the only time a
+            # spawner touches physics-relevant USD; the reset after it rebuilds
+            # Isaac's physics views, which any such edit invalidates
+            core = Spawner(config, backend, names, shelf_slots=max(have, config.pool_size))
+            self._spawner_pools[name] = max(have, config.pool_size)
+            if backend.dirty and not self.mock:
+                # live parcels of other spawners ride it out through their
+                # world-reset hooks
                 self._reset_world()
-            core = Spawner(config, backend, names)
             key = f"{name}_spawner"
             handle = SpawnerHandle(
                 core, self.run, on_close=lambda: self._remove_step_callback(key)

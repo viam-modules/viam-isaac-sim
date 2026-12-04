@@ -11,6 +11,14 @@ is the `spawn_pose` attribute.
 Threading: `Spawner` methods run on the sim thread (the physics callback and
 the world-reset hooks already do). `SpawnerHandle` wraps one in `run`, a
 callable that hops to the sim thread, for the viam-facing threads.
+
+Isaac invalidates its live physics tensor views whenever physics-relevant USD
+(scale, mass, friction, kinematic, collision) is edited while the simulation
+plays. So nothing of the kind is authored at run time: every pool slot draws
+its class, size, mass, colour and friction when the pool is authored (and
+again on a user world reset, inside the reset), and spawning or despawning is
+only a teleport through the tensor API. Parked parcels rest, dynamic, on a
+static shelf far below the floor.
 """
 
 from __future__ import annotations
@@ -28,9 +36,12 @@ DEFAULT_COLOR = (0.6, 0.45, 0.3)
 MAX_SPAWN_YAW_DEG = 10.0
 # a parcel whose centre falls below this height (m) returns to the pool
 DESPAWN_BELOW_M = -0.5
-# parked parcels wait this far below the floor (rays from cameras, photo eyes
-# and range sensors never reach them)
+# parked parcels rest on a static shelf whose top is this far below the floor
+# (rays from cameras, photo eyes and range sensors never reach them)
 PARK_Z_M = -50.0
+# clear gap between neighbouring parked parcels (m), and the shelf thickness
+PARK_GAP_M = 0.1
+SHELF_THICKNESS_M = 0.2
 # gap between a new parcel's underside and the infeed surface (m)
 SPAWN_CLEARANCE_M = 0.0005
 
@@ -214,6 +225,10 @@ class Parcel:
 class Backend(Protocol):
     """What the core needs from the sim for one pool slot. All sim thread."""
 
+    def author_shelf(self, center: Vec3, size: Vec3) -> None: ...
+
+    def author(self, index: int, parcel: Parcel, position: Vec3) -> None: ...
+
     def activate(
         self, index: int, parcel: Parcel, position: Vec3, quat: Quat
     ) -> None: ...
@@ -230,12 +245,24 @@ def yaw_quat(yaw_rad: float) -> Quat:
 
 
 class Spawner:
-    def __init__(self, config: SpawnerConfig, backend: Backend, names: Sequence[str]) -> None:
+    def __init__(
+        self,
+        config: SpawnerConfig,
+        backend: Backend,
+        names: Sequence[str],
+        shelf_slots: int | None = None,
+    ) -> None:
+        """Authors the shelf and every pool slot through `backend` (physics
+        edits: creation time only). `shelf_slots` is how many slots the shelf
+        has to hold (at least the pool, more when a smaller pool reuses the
+        prims of a larger one)."""
         if len(names) != config.pool_size:
             raise ValueError("one name per pool slot")
         self.config = config
         self.backend = backend
         self.names = list(names)
+        self.layout = ParkLayout(config, max(shelf_slots or 0, config.pool_size))
+        backend.author_shelf(*self.layout.shelf())
         self._seed = config.seed if config.seed is not None else random.SystemRandom().randrange(2**32)
         self._live: dict[int, Parcel] = {}
         self._saved: dict[int, tuple[Vec3, Quat]] | None = None
@@ -244,13 +271,20 @@ class Spawner:
     # -- state ---------------------------------------------------------------
 
     def restart(self) -> None:
-        """The timer, the random stream and the counters, as at creation."""
+        """The timer, the random stream and the counters, as at creation. Draws
+        every slot's parcel and the order slots are used in, and authors them:
+        physics edits, so only at creation and inside a user world reset."""
         self._random = random.Random(self._seed)
+        count = self.config.pool_size
+        self.slots = [self.draw_parcel() for _ in range(count)]
+        self._order = self._random.sample(range(count), count)
+        for i, parcel in enumerate(self.slots):
+            self.backend.author(i, parcel, self.layout.position(i, parcel.size[2]))
         self.paused = self.config.start_paused
         self._next_s = 0.0  # the first parcel comes at once
         self.spawned = 0
         self.pool_exhausted = False
-        self._pending: tuple[Parcel, float] | None = None  # drawn, waiting for the infeed
+        self._pending: tuple[int, float] | None = None  # (slot, yaw) chosen, waiting for the infeed
 
     def _park(self, indices: Sequence[int]) -> None:
         for i in indices:
@@ -259,16 +293,19 @@ class Spawner:
 
     # -- random draws ----------------------------------------------------------
 
-    def draw(self) -> tuple[Parcel, float]:
-        """A random parcel and its yaw offset (rad)."""
+    def draw_parcel(self) -> Parcel:
+        """A random parcel (class, size, mass, colour, friction)."""
         rng = self._random
         cls = rng.choices(self.config.classes, weights=[c.weight for c in self.config.classes])[0]
         size = tuple(rng.uniform(low, high) for low, high in cls.size)
         mass = rng.uniform(*cls.mass)
         color = tuple(rng.uniform(low, high) for low, high in zip(*cls.color))
+        return Parcel(cls.name, size, mass, color, cls.friction)  # type: ignore[arg-type]
+
+    def draw_yaw(self) -> float:
+        """A random yaw offset (rad) for one spawn."""
         limit = math.radians(MAX_SPAWN_YAW_DEG)
-        yaw = rng.uniform(-limit, limit)
-        return Parcel(cls.name, size, mass, color, cls.friction), yaw  # type: ignore[arg-type]
+        return self._random.uniform(-limit, limit)
 
     # -- geometry --------------------------------------------------------------
 
@@ -306,14 +343,15 @@ class Spawner:
             self.pool_exhausted = True
             return None, "pool exhausted"
         if self._pending is None:
-            self._pending = self.draw()
-        parcel, yaw = self._pending
+            free = next(i for i in self._order if i not in self._live)
+            self._pending = (free, self.draw_yaw())
+        index, yaw = self._pending
+        parcel = self.slots[index]
         if not force and self._on_infeed(math.hypot(parcel.size[0], parcel.size[1]) / 2) is not None:
             return None, "infeed occupied"
         sx, sy, sz = self.config.spawn_position
         position = (sx, sy, sz + parcel.size[2] / 2 + SPAWN_CLEARANCE_M)
         quat = yaw_quat(math.radians(self.config.spawn_yaw_deg) + yaw)
-        index = next(i for i in range(self.config.pool_size) if i not in self._live)
         parcel.serial = next(_PARCEL_SERIALS)
         self._live[index] = parcel
         self.backend.activate(index, parcel, position, quat)
@@ -380,21 +418,24 @@ class Spawner:
     # -- world reset -----------------------------------------------------------------
 
     def before_world_reset(self, user: bool = False) -> None:
-        """An internal reset (a component spawned) puts every body back at its
-        default pose, which for a pool prim is parked. Remember where live
-        parcels are so on_world_reset can put them back."""
-        self._saved = None if user else {i: self.backend.pose(i) for i in self._live}
-
-    def on_world_reset(self, user: bool = False) -> None:
-        """A user reset returns every parcel to the pool and restarts the timer
-        and the random stream. An internal reset keeps live parcels where they
-        were (pose only: their velocities are zero afterwards) and the timer
-        running."""
-        saved, self._saved = self._saved, None
+        """A user reset returns every parcel to the pool and redraws the slots
+        (new sizes, masses, colours, friction are authored here, so the
+        world.reset() that follows rebuilds the physics views). An internal
+        reset (a component spawned) puts every body back at its default pose,
+        which for a pool prim is parked: remember where live parcels are so
+        on_world_reset can put them back."""
         if user:
+            self._saved = None
             self._park(sorted(self._live))
             self.restart()
-        elif saved:
+        else:
+            self._saved = {i: self.backend.pose(i) for i in self._live}
+
+    def on_world_reset(self, user: bool = False) -> None:
+        """An internal reset keeps live parcels where they were (pose only:
+        their velocities are zero afterwards) and the timer running."""
+        saved, self._saved = self._saved, None
+        if not user and saved:
             for i, (position, quat) in saved.items():
                 if i in self._live:
                     self.backend.restore(i, position, quat)
@@ -484,88 +525,132 @@ def pool_names(spawner_name: str, count: int, to_prim_name: Callable[[str], str]
     return [to_prim_name(f"{spawner_name}_{i}") for i in range(count)]
 
 
-def pool_prop(name: str, index: int) -> dict[str, Any]:
-    """The world-prop spec of one pool cube: 1 m edge scaled to the parcel's
-    size on spawn, parked far below the floor."""
+def pool_prop(name: str, parcel: Parcel, position: Vec3) -> dict[str, Any]:
+    """The world-prop spec of one pool cube: a 1 m edge scaled to its slot's
+    parcel, resting parked on the shelf."""
     return {
         "name": name,
         "type": "cube",
         "size": 1.0,
-        "scale": [0.1, 0.1, 0.1],
-        "color": list(DEFAULT_COLOR),
-        "mass": 1.0,
-        "position": [float(index), 0.0, PARK_Z_M],
+        "scale": list(parcel.size),
+        "color": list(parcel.color),
+        "mass": parcel.mass,
+        "static_friction": parcel.friction,
+        "dynamic_friction": parcel.friction,
+        "position": list(position),
         # parked parcels stay out of the world state store until they spawn
         "world_state": False,
     }
 
 
+class ParkLayout:
+    """Where parked parcels rest: a grid of slots on a static shelf, spaced by
+    the largest edge any class can draw plus a gap, so they never touch."""
+
+    def __init__(self, config: SpawnerConfig, slots: int) -> None:
+        self.spacing = max(hi for c in config.classes for _, hi in c.size) + PARK_GAP_M
+        self.cols = math.ceil(math.sqrt(slots))
+        self.rows = math.ceil(slots / self.cols)
+
+    def position(self, index: int, height: float) -> Vec3:
+        """Centre of a parked parcel `height` tall, resting on the shelf top."""
+        return (
+            (index % self.cols) * self.spacing,
+            (index // self.cols) * self.spacing,
+            PARK_Z_M + height / 2 + SPAWN_CLEARANCE_M,
+        )
+
+    def shelf(self) -> tuple[Vec3, Vec3]:
+        """(centre, size) of the shelf: its top surface is at PARK_Z_M."""
+        return (
+            ((self.cols - 1) * self.spacing / 2, (self.rows - 1) * self.spacing / 2,
+             PARK_Z_M - SHELF_THICKNESS_M / 2),
+            (self.cols * self.spacing, self.rows * self.spacing, SHELF_THICKNESS_M),
+        )
+
+
 class SimSpawnerBackend:
     """Drives pool props through a SimManager (sim thread only).
 
-    A parked parcel is kinematic with collisions off, 50 m below the floor, so
-    it neither collides nor shows up in rays. Spawning teleports it while it
-    is still kinematic (teleporting a dynamic body ejects it), then releases it.
-    Parcel size is the cube's scale; the prop spec's scale is kept in step so
-    the world state store sees the live size."""
+    `author_shelf` and `author` are the only methods that edit physics-relevant
+    USD (scale, mass, friction, colour); the Spawner calls them at creation and
+    inside a user world reset, and the caller then resets the world (`dirty`
+    says something changed). `activate`, `park` and `restore` are teleports
+    through the tensor API and nothing else: a parked parcel is a dynamic body
+    at rest on the shelf."""
 
-    def __init__(self, sim: Any, names: Sequence[str]) -> None:
+    def __init__(self, sim: Any, names: Sequence[str], shelf_name: str) -> None:
         self.sim = sim
         self.names = list(names)
+        self.shelf_name = shelf_name
+        self.dirty = False
+        self._park_positions: dict[int, Vec3] = {}
 
-    def _spec(self, index: int) -> dict[str, Any]:
-        return self.sim._prop_specs[self.names[index]]
-
-    def _park_pose(self, index: int) -> tuple[Vec3, Quat]:
-        return (float(index), 0.0, PARK_Z_M), (1.0, 0.0, 0.0, 0.0)
-
-    def _set_kinematic(self, index: int, kinematic: bool) -> None:
+    def _edit(self, name: str, spec: dict[str, Any], edits: Callable[[Any], None]) -> None:
+        """Author a prop's spec: create it, or edit it in place when it differs
+        (the caller resets the world afterwards)."""
+        old = self.sim._prop_specs.get(name)
+        keep = {"world_state": False}
+        if old is not None and {k: v for k, v in old.items() if k not in keep} == {
+            k: v for k, v in spec.items() if k not in keep
+        }:
+            return
+        self.dirty = True
+        self.sim._prop_specs[name] = spec
+        self.sim._obstacle_colliders.pop(name, None)  # the store measures a cube prop once
+        position = tuple(spec["position"])
+        self.sim._mock_prop_poses[name] = {
+            "position": position,
+            "orientation_wxyz": (1.0, 0.0, 0.0, 0.0),
+        }
         if self.sim.mock:
             return
-        from pxr import UsdPhysics
+        if old is None:
+            self.sim._spawn_prop(spec)
+        else:
+            obj = self.sim.world.scene.get_object(name)
+            edits(obj)
+            # the world.reset() that follows returns the body here
+            obj.set_default_state(position=list(position), orientation=[1.0, 0.0, 0.0, 0.0])
 
-        prim = self.sim.world.scene.get_object(self.names[index]).prim
-        UsdPhysics.RigidBodyAPI(prim).CreateKinematicEnabledAttr(kinematic)
+    def author_shelf(self, center: Vec3, size: Vec3) -> None:
+        spec = {
+            "name": self.shelf_name, "type": "cube", "size": 1.0, "scale": list(size),
+            "fixed": True, "position": list(center), "world_state": False,
+        }
+        self._edit(self.shelf_name, spec, lambda obj: self._set_scale(obj, size))
 
-    def activate(self, index: int, parcel: Parcel, position: Vec3, quat: Quat) -> None:
-        name, spec = self.names[index], self._spec(index)
-        spec["scale"] = list(parcel.size)
-        spec["mass"] = parcel.mass
-        spec["color"] = list(parcel.color)
-        spec["world_state"] = True
-        # the world state store measures a cube prop once; re-measure it
-        self.sim._obstacle_colliders.pop(name, None)
-        if not self.sim.mock:
+    def author(self, index: int, parcel: Parcel, position: Vec3) -> None:
+        self._park_positions[index] = position
+        spec = pool_prop(self.names[index], parcel, position)
+
+        def edits(obj: Any) -> None:
             import numpy as np
 
-            self._set_kinematic(index, True)
-            obj = self.sim.world.scene.get_object(name)
-            obj.set_local_scale(np.array(parcel.size))
+            self._set_scale(obj, parcel.size)
             obj.set_mass(parcel.mass)
             obj.get_applied_visual_material().set_color(np.array(parcel.color))
             material = obj.get_applied_physics_material()
             material.set_static_friction(parcel.friction)
             material.set_dynamic_friction(parcel.friction)
-            obj.set_collision_enabled(True)
+
+        self._edit(self.names[index], spec, edits)
+
+    @staticmethod
+    def _set_scale(obj: Any, size: Sequence[float]) -> None:
+        import numpy as np
+
+        obj.set_local_scale(np.array(size))
+
+    def activate(self, index: int, parcel: Parcel, position: Vec3, quat: Quat) -> None:
+        name = self.names[index]
+        self.sim._prop_specs[name]["world_state"] = True
         self.sim._set_prop_pose(name, position, quat)
-        self._set_kinematic(index, False)
 
     def park(self, index: int) -> None:
-        name, spec = self.names[index], self._spec(index)
-        spec["world_state"] = False
-        if not self.sim.mock:
-            self._set_kinematic(index, True)
-            self.sim.world.scene.get_object(name).set_collision_enabled(False)
-        position, quat = self._park_pose(index)
-        self.sim._set_prop_pose(name, position, quat)
-
-    def mark_parked(self, index: int) -> None:
-        """Flags only, for a prop just authored at its park pose (its physics
-        view does not exist until the world reset, so nothing to teleport)."""
-        self._spec(index)["world_state"] = False
-        if not self.sim.mock:
-            self._set_kinematic(index, True)
-            self.sim.world.scene.get_object(self.names[index]).set_collision_enabled(False)
+        name = self.names[index]
+        self.sim._prop_specs[name]["world_state"] = False
+        self.sim._set_prop_pose(name, self._park_positions[index], (1.0, 0.0, 0.0, 0.0))
 
     def pose(self, index: int) -> tuple[Vec3, Quat]:
         name = self.names[index]
@@ -579,6 +664,4 @@ class SimSpawnerBackend:
         )
 
     def restore(self, index: int, position: Vec3, quat: Quat) -> None:
-        self._set_kinematic(index, True)
         self.sim._set_prop_pose(self.names[index], position, quat)
-        self._set_kinematic(index, False)

@@ -44,6 +44,14 @@ class FakeBackend:
     def __init__(self):
         self.poses = {}
         self.log = []
+        self.authored = []
+        self.shelves = []
+
+    def author_shelf(self, center, size):
+        self.shelves.append((center, size))
+
+    def author(self, index, parcel, position):
+        self.authored.append((index, parcel, position))
 
     def activate(self, index, parcel, position, quat):
         self.poses[index] = (position, quat)
@@ -123,25 +131,60 @@ def test_same_seed_same_parcels_and_ranges_hold():
     def sequence():
         s, _ = make(pool_size=8)
         out = []
-        for _ in range(8):
-            parcel, yaw = s.draw()
-            out.append((parcel.cls, parcel.size, parcel.mass, parcel.color, yaw))
-            assert abs(yaw) <= math.radians(10) + 1e-12
+        for parcel in s.slots:
+            out.append((parcel.cls, parcel.size, parcel.mass, parcel.color))
             if parcel.cls == "small":
                 assert all(0.1 <= v <= 0.15 for v in parcel.size) and 0.4 <= parcel.mass <= 0.8
                 assert parcel.color == (0.6, 0.45, 0.3)
             else:
                 assert 0.22 <= parcel.size[0] <= 0.3 and 0.14 <= parcel.size[2] <= 0.2
                 assert 0.55 <= parcel.color[0] <= 0.8
-        return out
+        for _ in range(8):
+            s.spawn_now(force=True)
+        order = list(s._order)
+        yaws = [s.draw_yaw() for _ in range(3)]
+        assert all(abs(y) <= math.radians(10) + 1e-12 for y in yaws)
+        return out, order, yaws
 
     assert sequence() == sequence()
+
+
+def test_slots_are_drawn_once_and_a_spawn_takes_the_next_free_slot_in_seeded_order():
+    s, b = make(pool_size=4, interval_s=100)
+    assert len(s.slots) == 4 and sorted(s._order) == [0, 1, 2, 3]
+    assert [a[0] for a in b.authored] == [0, 1, 2, 3] and b.shelves
+    sizes = [p.size for p in s.slots]
+    names = [s.spawn_now(force=True)[0] for _ in range(4)]
+    assert names == [f"feed_{i}" for i in s._order]
+    assert [p.size for p in s.slots] == sizes  # sizes are fixed between user resets
+    assert len(b.authored) == 4  # no authoring while spawning
+    # a freed slot is reused in order, with its own fixed parcel
+    s.take()
+    s.clear()
+    assert s.spawn_now(force=True)[0] == f"feed_{s._order[0]}"
+    assert len(b.authored) == 4
+
+
+def test_parked_grid_never_touches_and_sits_on_the_shelf():
+    s, b = make(pool_size=7)
+    spots = [(a[2], a[1]) for a in b.authored]
+    for (p, parcel) in spots:
+        assert p[2] == pytest.approx(PARK_Z_M + parcel.size[2] / 2, abs=1e-3)
+    biggest = max(hi for c in s.config.classes for _, hi in c.size)
+    for i, (p, _) in enumerate(spots):
+        for q, _ in spots[i + 1:]:
+            assert max(abs(p[0] - q[0]), abs(p[1] - q[1])) >= biggest + 0.05
+    (center, size), = b.shelves
+    assert center[2] + size[2] / 2 == pytest.approx(PARK_Z_M)
+    for (p, parcel) in spots:
+        assert abs(p[0] - center[0]) + parcel.size[0] / 2 <= size[0] / 2
+        assert abs(p[1] - center[1]) + parcel.size[1] / 2 <= size[1] / 2
 
 
 def test_different_seeds_differ():
     a, _ = make(seed=1)
     b, _ = make(seed=2)
-    assert a.draw() != b.draw()
+    assert a.slots != b.slots
 
 
 # -- timer, pause ------------------------------------------------------------------
@@ -207,7 +250,7 @@ def test_force_spawns_onto_an_occupied_spot():
     s, _ = make()
     s.on_step(0.1)
     name, _reason = s.spawn_now(force=True)
-    assert name == "feed_1" and s.spawned == 2
+    assert name == f"feed_{s._order[1]}" and s.spawned == 2
 
 
 def test_parcel_below_the_infeed_surface_does_not_block():
@@ -234,12 +277,9 @@ def test_pool_exhaustion_and_recovery():
 
 
 def test_drawn_parcel_is_kept_while_waiting_so_the_stream_is_unchanged():
-    ref, _ = make()
-    first = ref.draw()[0]
     s, _ = make()
     s.on_step(0.1)
-    assert s._live[0].cls == first.cls and s._live[0].size == first.size
-    s.spawn_now()  # occupied: draws and holds the next parcel
+    s.spawn_now()  # occupied: chooses and holds the next slot
     held = s._pending
     s.spawn_now()
     assert s._pending is held
@@ -247,8 +287,8 @@ def test_drawn_parcel_is_kept_while_waiting_so_the_stream_is_unchanged():
 
 def test_names_use_the_pool_index():
     s, _ = make()
-    assert s.spawn_now(force=True)[0] == "feed_0"
-    assert s.spawn_now(force=True)[0] == "feed_1"
+    assert s.spawn_now(force=True)[0] == f"feed_{s._order[0]}"
+    assert s.spawn_now(force=True)[0] == f"feed_{s._order[1]}"
 
 
 # -- despawn ---------------------------------------------------------------------
@@ -319,11 +359,12 @@ def test_do_commands():
     h = SpawnerHandle(s, lambda fn: fn())
     assert do_command(h, {"command": "pause"}) == {"paused": True}
     assert do_command(h, {"command": "resume"}) == {"paused": False}
-    assert do_command(h, {"command": "spawn"}) == {"spawned": "feed_0"}
+    first, second = (f"feed_{i}" for i in s._order[:2])
+    assert do_command(h, {"command": "spawn"}) == {"spawned": first}
     assert do_command(h, {"command": "spawn"}) == {"spawned": None, "reason": "infeed occupied"}
-    assert do_command(h, {"command": "spawn", "force": True}) == {"spawned": "feed_1"}
+    assert do_command(h, {"command": "spawn", "force": True}) == {"spawned": second}
     parcels = do_command(h, {"command": "get_parcels"})["parcels"]
-    assert [p["name"] for p in parcels] == ["feed_0", "feed_1"]
+    assert [p["name"] for p in parcels] == sorted([first, second])
     assert set(parcels[0]) == {"name", "class", "pose", "size", "mass_kg"}
     assert set(parcels[0]["pose"]) == {"position", "orientation_wxyz"}
     assert do_command(h, {"take": True}) == {"taken": True}
@@ -361,12 +402,39 @@ class FakeWorld:
 
 
 class FakeCube:
-    def __init__(self):
+    """A scene object that records every USD edit (the physics-relevant
+    ones invalidate Isaac's live tensor views)."""
+
+    EDITS = frozenset({
+        "set_local_scale", "set_mass", "set_default_state", "set_collision_enabled",
+        "get_applied_visual_material", "get_applied_physics_material",
+    })
+
+    def __init__(self, edits):
         self.pose = ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0))
         self.prim = None
+        self.edits = edits
 
     def get_world_pose(self):
         return self.pose
+
+    def __getattr__(self, name):
+        if name not in self.EDITS:
+            raise AttributeError(name)  # e.g. a kinematic toggle is not on the object at all
+
+        def call(*a, **k):
+            self.edits.append(name)
+            return self
+
+        return call
+
+    def set_color(self, *a):  # the visual material's setter
+        self.edits.append("set_color")
+
+    def set_static_friction(self, *a):
+        self.edits.append("set_static_friction")
+
+    set_dynamic_friction = set_static_friction
 
 
 def sim_manager(mock):
@@ -375,12 +443,21 @@ def sim_manager(mock):
     m._booted.set()
     m.run = lambda fn, timeout=30.0: fn()
     m.resets = 0
-    m._reset_world = lambda user=False: setattr(m, "resets", m.resets + 1)
+    m.edits = []  # physics-relevant USD edits, in order
+    m.spawned_specs = []
+    m.edit_marks = []  # len(edits) at each world reset
+
+    def reset(user=False):
+        m.resets += 1
+        m.edit_marks.append(len(m.edits))
+
+    m._reset_world = reset
     if not mock:
         m.world = FakeWorld()
 
         def spawn_prop(prop):
-            m.world.objects[prop["name"]] = FakeCube()
+            m.spawned_specs.append(prop)
+            m.world.objects[prop["name"]] = FakeCube(m.edits)
 
         m._spawn_prop = spawn_prop
         m._set_prop_pose = lambda name, p, q: setattr(
@@ -389,29 +466,19 @@ def sim_manager(mock):
     return m
 
 
-def patched_backend(monkeypatch):
-    """The pxr/numpy calls are Isaac-only; keep the rest of the backend."""
-    from isaac_module import spawner
-
-    monkeypatch.setattr(spawner.SimSpawnerBackend, "_set_kinematic", lambda self, i, k: None)
-
-    class Obj(FakeCube):
-        def __getattr__(self, name):
-            return lambda *a, **k: self
-
-    return Obj
-
-
 @pytest.mark.parametrize("mock", [True, False])
 def test_sim_lifecycle_registers_props_and_callback(monkeypatch, mock):
     m = sim_manager(mock)
-    if not mock:
-        Obj = patched_backend(monkeypatch)
-        m._spawn_prop = lambda prop: m.world.objects.__setitem__(prop["name"], Obj())
     handle = m.create_spawner("feed", attrs(pool_size=3))
-    assert sorted(m._prop_specs) == ["feed_0", "feed_1", "feed_2"]
+    assert sorted(m._prop_specs) == ["feed_0", "feed_1", "feed_2", "feed_shelf"]
     assert all(not spec["world_state"] for spec in m._prop_specs.values())
-    assert m._prop_specs["feed_0"]["position"][2] == PARK_Z_M
+    assert m._prop_specs["feed_shelf"]["fixed"] is True
+    assert all(m._prop_specs[f"feed_{i}"]["position"][2] < PARK_Z_M + 0.2 for i in range(3))
+    if not mock:  # each slot authored with its own drawn size, mass, friction
+        pool = [p for p in m.spawned_specs if p["name"] != "feed_shelf"]
+        assert [p["scale"] for p in pool] == [list(x.size) for x in handle.core.slots]
+        assert [p["mass"] for p in pool] == [x.mass for x in handle.core.slots]
+        assert all("static_friction" in p for p in pool)
     assert m.resets == (0 if mock else 1)
     cbs = m._step_callbacks if mock else m.world.callbacks
     assert list(cbs) == ["feed_spawner"]
@@ -421,6 +488,7 @@ def test_sim_lifecycle_registers_props_and_callback(monkeypatch, mock):
     assert handle.readings()["spawned"] == 1
     spec = m._prop_specs["feed_0"]
     assert spec["world_state"] is True and len(spec["scale"]) == 3
+    assert m.edits == []  # spawning is a teleport, no USD edit
     assert m.get_prop_pose("feed_0")["position"][:2] == [1.0, 2.0] if mock else True
     # the module's own handle table holds it, so reset hooks reach it
     assert m._handles["feed"][1] is handle
@@ -429,9 +497,6 @@ def test_sim_lifecycle_registers_props_and_callback(monkeypatch, mock):
 @pytest.mark.parametrize("mock", [True, False])
 def test_reconfigure_reuses_prims_and_never_duplicates_the_callback(monkeypatch, mock):
     m = sim_manager(mock)
-    if not mock:
-        Obj = patched_backend(monkeypatch)
-        m._spawn_prop = lambda prop: m.world.objects.__setitem__(prop["name"], Obj())
     first = m.create_spawner("feed", attrs())
     first.spawn_now(force=True)
     objects = dict(m.world.objects) if not mock else None
@@ -439,21 +504,19 @@ def test_reconfigure_reuses_prims_and_never_duplicates_the_callback(monkeypatch,
     second = m.create_spawner("feed", attrs(interval_s=9))  # a duplicate add would raise
     assert second is not first and first.closed
     assert second.readings()["active"] == 0 and second.readings()["interval_seconds"] == 9
-    assert m.resets == resets  # same pool size: nothing authored, no reset
+    assert m.resets == resets  # same draws: nothing re-authored, no reset
+    assert m.edits == []
     if not mock:
         assert dict(m.world.objects) == objects
         assert list(m.world.callbacks) == ["feed_spawner"]
     bigger = m.create_spawner("feed", attrs(pool_size=5))
-    assert len(m._prop_specs) == 5 and bigger.readings()["active"] == 0
+    assert len(m._prop_specs) == 6 and bigger.readings()["active"] == 0
     assert m.resets == resets + (0 if mock else 1)
 
 
 @pytest.mark.parametrize("mock", [True, False])
 def test_remove_spawner_removes_the_callback_and_parks(monkeypatch, mock):
     m = sim_manager(mock)
-    if not mock:
-        Obj = patched_backend(monkeypatch)
-        m._spawn_prop = lambda prop: m.world.objects.__setitem__(prop["name"], Obj())
     handle = m.create_spawner("feed", attrs())
     handle.spawn_now(force=True)
     m.remove_spawner("feed")
@@ -466,7 +529,7 @@ def test_remove_spawner_removes_the_callback_and_parks(monkeypatch, mock):
     # re-adding after a close does not re-author
     resets = m.resets
     m.create_spawner("feed", attrs())
-    assert m.resets == resets
+    assert m.resets == resets and m.edits == []
 
 
 def test_world_reset_hooks_reach_the_spawner():
@@ -484,3 +547,51 @@ def test_name_clash_with_a_world_prop_is_refused():
     m._prop_specs["feed_0"] = {"name": "feed_0"}
     with pytest.raises(ValueError, match="already exists"):
         m.create_spawner("feed", attrs())
+
+
+@pytest.mark.parametrize("mock", [True, False])
+def test_no_physics_usd_edits_outside_a_world_reset(mock):
+    """Edits (scale, mass, friction, colour, default state) happen at creation
+    and in before_world_reset(user=True); spawn, despawn, take, clear, pause
+    and an internal reset only teleport."""
+    m = sim_manager(mock)
+    m.world = m.world if not mock else SimpleNamespace(reset=lambda: None)
+    handle = m.create_spawner("feed", attrs(interval_s=1, despawn=[{"center": [5, 5, 0.5], "size": [1, 1, 1]}]))
+    creation = len(m.edits)
+    cbs = m._step_callbacks if mock else m.world.callbacks
+    for _ in range(40):
+        for fn in list(cbs.values()):
+            fn(0.25)
+        for i in list(handle.core._live):
+            if not mock:
+                m.world.objects[f"feed_{i}"].pose = ((5.0, 5.0, 0.5), (1.0, 0, 0, 0))
+            else:
+                m._mock_prop_poses[f"feed_{i}"]["position"] = (5.0, 5.0, 0.5)
+    assert handle.readings()["spawned"] > 3
+    handle.spawn_now(force=True)
+    handle.take()
+    handle.set_paused(True)
+    handle.clear()
+    handle.core.before_world_reset(user=False)
+    handle.core.on_world_reset(user=False)
+    assert len(m.edits) == creation  # nothing edited since creation
+    if not mock:
+        # a user reset re-authors the slots inside before_world_reset, ahead of
+        # the world.reset() that rebuilds the physics views
+        handle.core._seed += 1
+        seen = []
+        m._guarded_reset(True, lambda: seen.append(len(m.edits)))
+        assert seen[0] > creation and len(m.edits) == seen[0]
+        assert {"set_local_scale", "set_mass", "set_default_state"} <= set(m.edits)
+
+
+def test_user_reset_redraws_nothing_new_for_the_same_seed_and_is_deterministic():
+    s, b = make()
+    first = [(p.cls, p.size) for p in s.slots]
+    order = list(s._order)
+    s.spawn_now(force=True)
+    s.before_world_reset(user=True)
+    s.on_world_reset(user=True)
+    assert [(p.cls, p.size) for p in s.slots] == first and s._order == order
+    assert len(b.authored) == 6  # authored again, inside the reset
+    assert s.readings()["active"] == 0

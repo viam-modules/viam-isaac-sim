@@ -892,14 +892,25 @@ never "does not fit", so `spawn` never returns that reason. Parcels are named
 The pool is `pool_size` dynamic cube props authored when the spawner is
 created (one internal world reset, like any late-authored prim), registered
 like world props, so `set_prop_pose`, `get_prop_pose`, the world state store
-and rays see them. Parked parcels are kinematic, have collisions off and sit
-50 m below the floor, so they never collide and no ray reaches them. Spawning
-resizes a pool cube (its scale), sets its mass, colour and friction, and drops
-it on the spot at rest, turned up to 10 degrees. Time is sim time, advanced
-in a physics callback. Parcels appear in the world state store only while live.
+and rays see them. Isaac invalidates its live physics views when
+physics-relevant USD (scale, mass, friction, kinematic, collision) is edited
+while the simulation plays, so the spawner never does that at run time. Each
+pool slot draws its class, size, mass, colour and friction once, when the pool
+is authored and again on a user world `reset` (inside the reset, so its
+`world.reset()` rebuilds the views). A spawn takes the next free slot in a
+seeded order, so **a slot's size is fixed between user resets** (the MuJoCo
+spawner draws per spawn); the same seed gives the same slots, order and
+parcels. Parked parcels stay dynamic, at rest on a static shelf
+(`<spawner>_shelf`) whose top is at z = -50 m, in a grid spaced wider than the
+largest parcel, so they never touch and no ray reaches them. Spawning and
+despawning teleport the cube (pose and zero velocities through the tensor
+API) and drop it on the spot at rest, turned up to 10 degrees. Time is sim
+time, advanced in a physics callback. Parcels appear in the world state store
+only while live. Reconfiguring with different classes, sizes, mass, friction,
+colour, seed or pool size re-authors the slots and resets the world.
 
-A user `reset` of the world returns every parcel to the pool and restarts the
-timer and the random stream. An internal reset (another component spawning)
+A user `reset` of the world returns every parcel to the pool, redraws the
+slots and restarts the timer and the random stream. An internal reset (another component spawning)
 keeps live parcels where they were and the timer running, but zeroes their
 velocities. Reconfiguring the spawner returns its parcels to the pool and
 reuses the authored prims. Readings and commands:
