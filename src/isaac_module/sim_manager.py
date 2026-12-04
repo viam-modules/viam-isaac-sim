@@ -4250,9 +4250,16 @@ class SimManager:
             return None
         attrs = entry[0]
         root = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
-        link = attrs.get("chassis_link") or (
-            "base_link" if "swerve_modules" in attrs else None
-        )
+        if attrs.get("chassis_link"):
+            link = attrs["chassis_link"]
+        elif "swerve_modules" in attrs:
+            link = "base_link"
+        else:
+            # the chassis body the base drives (the root Xform does not move), as
+            # _create_base_isaac finds it for its markers: the asset's
+            # chassis_link, default "chassis" (the Jetbot's)
+            meta = KNOWN_ASSETS.get(str(attrs.get("asset") or ""), {})
+            link = meta.get("chassis_link", "chassis") if attrs.get("asset") else None
         return f"{root}/{link}" if link else root
 
     def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
