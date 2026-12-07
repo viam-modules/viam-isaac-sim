@@ -4612,7 +4612,8 @@ class SimManager:
         prim_path = f"/World/{prim_name}"
         key = (spec.size_m, spec.position, spec.orientation_wxyz)
         cached = self._scale_platforms.get(prim_name)
-        if cached is None or cached[0] != key:  # else unchanged since the last close
+        authored = cached is None or cached[0] != key  # else unchanged since the last close
+        if authored:
             self._author_scale_platform(spec, prim_path)
         paths = self._scale_filter_paths()
         if not paths:
@@ -4630,6 +4631,11 @@ class SimManager:
             state["view"] = None
         if state["view"] is None:
             self._build_scale_view(prim_name, prim_path, paths, state)
+        if authored and state["view"] is None:
+            # a new collider edited physics USD while playing: reset even when
+            # there is no view to build (the filter list is empty), or the
+            # tensor views go stale
+            self._reset_world()
         self._scale_platforms[prim_name] = (key, state["view"], state["paths"])
         return self._attach_scale(name, spec, prim_name, prim_path, key, state)
 
@@ -4642,6 +4648,18 @@ class SimManager:
             if not prop.get("fixed")
         ]
 
+    def _make_scale_view(self, prim_name: str, prim_path: str, paths: list[str]) -> Any:
+        """Sim thread. A contact view over `paths`, not yet initialized (None
+        when there are no props to weigh). Needs no physics view, so it is safe
+        to build before a reset."""
+        if not paths:
+            return None
+        return self._isaac.RigidContactView(
+            prim_paths_expr=[prim_path],
+            filter_paths_expr=[paths],
+            name=f"{prim_name}_contacts",
+        )
+
     def _build_scale_view(
         self, prim_name: str, prim_path: str, paths: list[str], state: dict[str, Any]
     ) -> None:
@@ -4649,14 +4667,10 @@ class SimManager:
         it; a new collider or filter list invalidates the live physics view,
         so this resets the world (an internal reset) first."""
         state["paths"] = paths
-        if not paths:
+        view = self._make_scale_view(prim_name, prim_path, paths)
+        if view is None:
             state["view"] = None
             return
-        view = self._isaac.RigidContactView(
-            prim_paths_expr=[prim_path],
-            filter_paths_expr=[paths],
-            name=f"{prim_name}_contacts",
-        )
         self._reset_world()
         view.initialize()
         state["view"] = view
@@ -4695,20 +4709,30 @@ class SimManager:
             # verified Isaac result, +0.03 kg, was obtained with abs).
             return abs(float(np.dot(total, up))) / GRAVITY
 
-        def reinitialize(user: bool) -> None:
-            # world.reset() leaves the view stale. A user reset also picks up
-            # props added or removed since the filter list was built.
+        pending: dict[str, Any] = {}
+
+        def prepare(user: bool) -> None:
+            # before_world_reset: a user reset picks up props added or removed
+            # since the filter list was built. Build the new view now; the
+            # reset that follows covers it, and reinitialize() initializes it.
             paths = self._scale_filter_paths()
             if user and paths != state["paths"]:
-                self._build_scale_view(prim_name, prim_path, paths, state)
+                pending["paths"] = paths
+                pending["view"] = self._make_scale_view(prim_name, prim_path, paths)
+
+        def reinitialize(user: bool) -> None:
+            # on_world_reset: world.reset() leaves the view stale
+            if "paths" in pending:
+                state["paths"] = pending.pop("paths")
+                state["view"] = pending.pop("view")
                 self._scale_platforms[prim_name] = (key, state["view"], state["paths"])
-            elif state["view"] is not None:
+            if state["view"] is not None:
                 state["view"].initialize()
 
         def detach() -> None:
             self.run(lambda: self.world.remove_physics_callback(callback))
 
-        handle = ScaleHandle(name, spec, load, reinitialize, detach)
+        handle = ScaleHandle(name, spec, load, reinitialize, detach, prepare)
         self.world.add_physics_callback(callback, handle.on_step)
         return handle
 

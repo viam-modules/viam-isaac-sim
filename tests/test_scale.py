@@ -346,12 +346,17 @@ def test_reset_hook_gets_user_flag():
 
 
 class FakeView:
-    def __init__(self, fail_init=False):
+    def __init__(self, fail_init=False, world=None):
         self.inits = 0
         self.fail_init = fail_init
+        self.world = world
+        self.created_at = world.resets if world else 0
+        self.init_after_reset = []  # per initialize(): had the world reset since creation?
 
     def initialize(self):
         self.inits += 1
+        if self.world is not None:
+            self.init_after_reset.append(self.world.resets > self.created_at)
         if self.fail_init:
             raise RuntimeError("stale")
 
@@ -366,6 +371,7 @@ class FakeWorld:
 
     def __init__(self):
         self.callbacks = {}
+        self.resets = 0
 
     def add_physics_callback(self, name, fn):
         if name in self.callbacks:
@@ -379,7 +385,7 @@ class FakeWorld:
         return DT
 
     def reset(self):
-        pass
+        self.resets += 1
 
 
 @pytest.fixture
@@ -394,7 +400,7 @@ def isaac(manager, monkeypatch):
     )
 
     def new_view(**kw):
-        views.append(FakeView())
+        views.append(FakeView(world=manager.world))
         return views[-1]
 
     manager._isaac = SimpleNamespace(RigidContactView=new_view)
@@ -405,14 +411,31 @@ def isaac(manager, monkeypatch):
 def test_reconfigure_replaces_the_physics_callback(isaac):
     first = isaac.create_scale("scale", ATTRS)
     assert list(isaac.world.callbacks) == ["scale:scale"]
-    second = isaac.create_scale("scale", dict(ATTRS, size_m=[0.35, 0.35, 0.45]))
+    second = isaac.create_scale("scale", dict(ATTRS, size_m=[0.4, 0.35, 0.45]))
     assert second is not first
     assert list(isaac.world.callbacks) == ["scale:scale"]
     assert isaac.world.callbacks["scale:scale"] == second.on_step
-    assert len(isaac.authored) == 1  # the platform prim was reused
+    assert len(isaac.authored) == 2  # a new size re-authors the platform prim
     for _ in range(120):
         second.on_step(DT)
     assert second.readings()["weight_kg"] == pytest.approx(0.03, abs=1e-3)
+
+
+def test_reconfigure_with_the_same_shape_reuses_the_platform_and_zeroes_the_tare(isaac):
+    first = isaac.create_scale("scale", ATTRS)
+    for _ in range(120):
+        first.on_step(DT)
+    first.tare()
+    second = isaac.create_scale("scale", ATTRS)
+    assert len(isaac.authored) == 1  # the platform prim was reused
+    assert second.tare_kg == 0.0
+
+
+def test_authoring_the_platform_resets_even_with_no_props_to_weigh(isaac):
+    isaac._prop_specs = {}
+    isaac.create_scale("scale", ATTRS)
+    assert len(isaac.authored) == 1 and isaac.views == []
+    assert isaac.world.resets == 1  # collider added while playing: views rebuilt
 
 
 def test_close_then_readd_initializes_the_cached_view(isaac):
@@ -437,10 +460,16 @@ def test_user_reset_rebuilds_the_filter_list(isaac):
     handle = isaac.create_scale("scale", ATTRS)
     isaac._handles["scale"] = ({}, handle)
     isaac._prop_specs["parcel"] = {"name": "parcel", "type": "cube"}
+    resets = isaac.world.resets
     isaac._reset_world()  # internal: re-initialize only
     assert len(isaac.views) == 1
     isaac._reset_world(user=True)
     assert len(isaac.views) == 2
+    assert isaac.world.resets == resets + 2
+    # the new view is initialized after a world reset that followed its
+    # creation (a nested, skipped reset would leave it on a stale physics view)
+    assert isaac.views[1].init_after_reset == [True]
+    assert isaac.views[0].inits == 2  # create + the internal reset; not the user reset
 
 
 def test_platform_pose_is_kept_and_refused(manager):

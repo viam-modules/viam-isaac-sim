@@ -695,7 +695,9 @@ steps without a contact reading rather than the last weight.
 The platform is a kinematic box, so adding a scale (or changing its size or
 frame) re-authors it and resets the world, which puts every prop back at its
 spawn pose. A `color` change applies on the next restart of viam-server, not on
-reconfigure. The prim stays in the stage after the scale is removed. The
+reconfigure. A reconfigure creates a new scale, so it zeroes the tare. The prim
+stays in the stage after the scale is removed: it still collides with props but
+is no longer in the motion planner's world. The
 platform can't be moved with `set_prop_pose` or `park_props` (they refuse it);
 change the scale's frame instead.
 

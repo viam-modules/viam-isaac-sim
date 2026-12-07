@@ -133,7 +133,8 @@ class ScaleHandle:
     on the platform right now (None: no reading this step; it may also raise,
     e.g. on a stale physics view). `reinitialize(user)` rebuilds the physics
     view after a world reset (user: the world `reset` DoCommand, not an
-    internal reset); `detach` removes the physics callback."""
+    internal reset); `prepare(user)` runs before the reset (a user reset builds
+    its new view there); `detach` removes the physics callback."""
 
     def __init__(
         self,
@@ -142,11 +143,13 @@ class ScaleHandle:
         load: Callable[[], Optional[float]],
         reinitialize: Optional[Callable[[bool], None]] = None,
         detach: Optional[Callable[[], None]] = None,
+        prepare: Optional[Callable[[bool], None]] = None,
     ) -> None:
         self.name = name
         self.spec = spec
         self._load = load
         self._reinitialize = reinitialize
+        self._prepare = prepare
         self._detach = detach
         self._filter = ScaleFilter()
         self._lock = threading.Lock()
@@ -177,6 +180,10 @@ class ScaleHandle:
             self._filter.step(load, dt)
 
     _last_error: Optional[BaseException] = None
+
+    def before_world_reset(self, user: bool = False) -> None:
+        if self._prepare is not None:
+            self._prepare(user)
 
     def on_world_reset(self, user: bool = False) -> None:
         """Any world.reset() (the user's or an internal one) restarts the
