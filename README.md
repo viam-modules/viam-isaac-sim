@@ -436,7 +436,11 @@ turn its grasps 90 degrees about the tool's z axis.
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
 `IsHolding` reports whether a closed grip command is active; `Open`, `Stop`, and
-non-closed input commands clear that state. Set `sensorless: true` for the Lite6
+non-closed input commands clear that state; it does not depend on contact
+forces. If the physics backend fails a contact-force read, the simulator logs a
+warning once, keeps the last known forces, reports the failure as
+`contact_forces_error` in the `IsHoldingSomething` meta, and `firm_grasp` stays
+false until reads succeed again. Set `sensorless: true` for the Lite6
 to match the production gripper. The module logs a warning when a
 `lite6_gripper` is configured without it.
 
