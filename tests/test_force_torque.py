@@ -717,9 +717,16 @@ def _fake_stage(prims, poses, ee_pose, joint_names=("wrist_3_joint",)):
     for prim in prims:
         prim.stage = stage
     root = SimpleNamespace(GetStage=lambda: stage, stage=stage)
+    xform_kwargs = []
+
+    def xform(path, **kwargs):
+        xform_kwargs.append(kwargs)
+        return SimpleNamespace(get_world_pose=lambda: poses[path])
+
     isaac = SimpleNamespace(
         get_prim_at_path=lambda path: root,
-        SingleXFormPrim=lambda path: SimpleNamespace(get_world_pose=lambda: poses[path]),
+        SingleXFormPrim=xform,
+        xform_kwargs=xform_kwargs,
     )
     arm = SimpleNamespace(
         _sim=SimpleNamespace(_isaac=isaac),
@@ -782,6 +789,20 @@ def test_usd_joint_frame_defaults_to_the_gripper_mount(fake_pxr):
     assert ft.usd_joint_frame(arm, None, PATHS).link == WRIST
     with pytest.raises(ValueError, match="not found"):
         ft.usd_joint_frame(arm, "nope", paths)
+
+
+def test_joint_body_pose_read_does_not_reset_xform_properties(fake_pxr):
+    # the default rewrites xform ops on a physics body while playing, which
+    # invalidates PhysX tensor views (see PR #74)
+    wrist = _Prim(
+        "/World/arm/wrist_3_joint", {fake_pxr.Joint}, body0="/World/arm/wrist_2_link", body1=WRIST
+    )
+    poses = {WRIST: ((0, 0, 1.0), (1, 0, 0, 0))}
+    arm = _fake_stage([wrist], poses, ((0, 0, 1.0), (1, 0, 0, 0)))
+    ft.usd_joint_frame(arm, "wrist_3_joint", PATHS)
+    kwargs = arm._sim._isaac.xform_kwargs
+    assert kwargs
+    assert all(k == {"reset_xform_properties": False} for k in kwargs)
 
 
 def _mount_world(fake_pxr, mounts):

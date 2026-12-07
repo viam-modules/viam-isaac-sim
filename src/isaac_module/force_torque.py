@@ -461,7 +461,11 @@ def usd_joint_frame(
         *(float(v) for v in quat.GetImaginary()),
     )
     local_position = tuple(float(v) for v in usd_joint.GetLocalPos1Attr().Get())
-    body_position, body_rotation = sim._isaac.SingleXFormPrim(body_path).get_world_pose()
+    # reset_xform_properties=False: the default rewrites xform ops, which
+    # invalidates PhysX tensor views on a physics body while playing.
+    body_position, body_rotation = sim._isaac.SingleXFormPrim(
+        body_path, reset_xform_properties=False
+    ).get_world_pose()
     body_rotation = tuple(float(v) for v in body_rotation)
     joint_position = _add(
         tuple(float(v) for v in body_position),
