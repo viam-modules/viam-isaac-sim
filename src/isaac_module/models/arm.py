@@ -314,6 +314,9 @@ def _mount_dependency(config: ComponentConfig, attrs: Mapping[str, Any]) -> str 
             )
         ):
             raise ValueError(f"{name}: {key} must be three finite numbers")
+    # The frame parent is taken to be the mount robot (the arm that owns
+    # mount_prim); a parent that is some other component, or the end of a
+    # different chain, is not detected and the dependency would be wrong.
     # a remote part's component is "remote:name"; the mount robot is the last part
     parent = config.frame.parent.rsplit(":", 1)[-1] if config.HasField("frame") else ""
     if parent and parent != "world":

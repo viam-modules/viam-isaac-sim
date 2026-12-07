@@ -84,6 +84,7 @@ def env(monkeypatch):
     stage = Usd.Stage.CreateInMemory()
     for path in (RAIL, f"{RAIL}/base_link", CARRIAGE):
         UsdGeom.Xform.Define(stage, path)
+    UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath(CARRIAGE))
     art = _Art(stage)
     calls = []
 
@@ -330,6 +331,58 @@ def _joint_stage():
     for path in ("/a", "/a/base", "/a/inertia", "/a/l1", "/a/l2", "/a/world"):
         UsdGeom.Xform.Define(stage, path)
     return stage
+
+
+def test_mount_prim_must_be_a_rigid_body(env):
+    UsdGeom.Xform.Define(env.stage, f"{RAIL}/bracket")
+    with pytest.raises(ValueError, match="not a rigid body"):
+        _mount(env, mount_prim=f"{RAIL}/bracket")
+    assert env.calls == []
+
+
+def test_mount_refuses_a_prim_path_that_is_not_ours(env):
+    UsdGeom.Xform.Define(env.stage, f"{RAIL}/ur")  # a user's link
+    with pytest.raises(ValueError, match="already exists in the stage"):
+        _mount(env)
+    assert env.stage.GetPrimAtPath(f"{RAIL}/ur").IsValid()  # not removed
+    assert env.calls == []
+
+
+def test_joint_names_missing_from_the_asset_fail_before_joint_and_reset(env):
+    with pytest.raises(ValueError, match=r"\['nope'\] not found under"):
+        _mount(env, joint_names=["shoulder_pan_joint", "nope"])
+    assert not env.stage.GetPrimAtPath(f"{RAIL}/ur").IsValid()
+    assert "reset" not in env.calls
+
+
+def test_late_handle_failure_removes_prim_and_leaves_registries_clean(env):
+    def boom(*args, **kwargs):
+        raise RuntimeError("handle failed")
+
+    env.manager._mounted_arm_handle = boom
+    with pytest.raises(RuntimeError, match="handle failed"):
+        _mount(env)
+    assert not env.stage.GetPrimAtPath(f"{RAIL}/ur").IsValid()
+    assert f"{RAIL}/ur" not in env.manager._arm_articulations
+    assert f"{RAIL}/ur" not in env.manager._arm_usd_owners
+    assert env.calls.count("reset") == 2  # the mount's, then the undo's
+    view = env.art._articulation_view
+    assert view._is_initialized is False
+
+
+def test_remount_warns_when_mount_attributes_differ(env, monkeypatch):
+    from isaac_module import sim_manager
+
+    _mount(env)
+    env.manager.remove_arm("ur")
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    _mount(env, mount_position=[0.0, 0.5, 0.0])
+    assert len(warnings) == 1 and "mount_position" in warnings[0][-1]
+    warnings.clear()
+    env.manager.remove_arm("ur")
+    _mount(env)  # same attributes as the first mount: silent
+    assert warnings == []
 
 
 def test_world_anchors_include_empty_body1_and_world_named_bodies():

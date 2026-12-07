@@ -3381,14 +3381,38 @@ class SimManager:
                 "mounting an arm on a viam-labs:isaac-sim:base isn't supported yet"
             )
         self._require_prim(mount_prim)
+        if not self._isaac.get_prim_at_path(mount_prim).HasAPI(UsdPhysics.RigidBodyAPI):
+            raise ValueError(
+                f"arm {name!r}: mount_prim {mount_prim} is not a rigid body (it has "
+                "no UsdPhysics.RigidBodyAPI), so a fixed joint cannot attach the arm "
+                "to it; name the link prim itself, such as the carriage link"
+            )
         art = self._arm_articulations[robot_path]
         prim_path = f"{robot_path}/{_prim_name(name)}"
 
+        local_position = to_vec3(attrs.get("mount_position"))
+        r, p, y = to_vec3(attrs.get("mount_orientation_rpy_deg"))
+        # the same yaw spawn applies to a known asset's root prim, so the asset's
+        # base frame (the one its kinematics are served in) is the mount frame
+        local_quat = _arm_base_orientation(
+            quat_from_euler_deg(r, p, y), float(meta.get("base_yaw_offset_deg", 0.0))
+        )
+
         if prim_path in self._arm_articulations:
             # the arm was closed and is back: its prims are already mounted
+            self._warn_if_mount_differs(
+                name, mount_prim, prim_path, local_position, local_quat
+            )
             handle = self._mounted_arm_handle(name, attrs, meta, art, prim_path)
             self._arm_usd_owners[prim_path] = name
             return handle
+
+        existing = self._isaac.get_prim_at_path(prim_path)
+        if existing is not None and existing.IsValid():
+            raise ValueError(
+                f"arm {name!r}: {prim_path} already exists in the stage and is not an "
+                "arm this module mounted; rename the arm so it does not replace that prim"
+            )
 
         stale = self._stale_mount_joint(UsdPhysics, mount_prim, prim_path)
         if stale:
@@ -3438,6 +3462,17 @@ class SimManager:
                     "be unique per articulation, so mount an asset whose joints are "
                     "named differently"
                 )
+            if joint_order:
+                absent = [
+                    n for n in joint_order
+                    if n not in _asset_dof_joint_names(Usd, UsdPhysics, asset_prim)
+                ]
+                if absent:
+                    raise ValueError(
+                        f"arm {name!r}: joint_names {absent} not found under "
+                        f"{prim_path} (the asset's movable joints are "
+                        f"{_asset_dof_joint_names(Usd, UsdPhysics, asset_prim)})"
+                    )
             removed = _remove_articulation_roots(Usd, UsdPhysics, PhysxSchema, asset_prim)
             LOGGER.info("arm %r removed nested articulation roots: %s", name, removed)
 
@@ -3462,36 +3497,87 @@ class SimManager:
                 stage.RemovePrim(prim_path)
             raise
 
-        local_position = to_vec3(attrs.get("mount_position"))
-        r, p, y = to_vec3(attrs.get("mount_orientation_rpy_deg"))
-        # the same yaw spawn applies to a known asset's root prim, so the asset's
-        # base frame (the one its kinematics are served in) is the mount frame
-        local_quat = _arm_base_orientation(
-            quat_from_euler_deg(r, p, y), float(meta.get("base_yaw_offset_deg", 0.0))
-        )
-        fixed_joint = UsdPhysics.FixedJoint.Define(
-            asset_prim.GetStage(), f"{prim_path}/MountFixedJoint"
-        )
-        fixed_joint.CreateBody0Rel().SetTargets([Sdf.Path(mount_prim)])
-        fixed_joint.CreateBody1Rel().SetTargets([Sdf.Path(root_link)])
-        fixed_joint.CreateLocalPos0Attr(Gf.Vec3f(*local_position))
-        fixed_joint.CreateLocalRot0Attr(
-            Gf.Quatf(local_quat[0], Gf.Vec3f(*local_quat[1:]))
-        )
-        fixed_joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
-        fixed_joint.CreateLocalRot1Attr(Gf.Quatf(1.0, Gf.Vec3f(0.0, 0.0, 0.0)))
+        try:
+            fixed_joint = UsdPhysics.FixedJoint.Define(
+                stage, f"{prim_path}/MountFixedJoint"
+            )
+            fixed_joint.CreateBody0Rel().SetTargets([Sdf.Path(mount_prim)])
+            fixed_joint.CreateBody1Rel().SetTargets([Sdf.Path(root_link)])
+            fixed_joint.CreateLocalPos0Attr(Gf.Vec3f(*local_position))
+            fixed_joint.CreateLocalRot0Attr(
+                Gf.Quatf(local_quat[0], Gf.Vec3f(*local_quat[1:]))
+            )
+            fixed_joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
+            fixed_joint.CreateLocalRot1Attr(Gf.Quatf(1.0, Gf.Vec3f(0.0, 0.0, 0.0)))
 
-        # The mount robot's view was built before these DOFs existed; Isaac's
-        # reset reuses its cached defaults unless the view is invalidated.
+            # The mount robot's view was built before these DOFs existed; Isaac's
+            # reset reuses its cached defaults unless the view is invalidated.
+            self._invalidate_articulation_view(art)
+            self._reset_world()
+            handle = self._mounted_arm_handle(
+                name, attrs, meta, art, prim_path, root_link
+            )
+        except BaseException:
+            # undo the mount (the joint lives under prim_path) so a corrected
+            # config can retry; the registries are written only on success
+            stage.RemovePrim(prim_path)
+            self._invalidate_articulation_view(art)
+            try:
+                self._reset_world()
+            except Exception:  # keep the original error
+                LOGGER.warning(
+                    "arm %r: world reset after undoing the mount also failed", name
+                )
+            raise
+        self._arm_articulations[prim_path] = art
+        self._arm_usd_owners[prim_path] = name
+        return handle
+
+    @staticmethod
+    def _invalidate_articulation_view(art: Any) -> None:
         view = art._articulation_view
         view._is_initialized = False
         view._physics_view = None
         view._default_joints_state = None
-        self._reset_world()
-        self._arm_articulations[prim_path] = art
-        self._arm_usd_owners[prim_path] = name
-        handle = self._mounted_arm_handle(name, attrs, meta, art, prim_path, root_link)
-        return handle
+
+    def _warn_if_mount_differs(
+        self,
+        name: str,
+        mount_prim: str,
+        prim_path: str,
+        local_position: Sequence[float],
+        local_quat: Sequence[float],
+    ) -> None:
+        """A closed arm that comes back keeps its authored MountFixedJoint; warn
+        when the attributes now ask for a different mount."""
+        joint = self._isaac.get_prim_at_path(f"{prim_path}/MountFixedJoint")
+        if joint is None or not joint.IsValid():
+            return
+        rel = joint.GetRelationship("physics:body0")
+        target = [str(t) for t in rel.GetTargets()] if rel else []
+        pos = joint.GetAttribute("physics:localPos0").Get()
+        rot = joint.GetAttribute("physics:localRot0").Get()
+        differs = []
+        if target != [mount_prim]:
+            differs.append(f"mount_prim {target[0] if target else None} (now {mount_prim})")
+        if pos is not None and any(
+            abs(float(a) - float(b)) > 1e-6 for a, b in zip(pos, local_position)
+        ):
+            differs.append(f"mount_position {list(pos)} (now {list(local_position)})")
+        if rot is not None:
+            authored = (rot.GetReal(), *rot.GetImaginary())
+            wanted = tuple(local_quat)
+            dot = sum(float(a) * float(b) for a, b in zip(authored, wanted))
+            if abs(dot) < 1.0 - 1e-6:
+                differs.append("mount_orientation_rpy_deg")
+        if differs:
+            LOGGER.warning(
+                "arm %r came back with different mount attributes than the joint "
+                "it was first mounted with (%s); the existing mount is kept until "
+                "the module restarts",
+                name,
+                ", ".join(differs),
+            )
 
     def _stale_mount_joint(
         self, usd_physics: Any, mount_prim: str, prim_path: str

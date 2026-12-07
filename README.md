@@ -434,9 +434,17 @@ axes, so the frame is not simply `mount_position` and the warning is a prompt to
 check, not always an error. `position`, `orientation` and `prim_path` are not used.
 Each joint name of the mounted asset (and of a gripper on it) must be new to the
 mount robot's articulation, so one rail takes one UR5e, not two; a duplicate is
-rejected with an error. A wheeled base (`viam-labs:isaac-sim:base`) can't be a mount
+rejected with an error. `mount_prim` must be a rigid link (a prim with `UsdPhysics.RigidBodyAPI`), and the
+asset's prim path under the mount robot must not already exist. If an arm is
+closed and comes back, its authored mount is reused; the module warns when
+`mount_prim`, `mount_position` or `mount_orientation_rpy_deg` now differ, and the
+new values take effect after a module restart. If the mount fails after the asset
+is referenced (a bad `joint_names`, or the handle cannot be built), the module
+removes the asset prim, its mount joint and its registrations again. A
+differential or skid-steer base (`viam-labs:isaac-sim:base` with `wheel_joints`) can't be a mount
 robot yet: in Isaac the mounted arm's joints disturbed the base's spawn pose and
-wheel drive, so the module rejects it with an error.
+wheel drive, so the module rejects it with an error. Mounting on a swerve or
+planar-joint base (`swerve_modules`, `planar_joints`) is untested and not refused.
 
 ```json
 [
