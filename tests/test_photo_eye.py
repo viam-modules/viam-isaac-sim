@@ -328,6 +328,48 @@ def test_user_reset_vs_internal_reset_through_manager(monkeypatch):
     assert h.readings()["count"] == 0
 
 
+def test_reset_bumps_epoch_so_a_plain_range_sensor_recomputes_links(monkeypatch):
+    m, _ = isaac_manager(monkeypatch, [])
+    m.world.reset = lambda: None
+    before = m._reset_epoch
+    m._reset_world()
+    assert m._reset_epoch == before + 1
+    m._reset_world(user=True)
+    assert m._reset_epoch == before + 2
+
+
+def test_steps_during_a_reset_cannot_produce_edges(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+
+    def reset():
+        # world.reset() warm-up steps: a body sits in the beam at its default pose
+        query.hits = [hit(0.2)]
+        m.world.step()
+
+    m.world.reset = reset
+    m._reset_world()
+    assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 0}
+    assert query.calls == []
+    m.world.step()  # after the reset the eye samples again
+    assert h.readings()["count"] == 1
+
+
+def test_resetting_flag_clears_when_the_reset_body_raises(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+
+    def reset():
+        raise RuntimeError("boom")
+
+    m.world.reset = reset
+    with pytest.raises(RuntimeError):
+        m._reset_world()
+    query.hits = [hit(0.2)]
+    m.world.step()
+    assert h.readings()["count"] == 1
+
+
 def test_world_framed_eye_reads_no_prim_per_step(monkeypatch):
     m, query = isaac_manager(monkeypatch, [])
     attrs = IsaacPhotoEye.beam_attrs(config(), m)

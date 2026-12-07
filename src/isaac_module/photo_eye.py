@@ -136,6 +136,7 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
         self.state = BeamState(spec.range_m)
         self.callback_name = f"photo_eye_{name}"
         self._closed = False
+        self._resetting = False  # between before_world_reset and on_world_reset
         self._failures = 0
         self._last_error = ""
         # A world-framed eye has a fixed origin and direction: no prim is read.
@@ -163,13 +164,21 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
             )
         return self.state.readings()
 
+    def before_world_reset(self, user: bool = False) -> None:
+        self._resetting = True
+
     def on_world_reset(self, user: bool = False) -> None:
+        self._resetting = False
         self._links = None  # the cached own-link set is stale after a reset
         super().on_world_reset(user)
 
     def on_physics_step(self, _dt: float = 0.0) -> None:
         """Every physics step, on the sim thread: one ray, one edge check."""
         if self._closed:  # a stale subscription Isaac re-added on play
+            return
+        if self._resetting:
+            # world.reset() steps physics with bodies at their default poses; a
+            # sample there would read as a blocked/clear edge
             return
         try:
             hit = self._make_cast()((1.0, 0.0, 0.0))

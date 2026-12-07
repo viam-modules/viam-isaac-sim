@@ -5,7 +5,8 @@ readings as the MuJoCo module's range_sensor.
 Attributes:
   world (string, required)       - name of the viam-labs:isaac-sim:world component
   frame                          - mount, as in the MuJoCo module: frame.parent is
-                                   a base (or the component owning parent_prim),
+                                   a base (or the component owning parent_prim), or
+                                   the world (then parent_prim defaults to /World),
                                    translation in mm, orientation in the parent's
                                    Viam axes (+Y forward for a base); the sensor's
                                    +X is the cone axis. parent_prim defaults to
@@ -19,6 +20,8 @@ Attributes:
   local_position ([x,y,z] m)     - overrides the frame: origin in the prim's frame
   local_orientation_rpy_deg      - overrides the frame: [roll, pitch, yaw] of the
                                    sensor in the prim's frame
+  local_orientation_wxyz         - same as a [w, x, y, z] quaternion (wins over
+                                   local_orientation_rpy_deg)
   cone_deg (float, default 20)   - full cone angle, 0 <= cone < 180; 0 = one ray
   rings (int, default 2), rays_per_ring (int, default 8)
   range_min_m (0.02, >= 0), range_max_m (4)
@@ -29,6 +32,7 @@ live on reconfigure.
 """
 
 import asyncio
+import math
 from typing import Any, ClassVar, Mapping, Optional, Sequence, Tuple
 
 from typing_extensions import Self
@@ -47,6 +51,7 @@ from .utils import (
     apply_range_sensor_frame_to_attrs,
     frame_parent,
     get_attrs,
+    has_world_frame,
     validate_sim_component,
 )
 
@@ -72,8 +77,17 @@ class IsaacRangeSensor(Sensor, EasyResource):
     ) -> Tuple[Sequence[str], Sequence[str]]:
         attrs = get_attrs(config)
         parent = frame_parent(config)
-        if parent is not None and not attrs.get("parent_prim"):
-            attrs["parent_prim"] = "/pending"  # resolved from the base at reconfigure
+        if (parent is not None or has_world_frame(config)) and not attrs.get("parent_prim"):
+            attrs["parent_prim"] = "/pending"  # resolved from the frame at reconfigure
+        offset = attrs.get("parent_prim_rpy_deg")
+        if offset is not None:
+            try:
+                rpy = [float(v) for v in offset]
+                ok = len(rpy) == 3 and all(math.isfinite(v) for v in rpy)
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                raise ValueError(f"{config.name}: parent_prim_rpy_deg must be 3 finite numbers")
         try:
             RangeSpec.from_attrs(attrs)
         except ValueError as e:

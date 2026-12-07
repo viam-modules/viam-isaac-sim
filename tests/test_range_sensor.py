@@ -257,21 +257,69 @@ def test_parent_prim_rpy_override_and_non_base_parent():
     assert attrs["local_position"] == pytest.approx([0.01, 0.02, 0.03])
 
 
-def test_world_frame_is_ignored():
+def test_world_frame_is_the_world_pose():
+    cfg = frame_config(parent="world", translation=(1000, 2000, 300), quat=None)
+    attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
+    assert attrs["parent_prim"] == "/World"
+    assert attrs["local_position"] == pytest.approx([1.0, 2.0, 0.3])  # no base rotation
+    assert attrs["local_orientation_wxyz"] == pytest.approx([1, 0, 0, 0])
+    IsaacRangeSensor.validate_config(cfg)  # no parent_prim needed
     attrs = apply_range_sensor_frame_to_attrs(
-        frame_config(parent="world"), {"world": "w", "parent_prim": "/World/a"}, lookup
+        cfg, {"world": "w", "parent_prim": "/World/a", "local_position": [0, 0, 1]}, lookup
     )
-    assert "local_position" not in attrs
+    assert attrs["parent_prim"] == "/World/a"
+    assert attrs["local_position"] == [0, 0, 1]
+
+
+def test_world_frame_with_explicit_parent_prim_is_ignored(monkeypatch):
+    from isaac_module.models import utils
+
+    warnings = []
+    monkeypatch.setattr(utils.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    cfg = frame_config(parent="world", translation=(1000, 2000, 300), quat=None)
+    attrs = apply_range_sensor_frame_to_attrs(
+        cfg, {"world": "w", "parent_prim": "/World/a"}, lookup
+    )
+    assert attrs["parent_prim"] == "/World/a"
+    assert "local_position" not in attrs  # the world pose is not an offset in /World/a
+    assert "local_orientation_wxyz" not in attrs
+    assert len(warnings) == 1
+
+
+def test_base_without_a_moving_body_needs_chassis_link_or_parent_prim(manager):
+    manager._handles["rover"] = ({"prim_path": "/World/rover"}, MockBaseHandle("rover", {}))
+    with pytest.raises(ValueError, match="chassis_link"):
+        manager.base_mount_prim("rover")
+    with pytest.raises(ValueError, match="bumper-left.*chassis_link"):
+        IsaacRangeSensor.new(frame_config(), {})
+    attrs = apply_range_sensor_frame_to_attrs(
+        frame_config(), {"world": "w", "parent_prim": "/World/rover/body"}, manager.base_mount_prim
+    )
+    assert attrs["parent_prim"] == "/World/rover/body"
+    assert attrs["local_position"] == pytest.approx([0.155, 0.06, 0.08])  # still a base rotation
+    manager._handles["rover"] = (
+        {"prim_path": "/World/rover", "chassis_link": "body"},
+        MockBaseHandle("rover", {}),
+    )
+    assert manager.base_mount_prim("rover") == "/World/rover/body"
+    manager._handles["rover"] = ({"asset": "jetbot"}, MockBaseHandle("rover", {}))
+    assert manager.base_mount_prim("rover").endswith("/chassis")
+
+
+def test_bad_parent_prim_rpy_fails_validate():
+    with pytest.raises(ValueError, match="parent_prim_rpy_deg"):
+        IsaacRangeSensor.validate_config(frame_config(parent_prim_rpy_deg=[0, 0]))
+    with pytest.raises(ValueError, match="parent_prim_rpy_deg"):
+        IsaacRangeSensor.validate_config(frame_config(parent_prim_rpy_deg=["a", 0, 0]))
 
 
 def test_frame_parent_is_a_dependency():
     assert IsaacRangeSensor.validate_config(frame_config()) == (["w", "rover"], [])
-    assert IsaacRangeSensor.validate_config(frame_config(parent="world", parent_prim="/World/a")) == (
-        ["w"],
-        [],
-    )
+    assert IsaacRangeSensor.validate_config(frame_config(parent="world")) == (["w"], [])
     with pytest.raises(ValueError, match="parent_prim"):
-        IsaacRangeSensor.validate_config(frame_config(parent="world"))
+        IsaacRangeSensor.validate_config(
+            ComponentConfig(name="b", attributes=dict_to_struct({"world": "w"}))
+        )  # no frame, no parent_prim
 
 
 def test_reconfigure_resolves_base_prim(manager):
@@ -311,6 +359,12 @@ def test_own_link_paths_articulation_and_joints():
 def test_own_link_paths_no_articulation_is_mount_only():
     links = own_link_paths("/World/fixture/", None, lambda r: [], [], None)
     assert links == {"/World/fixture"}
+
+
+def test_own_link_paths_world_mount_owns_nothing():
+    bodies = {"/World": ["/World/bot/chassis"]}
+    assert own_link_paths("/World", None, lambda r: bodies[r], [], None) == frozenset()
+    assert own_link_paths("/World/", "/World", lambda r: bodies[r], [], None) == frozenset()
 
 
 # ---- IsaacRangeSensorHandle._read ----
@@ -411,3 +465,13 @@ def test_read_raises_when_not_playing():
     with pytest.raises(RuntimeError, match="bumper.*not playing"):
         h.readings()
     assert query.calls == []
+
+
+def test_world_mounted_sensor_reports_hits_under_world():
+    # the real link computation for a world mount: nothing is "own"
+    h, _, _ = make_handle(
+        lambda o, d: [hit(0.7, body="/World/box"), hit(1.5, collision="/World/wall/c")],
+        parent_prim="/World",
+    )
+    h._compute_links = lambda: own_link_paths("/World", None, lambda r: [], [], None)
+    assert h.readings() == {"distance": 0.7}
