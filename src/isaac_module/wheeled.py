@@ -16,8 +16,11 @@ import math
 from typing import Any, Mapping, Sequence
 
 import numpy as np
+from viam.logging import getLogger
 
 from .swerve import FORWARD_AXES, to_viam_xy
+
+LOGGER = getLogger("viam-isaac-sim")
 
 KINEMATICS = ("differential", "ackermann")
 PLANNING_GEOMETRIES = ("box", "mesh")
@@ -263,6 +266,15 @@ def track_from_joints(
     return track
 
 
+def sides_swapped(
+    left: Sequence[Sequence[float]], right: Sequence[Sequence[float]], forward_axis: str
+) -> bool:
+    """True when the mean left wheel is not on the vehicle's left (Viam +x is
+    right) given forward_axis."""
+    side = lambda joints: float(np.mean([to_viam_xy(p[:2], forward_axis)[0] for p in joints]))
+    return side(left) > side(right)
+
+
 def radius_from_points(
     points: Sequence[Sequence[float]], anchor: Sequence[float], axle: Sequence[float]
 ) -> float:
@@ -453,7 +465,15 @@ def stage_wheels(
         _, f1 = frames(j)
         points = _collision_points(link, link)
         radii.append(radius_from_points(points, f1[:3, 3], f1[:3, :3] @ axes[j.GetAxisAttr().Get()]) if len(points) else 0.0)
-    track = track_from_joints(
-        [positions[n] for n in left], [positions[n] for n in right], forward_axis
-    )
+    left_xy, right_xy = [positions[n] for n in left], [positions[n] for n in right]
+    if sides_swapped(left_xy, right_xy, forward_axis):
+        LOGGER.warning(
+            "wheeled base: the left wheels %s sit on the vehicle's right for "
+            "forward_axis %s; left and right are the vehicle's own sides, so "
+            "check left_wheels / right_wheels (the track is unaffected, but "
+            "differential steering turns the wrong way)",
+            list(left),
+            forward_axis,
+        )
+    track = track_from_joints(left_xy, right_xy, forward_axis)
     return track, agreed_radius(radii)

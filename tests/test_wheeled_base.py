@@ -529,6 +529,28 @@ def test_stage_wheels_read_track_and_radius():
         stage_wheels(stage.GetPrimAtPath("/r"), "/r/base_link", ["nope"], ["front_right_wheel_joint"], "+x")
 
 
+def test_stage_wheels_warns_when_the_declared_sides_are_swapped(monkeypatch):
+    pytest.importorskip("pxr")
+    from isaac_module import wheeled
+
+    stage = _jackal_stage()
+    root = stage.GetPrimAtPath("/r")
+    left = ["front_left_wheel_joint", "rear_left_wheel_joint"]
+    right = ["front_right_wheel_joint", "rear_right_wheel_joint"]
+    warnings = []
+    monkeypatch.setattr(wheeled.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    wheeled.stage_wheels(root, "/r/base_link", left, right, "+x")
+    assert warnings == []  # +x forward: the left wheels are at +y
+    track, _ = wheeled.stage_wheels(root, "/r/base_link", right, left, "+x")
+    assert len(warnings) == 1 and track == pytest.approx(0.38)
+    # the same wheels declared for a base whose forward is -x: left is -y there
+    warnings.clear()
+    wheeled.stage_wheels(root, "/r/base_link", left, right, "-x")
+    assert len(warnings) == 1
+    wheeled.stage_wheels(root, "/r/base_link", right, left, "-x")
+    assert len(warnings) == 1
+
+
 # --- closed-loop MoveStraight / Spin ---
 
 
