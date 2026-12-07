@@ -306,8 +306,10 @@ NVIDIA's integrated gripper variant and defaults to its gripper body.
 `uf850_g2` is a UFACTORY 850 with its Gripper G2, shipped with this module
 rather than the Isaac content server (`src/isaac_module/assets/uf850_g2`, with
 its source and license in `NOTICE.md`); it defaults to `link6`, the flange.
-`initial_joint_positions_deg` (known assets, in their joint order) spawns the
-arm at that pose instead of zero joints, and a world `reset` returns it there.
+`initial_joint_positions_deg` (known assets or arms with `joint_names`, in that
+joint order; revolute joints only, a prismatic joint such as a rail raises) spawns the arm at that pose instead of zero joints, and a world
+`reset` returns it there. An arm attached to another arm's articulation applies
+it to its own joints only, leaving the sibling's joints where they are.
 
 `usd_path` can also point at a `.urdf`: the module imports it with Isaac's
 URDF importer into a USD in its data directory (`VIAM_MODULE_DATA`), cached by
@@ -427,6 +429,12 @@ grip point 172 mm past the flange.
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "g2"}}
 ```
 
+`GetGeometries` serves the 2F-85 jaw box as 36 x 146 x 153 mm. With the
+default mounting its longest extent, across the jaws, runs along the gripper
+frame's y axis: the jaws open along y. A grasp planner that assumes they open
+along x closes them across the wrong side of a part, so configure it for y or
+turn its grasps 90 degrees about the tool's z axis.
+
 `suction` is a vacuum cup for picking parts from the top (a depalletizer, a
 conveyor pick, a gantry sorter). It mounts like the `robotiq_2f_85`: under the
 `parent_prim` link (default `<arm>/wrist_3_link`) at an optional
@@ -492,7 +500,11 @@ when it has a `mass` or `rigid_body: true`, and `kinematic: true` excludes it.
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
 `IsHolding` reports whether a closed grip command is active; `Open`, `Stop`, and
-non-closed input commands clear that state. Set `sensorless: true` for the Lite6
+non-closed input commands clear that state; it does not depend on contact
+forces. If the physics backend fails a contact-force read, the simulator logs a
+warning once, keeps the last known forces, reports the failure as
+`contact_forces_error` in the `IsHoldingSomething` meta, and `firm_grasp` stays
+false until reads succeed again. Set `sensorless: true` for the Lite6
 to match the production gripper. The module logs a warning when a
 `lite6_gripper` is configured without it.
 
