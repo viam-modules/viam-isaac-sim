@@ -188,14 +188,16 @@ def apply_range_sensor_frame_to_attrs(
     if parent is None:
         if not has_world_frame(config):
             return attrs
-        if attrs.get("parent_prim"):
+        explicit = str(attrs.get("parent_prim") or "").rstrip("/")
+        if explicit and explicit != WORLD_PRIM:
             # The frame is a world pose; an explicit parent_prim is some other
             # prim's frame, so the world pose can't be applied there.
             LOGGER.warning(
                 "%s: frame.parent is the world but parent_prim is set; the frame "
                 "is ignored (use local_position / local_orientation_* to place "
-                "the sensor on parent_prim)",
+                "the sensor on parent_prim)%s",
                 config.name,
+                "; parent_prim_rpy_deg is ignored too" if offset is not None else "",
             )
             return attrs
         attrs["parent_prim"] = WORLD_PRIM

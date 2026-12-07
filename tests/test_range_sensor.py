@@ -286,6 +286,19 @@ def test_world_frame_with_explicit_parent_prim_is_ignored(monkeypatch):
     assert len(warnings) == 1
 
 
+def test_world_frame_with_explicit_world_parent_prim_is_the_world_pose(monkeypatch):
+    from isaac_module.models import utils
+
+    warnings = []
+    monkeypatch.setattr(utils.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    cfg = frame_config(parent="world", translation=(1000, 2000, 300), quat=None)
+    for prim in ("/World", "/World/"):
+        attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w", "parent_prim": prim}, lookup)
+        assert attrs["parent_prim"] == "/World"
+        assert attrs["local_position"] == pytest.approx([1.0, 2.0, 0.3])
+    assert warnings == []
+
+
 def test_base_without_a_moving_body_needs_chassis_link_or_parent_prim(manager):
     manager._handles["rover"] = ({"prim_path": "/World/rover"}, MockBaseHandle("rover", {}))
     with pytest.raises(ValueError, match="chassis_link"):
