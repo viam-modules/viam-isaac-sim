@@ -877,6 +877,7 @@ def _author_arm_drive_gains(
         for i, name in enumerate(joint_names)
     }
     found: set[str] = set()
+    seen_other: set[str] = set()
     for prim in Usd.PrimRange(root_prim):
         name = prim.GetName()
         if name not in gains:
@@ -886,6 +887,7 @@ def _author_arm_drive_gains(
         elif prim.IsA(UsdPhysics.PrismaticJoint):
             kind, scale = "linear", 1.0
         else:
+            seen_other.add(name)
             continue
         found.add(name)
         kp, kd = gains[name]
@@ -898,9 +900,14 @@ def _author_arm_drive_gains(
             drive.CreateDampingAttr().Set(kd * scale)
     missing = [n for n in joint_names if n not in found]
     if missing:
-        raise ValueError(
-            f"drive gains: joints {missing} not found under {root_prim.GetPath()}"
-        )
+        wrong_type = [n for n in missing if n in seen_other]
+        absent = [n for n in missing if n not in seen_other]
+        parts = []
+        if wrong_type:
+            parts.append(f"joints {wrong_type} are not revolute/prismatic joints")
+        if absent:
+            parts.append(f"joints {absent} not found")
+        raise ValueError(f"drive gains: {'; '.join(parts)} under {root_prim.GetPath()}")
 
 
 def _set_dof_gains(
@@ -3343,7 +3350,19 @@ class SimManager:
             stiffness, damping = self._arm_drive_gains(attrs, meta, names)
         except ValueError as exc:
             raise ValueError(f"arm {name!r}: {exc}") from exc
-        if (stiffness, damping) == handle.drive_gains() or (stiffness, damping) == (None, None):
+        if (stiffness, damping) == (None, None):
+            nulled = [
+                key for key in ("drive_stiffness", "drive_damping")
+                if key in attrs and attrs[key] is None
+            ]
+            if nulled:
+                LOGGER.warning(
+                    "arm %r: %s set to null on reconfigure; the gains already in "
+                    "effect are kept (restart the module to restore the authored "
+                    "or default values)", name, " and ".join(nulled),
+                )
+            return
+        if (stiffness, damping) == handle.drive_gains():
             return
 
         def apply() -> None:

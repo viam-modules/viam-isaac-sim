@@ -300,8 +300,9 @@ joint drives: one positive number for every joint of this arm (damping may be
 torque gains for force drives and are scaled by joint inertia for acceleration
 drives; `dynamics_metadata` reports each joint's `drive_type` (`force` or
 `acceleration`). Both can be changed by reconfiguring the arm: the new values
-are written to USD and applied live (removing an attribute does not restore
-the authored value until the module restarts). They apply to this arm's joints only (arms can share an
+are written to USD and applied live (removing an attribute, or setting it to
+`null`, does not restore the authored value until the module restarts; a `null`
+on reconfigure logs a warning and keeps the gains in effect). They apply to this arm's joints only (arms can share an
 articulation), are written to USD so a world reset keeps them, and are
 reapplied to the live controller after every reset; `dynamics_metadata`
 reports the values in effect. **UR5e default changed:** `ur5e` now defaults to

@@ -185,6 +185,27 @@ def test_usd_authoring_rejects_missing_joint():
         _author_arm_drive_gains(stage.GetPrimAtPath("/World/r"), ["a", "nope"], [1.0, 1.0], None)
 
 
+def test_usd_authoring_names_a_non_drive_joint_as_wrong_type():
+    from pxr import UsdPhysics
+
+    stage = _stage()
+    UsdPhysics.FixedJoint.Define(stage, "/World/r/weld")
+    with pytest.raises(ValueError, match=r"\['weld'\] are not revolute/prismatic"):
+        _author_arm_drive_gains(stage.GetPrimAtPath("/World/r"), ["a", "weld"], [1.0, 1.0], None)
+
+
+def test_null_gain_on_reconfigure_warns_and_keeps_gains(monkeypatch):
+    art = _Art()
+    arm = _handle(art, UR, drive_stiffness=100.0)
+    manager = object.__new__(SimManager)
+    manager.mock = True
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    manager._update_arm_gains("a", {"asset": "ur5e", "drive_stiffness": None, "drive_damping": None}, arm)
+    assert len(warnings) == 1
+    assert arm.drive_gains()[0] == [100.0] * 6
+
+
 def test_only_the_ur5e_defaults_its_damping():
     assert KNOWN_ASSETS["ur5e"]["drive_damping"] == dict(zip(UR, [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]))
     assert "drive_stiffness" not in KNOWN_ASSETS["ur5e"]
