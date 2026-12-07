@@ -472,6 +472,30 @@ def test_user_reset_rebuilds_the_filter_list(isaac):
     assert isaac.views[0].inits == 2  # create + the internal reset; not the user reset
 
 
+def test_a_view_constructor_failure_in_prepare_leaves_the_old_view_in_place(isaac):
+    handle = isaac.create_scale("scale", ATTRS)
+    isaac._handles["scale"] = ({}, handle)
+    isaac._prop_specs["parcel"] = {"name": "parcel", "type": "cube"}
+    original = isaac._isaac.RigidContactView
+    broken = True
+
+    def flaky(**kw):
+        if broken:
+            raise RuntimeError("view build failed")
+        return original(**kw)
+
+    isaac._isaac.RigidContactView = flaky
+    isaac._reset_world(user=True)  # the failing hook is isolated; the reset runs
+    assert len(isaac.views) == 1  # nothing new was built
+    # the old view was re-initialized on its own, with no half-applied update
+    assert isaac.views[0].inits == 2
+    assert isaac._scale_platforms["scale"][1] is isaac.views[0]
+    broken = False
+    isaac._reset_world(user=True)  # the next user reset retries and succeeds
+    assert len(isaac.views) == 2
+    assert isaac._scale_platforms["scale"][1] is isaac.views[1]
+
+
 def test_platform_pose_is_kept_and_refused(manager):
     IsaacScale.new(config(ATTRS), {})
     spec = manager._prop_specs["scale"]

@@ -4717,8 +4717,10 @@ class SimManager:
             # reset that follows covers it, and reinitialize() initializes it.
             paths = self._scale_filter_paths()
             if user and paths != state["paths"]:
+                # build first: a constructor failure leaves `pending` untouched
+                view = self._make_scale_view(prim_name, prim_path, paths)
                 pending["paths"] = paths
-                pending["view"] = self._make_scale_view(prim_name, prim_path, paths)
+                pending["view"] = view
 
         def reinitialize(user: bool) -> None:
             # on_world_reset: world.reset() leaves the view stale
