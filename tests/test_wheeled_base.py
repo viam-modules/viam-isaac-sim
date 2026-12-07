@@ -754,6 +754,7 @@ def test_reset_world_calls_the_hooks_by_hand_until_the_shared_one_exists():
         _handles={"b": ({}, handle)},
         world=SimpleNamespace(reset=lambda: calls.append("reset")),
         _restore_shared_base_gains=lambda: None,
+        _reinitialize_contact_views=lambda: None,
     )
     SimManager._reset_world(sim)
     assert calls == ["before", "reset", "after"]
