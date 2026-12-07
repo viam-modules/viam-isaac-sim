@@ -481,7 +481,9 @@ accepts the part only if it is a movable prop declared in the world's `props`
 opens the gripper again and `Grab` returns `false`. `meta.held_prop` comes from
 the extension's gripped objects. If the extension or its schema cannot be
 imported, or the gripper cannot be created, the module logs a warning and uses
-the `"weld"` backend instead. The extension's hold breaks when a force limit is
+the `"weld"` backend instead. Creating the native gripper resets the world (the
+extension registers its SurfaceGripper prim when the simulation starts), so
+arms return to their default pose and held parts are released. The extension's hold breaks when a force limit is
 exceeded, and `IsHoldingSomething` then reports `false`.
 
 With `suction_backend: "weld"`, `Grab` looks for the free rigid prop that the

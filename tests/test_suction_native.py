@@ -52,6 +52,27 @@ class FakeView:
         return [list(self.gripped)]
 
 
+class DeferredView(FakeView):
+    """Like the extension: an action is applied on the next physics step, not
+    when it is issued."""
+
+    def __init__(self, path=""):
+        super().__init__(path)
+        self.queued: list[float] = []
+
+    def apply_gripper_action(self, values):
+        self.actions.append(values[0])
+        self.queued.append(values[0])
+
+    def step(self):
+        for value in self.queued:
+            if value > 0:
+                self.status = "Closing"
+            else:
+                self.status, self.gripped = "Open", []
+        self.queued = []
+
+
 class FakeWorld:
     def __init__(self):
         self.current_time = 0.0
@@ -292,3 +313,70 @@ def test_reconfigure_pushes_reach_and_force_limits(manager):
     assert props["max_grip_distance"] == [0.04]
     assert props["coaxial_force_limit"] == [7.0]
     assert props["shear_force_limit"] == [9.0]
+
+
+def test_an_open_not_yet_applied_is_not_a_hold_again(manager):
+    handle = _handle(manager, view=DeferredView())
+    _close_onto(handle)
+    assert handle.is_holding() is True
+    handle.open()  # the extension still reads Closed with the part until a step
+    assert handle._view.status == "Closed" and handle._view.gripped == ["/World/box"]
+    assert handle.is_holding() is False
+    assert handle.is_holding() is False  # a second read must not re-hold it
+    handle._view.step()
+    assert handle._view.status == "Open"
+    assert handle.is_holding() is False
+    assert handle._opening is None
+
+
+def test_an_open_that_never_lands_gives_up_after_the_sim_steps(manager):
+    handle = _handle(manager, view=DeferredView())
+    _close_onto(handle)
+    handle.open()
+    manager.world.current_time += 0.05  # stepped, but the extension still says Closed
+    assert handle.is_holding() is True
+
+
+def test_grab_again_after_a_force_limit_break_refreshes_a_stale_hold(manager):
+    handle = _handle(manager)
+    _close_onto(handle)
+    assert handle.is_holding() is True
+    # the extension breaks the hold on its own; nothing has read it since
+    handle._view.status, handle._view.gripped = "Open", []
+    handle._exec(handle._grab)
+    assert handle._view.actions[-1] == 1.0
+    assert handle._pending is not None
+    handle._view.status, handle._view.gripped = "Closed", ["/World/box"]
+    assert handle.is_holding() is True
+
+
+@pytest.mark.xfail(
+    reason="the extension applies Open on the next physics step, so the part is "
+    "still gripped when release_prop / on_world_reset return; whether a teleport "
+    "right after is safe is to be tested in Isaac",
+    strict=False,
+)
+def test_release_is_synchronous_before_a_teleport(manager):
+    handle = _handle(manager, view=DeferredView())
+    _close_onto(handle)
+    handle.release_prop("box")
+    assert handle._view.gripped == []  # released before release_prop returns
+
+
+def test_force_limits_are_runtime_keys():
+    assert {"coaxial_force_limit_n", "shear_force_limit_n"} <= SimManager._RUNTIME_KEYS
+
+
+def test_a_properties_failure_removes_the_authored_prims_and_falls_back(manager, monkeypatch):
+    class BadView(FakeView):
+        def set_surface_gripper_properties(self, **kwargs):
+            raise RuntimeError("properties rejected")
+
+    monkeypatch.setattr(
+        sim_manager, "_load_surface_gripper", lambda: ((lambda p: BadView(p)), _fake_schema())
+    )
+    handle = _create(manager)
+    assert type(handle) is IsaacSuctionGripperHandle
+    stage = manager._isaac.get_prim_at_path.return_value.GetStage.return_value
+    removed = {call.args[0] for call in stage.RemovePrim.call_args_list}
+    assert removed == {f"{PARENT}/cup_cup/SurfaceGripper", f"{PARENT}/cup_cup/AttachmentPoint"}

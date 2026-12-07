@@ -3070,6 +3070,8 @@ class SimManager:
             # a suction gripper's pick limits are re-read on reconfigure
             "reach_m",
             "max_payload_kg",
+            "coaxial_force_limit_n",
+            "shear_force_limit_n",
         }
     )
 
@@ -3585,15 +3587,17 @@ class SimManager:
             # (seen on Isaac 5.0) until a reset re-plays the stage.
             self._reset_world()
             view = _new_gripper_view(GripperView, gripper_path)
+            handle = IsaacNativeSuctionGripperHandle(
+                self, name, attrs, arm, parent_prim, cup_path, view
+            )
+            # the view only exists after the reset above, so its properties are
+            # pushed here; a failure still removes the authored prims
+            handle._push_properties()
         except Exception:
             for path in (gripper_path, joint_path):
                 if stage.GetPrimAtPath(path).IsValid():
                     stage.RemovePrim(path)
             raise
-        handle = IsaacNativeSuctionGripperHandle(
-            self, name, attrs, arm, parent_prim, cup_path, view
-        )
-        handle._push_properties()
         return handle
 
     def _create_joint_gripper_isaac(
@@ -6387,6 +6391,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         super().__init__(sim, name, attrs, arm, parent_prim, cup_path)
         self._view = view
         self._pending: tuple[float, float] | None = None  # (sim s, wall s) at Close
+        self._opening: tuple[float, float] | None = None  # (sim s, wall s) at Open
         self._checked: str | None = None  # the held prop whose payload was checked
 
     def update_pick_limits(self, attrs: dict[str, Any]) -> None:
@@ -6453,9 +6458,19 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         released here, so a refused part reads as nothing held."""
         status = self._status()
         if self._pending is not None and (
-            status != "Open" or self._command_consumed()
+            status != "Open" or self._command_consumed(self._pending)
         ):
             self._pending = None
+        if self._opening is not None:
+            if status == "Open" or self._command_consumed(self._opening):
+                self._opening = None
+            else:
+                # an Open is applied on the next physics step; until then the
+                # extension still reads Closed with the part, which is not a hold
+                self._held = None
+                self._checked = None
+                self._payload_unknown = False
+                return
         bodies = self._gripped_bodies() if status == "Closed" else []
         if not bodies:
             self._held = None
@@ -6481,11 +6496,12 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
             self._payload_unknown = limit is not None and mass is None
         self._held = prop
 
-    def _command_consumed(self) -> bool:
-        """True once the sim has stepped past a Close, or given up waiting: the
-        command is applied on a physics step, so right after it the status can
-        still read Open."""
-        sim_s, wall_s = self._pending
+    def _command_consumed(self, since: tuple[float, float]) -> bool:
+        """True once the sim has stepped past a command issued at ``since``
+        (sim s, wall s), or given up waiting: a command is applied on a physics
+        step, so right after a Close the status can still read Open and right
+        after an Open it can still read Closed."""
+        sim_s, wall_s = since
         try:
             world = self._sim.world
             stepped = world.current_time - sim_s >= 2.0 * float(world.get_physics_dt())
@@ -6493,9 +6509,17 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
             stepped = False
         return stepped or time.monotonic() - wall_s > 1.0
 
+    def _now(self) -> tuple[float, float]:
+        try:
+            sim_s = float(self._sim.world.current_time)
+        except Exception:
+            sim_s = 0.0
+        return sim_s, time.monotonic()
+
     def _open_native(self) -> None:
         self._action(-1.0)
         self._pending = None
+        self._opening = self._now()
         self._held = None
         self._checked = None
         self._payload_unknown = False
@@ -6505,12 +6529,9 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         self._open_native()
 
     def _grab(self) -> None:
+        self._refresh()  # _held may be stale: the extension breaks holds itself
         if self._held is None and self._pending is None and self._status() == "Open":
-            try:
-                sim_s = float(self._sim.world.current_time)
-            except Exception:
-                sim_s = 0.0
-            self._pending = (sim_s, time.monotonic())
+            self._pending = self._now()
             self._action(1.0)
 
     def release_prop(self, prop: str) -> None:
