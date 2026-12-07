@@ -121,3 +121,32 @@ def test_after_hooks_run_and_error_propagates_when_post_reset_work_raises():
         m._reset_world()
     assert h.calls == [False]
     assert m._in_reset is False
+
+
+def test_reset_world_rebuilds_contact_views_after_world_reset():
+    """main's gripper contact-view rebuild survives the hook refactor: it runs
+    after world.reset() and before the after-hooks sample anything."""
+    order = []
+    view = SimpleNamespace(initialize=lambda: order.append("view"))
+    gripper = SimpleNamespace(_contact_view=view)
+
+    class After:
+        def on_world_reset(self, user=False):
+            order.append("after_hook")
+
+    m = _manager(gripper, After())
+    m.world = SimpleNamespace(reset=lambda: order.append("world.reset"))
+    m._reset_world()
+    assert order == ["world.reset", "view", "after_hook"]
+
+
+def test_reset_world_releases_suction_before_world_reset():
+    from isaac_module.sim_manager import SuctionGripperHandle
+
+    order = []
+    suction = object.__new__(SuctionGripperHandle)
+    suction._release = lambda: order.append("release")
+    m = _manager(suction)
+    m.world = SimpleNamespace(reset=lambda: order.append("world.reset"))
+    m._reset_world()
+    assert order == ["release", "world.reset"]

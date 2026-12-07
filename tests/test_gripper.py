@@ -1,6 +1,7 @@
 # ruff: noqa: RUF012
 import asyncio
 import json
+import math
 import sys
 from types import SimpleNamespace
 import numpy as np
@@ -30,6 +31,8 @@ def manager(monkeypatch):
     value = SimManager()
     value.mock = True
     value._booted.set()
+    # mock reset hooks run on the sim loop (feat/world-reset-hook); no loop here
+    value.run = lambda fn, timeout=30.0: fn()
     monkeypatch.setattr(SimManager, "_instance", value)
     return value
 
@@ -579,6 +582,122 @@ def test_sensorless_status_exposes_raw_firm_grasp_independently():
     assert status.meta["firm_grasp"] is True
 
 
+def _fake_effort_handle(view, position=(0.6,)):
+    class FakeArticulation:
+        @staticmethod
+        def get_joint_positions(*, joint_indices):
+            return list(position)
+
+        @staticmethod
+        def apply_action(action):
+            pass
+
+    class FakeSim:
+        mock = True
+        _mock_sim_time_s = 0.0
+        _isaac = SimpleNamespace(
+            ArticulationAction=lambda **kwargs: SimpleNamespace(**kwargs)
+        )
+
+        @staticmethod
+        def run(callback):
+            return callback()
+
+    handle = object.__new__(IsaacGripperHandle)
+    handle._art = FakeArticulation()
+    handle._sim = FakeSim()
+    handle._measure_indices = [0]
+    handle._drive_indices = [0]
+    handle._last_contact_forces = (0.0, 0.0)
+    handle._max_contact_forces = (0.0, 0.0)
+    handle._contact_forces_error = None
+    handle._target = 1.0
+    handle._open = 0.0
+    handle._closed = 1.0
+    handle._holding_tolerance = 0.01
+    handle._minimum_grasp_closure = 0.05
+    handle._contact_view = view
+    handle._contact_dt = 0.02
+    handle._best_gap = 1.0
+    handle._progress_epsilon = 0.001
+    handle._has_progressed = False
+    handle._last_progress_sim_time = 0.0
+    handle._held_latch = False
+    handle._effort_closing = True
+    return handle
+
+
+class _RaisingView:
+    @staticmethod
+    def get_contact_force_matrix(*, dt):
+        raise RuntimeError("Failed to get contact force matrix from backend")
+
+
+def test_contact_force_read_failure_degrades_instead_of_raising():
+    handle = _fake_effort_handle(_RaisingView())
+
+    assert handle._contact_forces() == (0.0, 0.0)
+    assert "contact force matrix" in handle._contact_forces_error
+    _gap, stalled = handle._gap_and_stall()
+    assert stalled is False
+    assert handle.is_moving() is True
+    assert handle.is_holding() is False
+    handle._on_physics_step(0.02)  # would raise before the fix, via _gap_and_stall
+    summary = handle.contact_force_summary()
+    assert "contact force matrix" in summary["contact_forces_error"]
+    assert summary["contact_force_n"] == [0.0, 0.0]
+
+
+def test_contact_force_error_clears_and_last_known_forces_survive():
+    force_matrix = np.array([[[0.3, 0.0, 0.0]], [[0.0, 0.0, 0.0]]])
+    fail = [False]
+
+    class View:
+        @staticmethod
+        def get_contact_force_matrix(*, dt):
+            if fail[0]:
+                raise RuntimeError("backend")
+            return force_matrix
+
+    handle = _fake_effort_handle(View())
+    assert handle._contact_forces() == pytest.approx((0.3, 0.0))
+    fail[0] = True
+    assert handle._contact_forces() == pytest.approx((0.3, 0.0))
+    assert handle._contact_forces_error == "backend"
+    fail[0] = False
+    handle._contact_forces()
+    assert handle._contact_forces_error is None
+    assert "contact_forces_error" not in handle.contact_force_summary()
+
+
+def test_contact_force_shape_error_still_raises():
+    class View:
+        @staticmethod
+        def get_contact_force_matrix(*, dt):
+            return np.zeros((3, 1, 3))
+
+    handle = _fake_effort_handle(View())
+    with pytest.raises(RuntimeError, match="expected two finger contact sensors"):
+        handle._contact_forces()
+
+
+def test_sensorless_status_reports_contact_force_error_in_meta():
+    handle = _fake_effort_handle(_RaisingView())
+    gripper = IsaacGripper("pick-gripper")
+    gripper._handle = handle
+    gripper._sensorless = True
+    gripper._active_grip = True
+    handle.get_jaw = lambda: 0.5
+    handle.jaw_limits = lambda: (0.0, 1.0)
+    handle.jaw_unit = lambda: "m"
+
+    status = asyncio.run(gripper.is_holding_something())
+
+    assert status.is_holding_something is True
+    assert "contact force matrix" in status.meta["contact_forces_error"]
+    assert status.meta["firm_grasp"] is False
+
+
 def test_lite6_without_sensorless_logs_warning(manager, caplog):
     _arm("lite6")
     _gripper({"asset": "lite6_gripper"})
@@ -998,3 +1117,267 @@ def test_joint_name_gripper_leaves_its_shape_to_get_geometries(manager, monkeypa
     gripper, _ = _hand(manager, monkeypatch, [])
     with pytest.raises(NotImplementedError):
         asyncio.run(gripper.get_kinematics())
+
+
+# --- suction -----------------------------------------------------------------
+
+# the mock arm's end pose is (0.3, 0, 0.3) with identity orientation; rolling the
+# cup 180 degrees points its +z (the tool axis) at the floor
+SUCTION_DOWN = {"asset": "suction", "local_orientation_rpy_deg": [180, 0, 0]}
+
+
+def _suction(manager, extra: dict | None = None, props: list | None = None):
+    manager._register_props(
+        props
+        if props is not None
+        else [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23], "mass": 0.5}]
+    )
+    _arm()
+    return _gripper({**SUCTION_DOWN, **(extra or {})})
+
+
+def test_suction_validates_attributes():
+    base = {"world": "sim-world", "arm": "pick-arm", "asset": "suction"}
+    IsaacGripper.validate_config(_config("g", base))
+    for key, value in (
+        ("cup_radius_m", 0),
+        ("cup_height_m", -1),
+        ("reach_m", -0.1),
+        ("max_payload_kg", 0),
+        ("local_position", [0, 0]),
+    ):
+        with pytest.raises(ValueError, match=key):
+            IsaacGripper.validate_config(_config("g", {**base, key: value}))
+
+
+def test_suction_grab_picks_a_prop_in_reach(manager):
+    gripper = _suction(manager)
+
+    async def scenario():
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        assert await gripper.grab() is True
+        status = await gripper.is_holding_something()
+        assert status.is_holding_something is True
+        assert status.meta["held_prop"] == "box"
+        assert await gripper.get_current_inputs() == [1.0]
+        assert await gripper.is_moving() is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_grab_out_of_reach_returns_false(manager):
+    gripper = _suction(
+        manager, props=[{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
+    )
+
+    async def scenario():
+        assert await gripper.grab() is False  # 30 mm below the tip
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        # beside the cup axis, though its surface is at the tip's height
+        manager._register_props(
+            [{"name": "box", "size": 0.1, "position": [0.5, 0.0, 0.23]}]
+        )
+        assert await gripper.grab() is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_reach_attribute_extends_the_pick(manager):
+    far = [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
+    gripper = _suction(manager, {"reach_m": 0.04}, far)
+    assert asyncio.run(gripper.grab()) is True
+
+
+def test_suction_ignores_fixed_props_and_overweight_props(manager):
+    gripper = _suction(
+        manager,
+        {"max_payload_kg": 1.0},
+        [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23], "mass": 2.0}],
+    )
+    assert asyncio.run(gripper.grab()) is False
+    manager._register_props(
+        [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23], "fixed": True}]
+    )
+    assert asyncio.run(gripper.grab()) is False
+
+
+def test_suction_open_and_stop_release(manager):
+    gripper = _suction(manager)
+
+    async def scenario():
+        assert await gripper.grab() is True
+        await gripper.open()
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        assert await gripper.grab() is True
+        await gripper.stop()
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        await gripper.go_to_inputs([1.0])
+        assert (await gripper.is_holding_something()).is_holding_something is True
+        await gripper.go_to_inputs([0.0])
+        assert (await gripper.is_holding_something()).is_holding_something is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_world_reset_drops_the_attachment(manager):
+    gripper = _suction(manager)
+    assert asyncio.run(gripper.grab()) is True
+    manager.reset()
+    assert asyncio.run(gripper.is_holding_something()).is_holding_something is False
+
+
+def test_suction_geometry_is_the_cup_behind_the_tip(manager):
+    gripper = _suction(manager, {"cup_radius_m": 0.03, "cup_height_m": 0.04})
+    geometry = asyncio.run(gripper.get_geometries())[0]
+    assert geometry.box.dims_mm.x == pytest.approx(60.0)
+    assert geometry.box.dims_mm.z == pytest.approx(40.0)
+    assert geometry.center.z == pytest.approx(-20.0)
+
+
+def test_suction_needs_a_rigid_body_prop(manager):
+    usd = {"name": "box", "type": "usd", "usd_path": "x.usd", "position": [0.3, 0.0, 0.23]}
+    collider = {"collider": {"type": "box", "size": [0.1, 0.1, 0.1]}}
+    # a usd prop with no mass and no rigid_body flag is scenery
+    gripper = _suction(manager, props=[{**usd, **collider}])
+    assert asyncio.run(gripper.grab()) is False
+    for flags, picked in (
+        ({"rigid_body": True}, True),
+        ({"mass": 0.5}, True),
+        ({"rigid_body": True, "kinematic": True}, False),
+    ):
+        manager._register_props([{**usd, **collider, **flags}])
+        assert asyncio.run(gripper.grab()) is picked
+        asyncio.run(gripper.open())
+
+
+def test_suction_matches_the_entry_surface_not_the_interior(manager):
+    # a 1 m tote whose top face is 0.5 m above the tip: the tip is deep inside
+    tote = [{"name": "tote", "size": 1.0, "position": [0.3, 0.0, 0.0]}]
+    gripper = _suction(manager, props=tote)
+    assert asyncio.run(gripper.grab()) is False
+    # the tip 1 mm inside the top face still counts
+    manager._register_props([{"name": "tote", "size": 1.0, "position": [0.3, 0.0, -0.219]}])
+    assert asyncio.run(gripper.grab()) is True
+
+
+def test_suction_nearest_entry_wins_with_a_stable_tie_break(manager):
+    props = [
+        {"name": "b", "size": 0.1, "position": [0.3, 0.0, 0.23]},
+        {"name": "a", "size": 0.1, "position": [0.3, 0.0, 0.23]},
+        {"name": "far", "size": 0.1, "position": [0.3, 0.0, 0.234]},
+    ]
+    gripper = _suction(manager, {"reach_m": 0.05}, props)
+    status = asyncio.run(_grab_status(gripper))
+    assert status.meta["held_prop"] == "a"
+
+
+async def _grab_status(gripper):
+    await gripper.grab()
+    return await gripper.is_holding_something()
+
+
+def test_suction_picks_a_rotated_prop(manager):
+    half_turn = math.sqrt(0.5)
+    rotated = [
+        {
+            "name": "box",
+            "size": 0.1,
+            "scale": [2.0, 1.0, 1.0],
+            "position": [0.38, 0.0, 0.23],
+            "orientation_wxyz": [half_turn, 0.0, 0.0, half_turn],  # 90 deg about z
+        }
+    ]
+    # rotated, its 0.2 m side lies along y and its 0.1 m side along x: the cup
+    # axis at x=0.3 is 80 mm from the centre, outside the 50 mm half width
+    gripper = _suction(manager, props=rotated)
+    assert asyncio.run(gripper.grab()) is False
+    rotated[0]["position"] = [0.34, 0.0, 0.23]
+    manager._register_props(rotated)
+    assert asyncio.run(gripper.grab()) is True
+
+
+def test_suction_reports_an_unknown_payload(manager):
+    free = [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.23]}]
+    gripper = _suction(manager, {"max_payload_kg": 1.0}, free)
+
+    async def scenario():
+        assert await gripper.grab() is True
+        meta = (await gripper.is_holding_something()).meta
+        assert meta["payload_unknown"] is True
+        assert "jaw_m" not in meta and "open_m" not in meta
+        await gripper.open()
+        manager._register_props([{**free[0], "mass": 0.5}])
+        assert await gripper.grab() is True
+        assert (await gripper.is_holding_something()).meta["payload_unknown"] is False
+
+    asyncio.run(scenario())
+
+
+def test_suction_teleporting_the_held_prop_releases_it(manager):
+    gripper = _suction(manager)
+
+    async def scenario():
+        assert await gripper.grab() is True
+        manager._set_prop_pose("box", (1.0, 1.0, 1.0), (1.0, 0.0, 0.0, 0.0))
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        assert await gripper.get_current_inputs() == [0.0]
+
+    asyncio.run(scenario())
+
+
+def test_suction_sensorless_holding_follows_the_attachment(manager):
+    gripper = _suction(manager, {"sensorless": True})
+
+    async def scenario():
+        assert await gripper.grab() is True
+        manager.reset()  # drops the weld without telling the resource
+        assert (await gripper.is_holding_something()).is_holding_something is False
+        assert await gripper.get_current_inputs() == [0.0]
+
+    asyncio.run(scenario())
+
+
+def test_suction_reconfigure_applies_reach_and_keeps_the_authored_cup(manager):
+    gripper = _suction(manager, {"cup_radius_m": 0.03})
+    far = [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
+    manager._register_props(far)
+    assert asyncio.run(gripper.grab()) is False
+    gripper = _gripper({**SUCTION_DOWN, "cup_radius_m": 0.05, "reach_m": 0.04})
+    assert asyncio.run(gripper.grab()) is True
+    geometry = asyncio.run(gripper.get_geometries())[0]
+    assert geometry.box.dims_mm.x == pytest.approx(60.0)  # still the authored cup
+
+
+def test_suction_policy_metadata_is_binary(manager):
+    gripper = _suction(manager)
+    assert gripper.policy_metadata()["gripper_mode"] == "binary"
+
+
+def test_reset_reinitializes_gripper_contact_views():
+    """world.reset() leaves a RigidContactView stale; each one is rebuilt."""
+    from types import SimpleNamespace
+
+    from isaac_module.sim_manager import SimManager
+
+    calls = []
+
+    class View:
+        def __init__(self, fail=False):
+            self.fail = fail
+
+        def initialize(self):
+            calls.append(self)
+            if self.fail:
+                raise RuntimeError("no physics view")
+
+    good, bad = View(), View(fail=True)
+    stub = SimpleNamespace(
+        _handles={
+            "g1": ({}, SimpleNamespace(_contact_view=good)),
+            "g2": ({}, SimpleNamespace(_contact_view=bad)),
+            "arm": ({}, SimpleNamespace()),
+            "g3": ({}, SimpleNamespace(_contact_view=None)),
+        }
+    )
+    SimManager._reinitialize_contact_views(stub)
+    assert calls == [good, bad]
