@@ -194,16 +194,34 @@ def test_usd_authoring_names_a_non_drive_joint_as_wrong_type():
         _author_arm_drive_gains(stage.GetPrimAtPath("/World/r"), ["a", "weld"], [1.0, 1.0], None)
 
 
-def test_null_gain_on_reconfigure_warns_and_keeps_gains(monkeypatch):
+def test_null_gain_on_reconfigure_warns_once_and_keeps_gains(monkeypatch):
     art = _Art()
     arm = _handle(art, UR, drive_stiffness=100.0)
     manager = object.__new__(SimManager)
     manager.mock = True
+    manager._handles = {"a": ({"asset": "ur5e", "drive_stiffness": 100.0}, arm)}
     warnings = []
     monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
-    manager._update_arm_gains("a", {"asset": "ur5e", "drive_stiffness": None, "drive_damping": None}, arm)
-    assert len(warnings) == 1
+    nulled = {"asset": "ur5e", "drive_stiffness": None, "drive_damping": None}
+    manager._update_arm_gains("a", nulled, arm)
+    assert len(warnings) == 1  # stiffness went from 100 to null; damping was never set
+    assert "drive_stiffness" in warnings[0][2] and "drive_damping" not in warnings[0][2]
     assert arm.drive_gains()[0] == [100.0] * 6
+    manager._update_arm_gains("a", nulled, arm)  # the null persists: no new warning
+    assert len(warnings) == 1
+
+
+def test_one_null_gain_with_a_changed_other_still_warns(monkeypatch):
+    arm = _handle(_Art(), UR, drive_stiffness=100.0, drive_damping=10.0)
+    manager = object.__new__(SimManager)
+    manager.mock = True
+    manager._isaac = None
+    manager._handles = {"a": ({"asset": "ur5e", "drive_stiffness": 100.0, "drive_damping": 10.0}, arm)}
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    manager._update_arm_gains("a", {"asset": "ur5e", "drive_stiffness": None, "drive_damping": 20.0}, arm)
+    assert len(warnings) == 1 and "drive_stiffness" in warnings[0][2]
+    assert arm.drive_gains()[1] == [20.0] * 6
 
 
 def test_only_the_ur5e_defaults_its_damping():

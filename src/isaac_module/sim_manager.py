@@ -3350,17 +3350,25 @@ class SimManager:
             stiffness, damping = self._arm_drive_gains(attrs, meta, names)
         except ValueError as exc:
             raise ValueError(f"arm {name!r}: {exc}") from exc
+        # Warn when a reconfigure turns a gain to null (a null does not restore
+        # the authored value), not on every reconfigure while a null persists.
+        gain_keys = ("drive_stiffness", "drive_damping")
+        seen = self.__dict__.setdefault("_arm_gain_attrs", {})
+        before = seen.get(name)
+        if before is None:
+            before = getattr(self, "_handles", {}).get(name, ({},))[0]
+        nulled = [
+            key for key in gain_keys
+            if key in attrs and attrs[key] is None and before.get(key) is not None
+        ]
+        seen[name] = {key: attrs.get(key) for key in gain_keys}
+        if nulled:
+            LOGGER.warning(
+                "arm %r: %s changed to null on reconfigure; the gain already in "
+                "effect is kept (restart the module to restore the authored or "
+                "default value)", name, " and ".join(nulled),
+            )
         if (stiffness, damping) == (None, None):
-            nulled = [
-                key for key in ("drive_stiffness", "drive_damping")
-                if key in attrs and attrs[key] is None
-            ]
-            if nulled:
-                LOGGER.warning(
-                    "arm %r: %s set to null on reconfigure; the gains already in "
-                    "effect are kept (restart the module to restore the authored "
-                    "or default values)", name, " and ".join(nulled),
-                )
             return
         if (stiffness, damping) == handle.drive_gains():
             return
