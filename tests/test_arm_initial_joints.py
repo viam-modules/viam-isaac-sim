@@ -268,3 +268,74 @@ def test_initial_pose_must_be_a_list_of_finite_numbers(value):
 
     with pytest.raises(ValueError, match="initial_joint_positions_deg"):
         IsaacArm.validate_config(config)
+
+
+def _rail_root():
+    return SimpleNamespace(GetStage=lambda: None)
+
+
+def test_arm_handle_reseeds_the_target_in_native_units_for_a_prismatic_joint(monkeypatch):
+    monkeypatch.setattr(sim_manager, "_prismatic_joint_names", lambda root: {"rail_joint"})
+    manager = object.__new__(SimManager)
+    manager._isaac = SimpleNamespace(
+        get_prim_at_path=lambda path: _rail_root(),
+        SingleXFormPrim=lambda path: SimpleNamespace(),
+    )
+    art = SimpleNamespace(dof_names=["rail_joint", "shoulder"])
+    handle = manager._isaac_arm_handle(
+        "rail",
+        {"joint_names": ["rail_joint", "shoulder"], "initial_joint_positions_deg": [1300.0, 90.0]},
+        {},
+        art,
+        "/World/rail",
+    )
+    assert handle.prismatic == (True, False)
+    # the rail starts at 1.3 m, not 1300 "radians"; the shoulder in radians
+    assert handle._target == pytest.approx([1.3, math.pi / 2])
+    assert handle._commanded == pytest.approx([1.3, math.pi / 2])
+
+
+def test_arm_handle_without_a_prismatic_joint_keeps_the_radian_seed(monkeypatch):
+    monkeypatch.setattr(sim_manager, "_prismatic_joint_names", lambda root: set())
+    manager = object.__new__(SimManager)
+    manager._isaac = SimpleNamespace(
+        get_prim_at_path=lambda path: _rail_root(),
+        SingleXFormPrim=lambda path: SimpleNamespace(),
+    )
+    art = SimpleNamespace(dof_names=["a", "b"])
+    handle = manager._isaac_arm_handle(
+        "arm", {"joint_names": ["a", "b"], "initial_joint_positions_deg": [90.0, 180.0]}, {}, art,
+        "/World/arm",
+    )
+    assert handle._target == pytest.approx([math.pi / 2, math.pi])
+
+
+def test_shared_initial_pose_converts_a_prismatic_joint_to_meters(monkeypatch):
+    import numpy as np
+
+    authored = []
+    monkeypatch.setattr(
+        sim_manager, "_author_initial_joint_state", lambda prim, names, deg: authored.append(deg)
+    )
+    written = {}
+    art = SimpleNamespace(
+        get_joints_default_state=lambda: None,
+        get_joint_positions=lambda: np.zeros(3),
+        set_joints_default_state=lambda positions, velocities: written.update(default=positions),
+        set_joint_positions=lambda values, joint_indices: written.update(live=list(values)),
+        set_joint_velocities=lambda values, joint_indices: None,
+        apply_action=lambda action: written.update(action=action),
+    )
+    manager = object.__new__(SimManager)
+    manager._isaac = SimpleNamespace(
+        get_prim_at_path=lambda path: path,
+        ArticulationAction=lambda joint_positions, joint_indices: list(joint_positions),
+    )
+    handle = SimpleNamespace(_art=art, _joint_indices=[0, 2], prismatic=(True, False))
+    manager._apply_shared_initial_pose(
+        handle, "/World/arm", (["rail_joint", "shoulder"], [500.0, 90.0]), live=True
+    )
+    assert authored == [[500.0, 90.0]]  # authoring keeps Viam units
+    assert written["live"] == pytest.approx([0.5, math.pi / 2])
+    assert list(written["default"]) == pytest.approx([0.5, 0.0, math.pi / 2])
+    assert written["action"] == pytest.approx([0.5, math.pi / 2])
