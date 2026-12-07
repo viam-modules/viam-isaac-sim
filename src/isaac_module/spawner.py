@@ -52,6 +52,8 @@ PARK_LANE_M = 200.0
 PARK_Z_M = -50.0
 # physics steps after a reset whose pose reads are not checked for despawning
 GRACE_STEPS = 2
+# consecutive failed pose-read steps after which readings() raises
+MAX_CONSECUTIVE_FAILURES = 30
 # clear gap between neighbouring parked parcels (m), and the shelf thickness
 PARK_GAP_M = 0.1
 SHELF_THICKNESS_M = 0.2
@@ -298,6 +300,8 @@ class Spawner:
         self._saved: dict[int, tuple[Vec3, Quat]] | None = None
         self._grace = 0
         self._warned = False
+        self._failures = 0
+        self._last_error = ""
         self.restart()
 
     # -- state ---------------------------------------------------------------
@@ -376,14 +380,23 @@ class Spawner:
 
     def on_step(self, dt: float) -> None:
         """One physics step of sim time: despawn, then the timer."""
+        if self._saved is not None:
+            # between before_world_reset and on_world_reset an internal reset
+            # is running: bodies are at their default (parked) poses, which
+            # must not read as a despawn or overwrite the remembered poses
+            return
         try:
             poses = {i: self.backend.pose(i) for i in sorted(self._live)}
         except Exception as e:
+            self._failures += 1
+            self._last_error = f"{type(e).__name__}: {e}"
             if not self._warned:
                 self._warned = True
                 LOGGER.warning("spawner %s: parcel pose read failed (%s); skipping steps until it works",
                                self.config.name, e)
             return
+        self._failures = 0
+        self._warned = False
         self._last.update(poses)
         if self._grace > 0:
             self._grace -= 1  # just after a reset: poses may still be the defaults
@@ -454,6 +467,11 @@ class Spawner:
     # -- readings ------------------------------------------------------------------
 
     def readings(self) -> dict[str, Any]:
+        if self._failures >= MAX_CONSECUTIVE_FAILURES:
+            raise RuntimeError(
+                f"spawner {self.config.name}: the parcel pose read failed on the last "
+                f"{self._failures} physics steps ({self._last_error}); the spawner is not running"
+            )
         present = self._on_infeed(self.config.spot_radius) is not None
         return {
             "spawned": self.spawned,
@@ -509,6 +527,7 @@ class Spawner:
             for i, (position, quat) in saved.items():
                 if i in self._live:
                     self.backend.restore(i, position, quat)
+                    self._last[i] = (position, quat)
 
 
 class SpawnerHandle:
@@ -764,12 +783,6 @@ class SimSpawnerBackend:
 
     def park(self, index: int) -> None:
         name = self.names[index]
-        release = getattr(self.sim, "release_prop", None)  # a gripper attachment, if any
-        if release is not None:
-            try:
-                release(name)
-            except Exception as e:
-                LOGGER.warning("releasing %s before parking failed: %s", name, e)
         self.sim._prop_specs[name]["world_state"] = False
         self.sim._set_prop_pose(name, self._park_positions[index], (1.0, 0.0, 0.0, 0.0))
 

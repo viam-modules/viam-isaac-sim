@@ -9,6 +9,7 @@ import pytest
 
 from isaac_module.sim_manager import SimManager
 from isaac_module.spawner import (
+    MAX_CONSECUTIVE_FAILURES,
     PARK_X_M,
     PARK_Z_M,
     ParkLayout,
@@ -249,6 +250,61 @@ def test_step_pose_failure_skips_the_step_and_logs_once():
         s.on_step(1.0)
     assert s.readings()["seconds_until_next"] == left and s.readings()["active"] == 1
     assert s.parcels()  # readings fall back to the cached pose
+
+
+def test_step_during_an_internal_reset_does_not_despawn_or_forget_poses():
+    s, b = make(interval_s=100)
+    s.on_step(0.1)
+    s._grace = 0
+    where = ((3.0, 3.0, 0.6), b.poses[0][1])
+    b.poses[0] = where
+    s.on_step(0.1)
+    s.before_world_reset(user=False)
+    b.poses[0] = ((50.0, 0.0, PARK_Z_M), where[1])  # world.reset() parks it, then a step runs
+    s.on_step(0.1)
+    assert list(s._live) == [0] and s._last[0] == where  # not despawned, pose kept
+    s.on_world_reset(user=False)
+    assert b.poses[0] == where and s._last[0] == where
+
+
+def test_restore_updates_the_last_pose():
+    s, b = make(interval_s=100)
+    s.on_step(0.1)
+    where = ((3.0, 3.0, 0.6), b.poses[0][1])
+    b.poses[0] = where
+    s.on_step(0.1)
+    s.before_world_reset(user=False)
+    b.poses[0] = ((50.0, 0.0, PARK_Z_M), where[1])  # world.reset() parks it
+    s.parcels()  # a read mid-reset caches the parked pose
+    assert s._last[0] != where
+    s.on_world_reset(user=False)
+    assert b.poses[0] == where and s._last[0] == where  # a later failed read falls back to it
+
+
+def test_persistent_pose_failure_raises_in_readings_and_recovers():
+    s, b = make(interval_s=100)
+    s.on_step(0.1)
+    b.fail_pose = True
+    for _ in range(MAX_CONSECUTIVE_FAILURES - 1):
+        s.on_step(0.1)
+    s.readings()  # still tolerated
+    s.on_step(0.1)
+    with pytest.raises(RuntimeError, match="pose read failed"):
+        s.readings()
+    b.fail_pose = False
+    s.on_step(0.1)
+    assert s.readings()["active"] == 1
+    assert s._warned is False and s._failures == 0
+
+
+def test_pose_failure_warns_again_after_recovering(caplog):
+    s, b = make(interval_s=100)
+    s.on_step(0.1)
+    with caplog.at_level("WARNING"):
+        for fail in (True, True, False, True):
+            b.fail_pose = fail
+            s.on_step(0.1)
+    assert caplog.text.count("pose read failed") == 2
 
 
 def test_different_seeds_differ():
@@ -688,16 +744,6 @@ def test_pool_exhausted_is_recomputed_each_step():
     s.take()
     s.on_step(0.1)
     assert s.pool_exhausted is False
-
-
-def test_park_releases_a_gripper_attachment_when_the_sim_has_one():
-    m = sim_manager(True)
-    released = []
-    m.release_prop = released.append
-    handle = m.create_spawner("feed", attrs())
-    handle.spawn_now(force=True)
-    handle.clear()
-    assert released == ["feed_" + str(handle.core._order[0])]
 
 
 def test_unseeded_spawner_keeps_its_stream_across_reconfigures_and_colour_is_visual():

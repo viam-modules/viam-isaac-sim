@@ -981,7 +981,9 @@ than the largest parcel), so they never touch each other or another spawner's
 and no cell sensor reaches them. The default ground plane is a collision
 half-space, so parcels are not parked below it; a world with no default ground
 plane (`isaac_default_environment: false`, a `usd_stage` or `water`) gets a
-static shelf (`<spawner>_shelf`) at z = -50 m instead. Slots left over when
+static shelf (`<spawner>_shelf`) at z = -50 m instead (a `usd_stage` world that
+brings its own ground plane gets the shelf too: the module only knows about its
+own default plane). Slots left over when
 `pool_size` shrinks stay parked in their own grid cells. Spawning and
 despawning teleport the cube (pose and zero velocities through the tensor
 API) and drop it on the spot at rest, turned up to 10 degrees. Time is sim
@@ -992,8 +994,8 @@ their defaults (live parcels of other spawners are kept). A colour-only change
 is applied without a reset, and so is an `interval_s` change.
 A scale, or a Lite6 gripper, weighs or feels only the props that existed when
 it was created, so list the spawner in its `depends_on` (or create the spawner
-first). When the sim can release a prop from a gripper attachment, parcels are
-released before they are parked.
+first). A parcel held by a suction gripper is released before it is parked
+(`set_prop_pose` does this for any teleport).
 
 A user `reset` of the world returns every parcel to the pool and restarts the
 timer and the random stream. The slots are fixed per seed, so a user reset
