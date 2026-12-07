@@ -100,7 +100,11 @@ class IsaacForceTorque(Sensor, EasyResource):
                 )
             position, quat = frame_pose(config)
             if any(abs(v) > 1e-9 for v in position or ()) or (
-                quat is not None and abs(abs(quat[0]) - 1.0) > 1e-9
+                quat is not None
+                and (
+                    abs(abs(quat[0]) - 1.0) > 1e-9
+                    or any(abs(v) > 1e-9 for v in quat[1:])
+                )
             ):
                 raise ValueError(
                     f"{config.name}: frame must have no translation or orientation; "

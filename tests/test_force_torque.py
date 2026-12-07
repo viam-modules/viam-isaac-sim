@@ -331,7 +331,9 @@ def _isaac_sim(art, current_time=0.0):
     arm = IsaacArmHandle(SimpleNamespace(run=lambda fn, timeout=None: fn()), art, None, "/World/arm")
     sim = SimpleNamespace(
         _handles={"pick-arm": ({}, arm)},
-        world=SimpleNamespace(current_time=current_time),
+        world=SimpleNamespace(
+            current_time=current_time, is_playing=lambda: art.forces_available
+        ),
         run=lambda fn, timeout=None: fn(),
     )
     return sim
@@ -389,6 +391,14 @@ def test_remote_frame_parent_uses_the_resource_name():
     assert IsaacForceTorque.validate_config(config) == (["w", "a"], [])
     config = _config("ft", {"world": "w", "arm": "a"}, parent="rem:ote:a")
     assert IsaacForceTorque.validate_config(config) == (["w", "a"], [])
+
+
+def test_unnormalised_frame_quaternion_is_not_identity():
+    config = _config("ft", {"world": "w", "arm": "a"}, "a")
+    q = config.frame.orientation.quaternion
+    q.w, q.x, q.y, q.z = 1.0, 0.5, 0.0, 0.0
+    with pytest.raises(ValueError, match="no translation or orientation"):
+        IsaacForceTorque.validate_config(config)
 
 
 def test_frame_with_translation_or_orientation_is_rejected():
@@ -543,6 +553,19 @@ def test_reset_world_clears_force_torque_filters(manager):
 def test_stopped_sim_raises_a_clear_error():
     art = _FakeArticulation((0,) * 6)
     art.forces_available = False
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm"})
+    handle = ForceTorqueHandle(
+        sim, spec, isaac_source(sim, spec, lambda arm, joint, paths: JointFrame(WRIST))
+    )
+    with pytest.raises(RuntimeError, match="not running"):
+        handle.readings()
+
+
+def test_stopped_sim_error_comes_before_the_link_paths_lookup():
+    art = _FakeArticulation((0,) * 6)
+    art.forces_available = False
+    art._articulation_view = SimpleNamespace()  # a stopped sim has no link paths yet
     sim = _isaac_sim(art)
     spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm"})
     handle = ForceTorqueHandle(
@@ -759,3 +782,46 @@ def test_usd_joint_frame_defaults_to_the_gripper_mount(fake_pxr):
     assert ft.usd_joint_frame(arm, None, PATHS).link == WRIST
     with pytest.raises(ValueError, match="not found"):
         ft.usd_joint_frame(arm, "nope", paths)
+
+
+def _mount_world(fake_pxr, mounts):
+    """mounts: [(joint name, body0, body1)] fixed joints beside the wrist joint."""
+    wrist = _Prim(
+        "/World/arm/wrist_3_joint", {fake_pxr.Joint}, body0="/World/arm/wrist_2_link", body1=WRIST
+    )
+    prims = [wrist] + [
+        _Prim(f"/World/x/{n}", {fake_pxr.Joint, fake_pxr.FixedJoint}, body0=b0, body1=b1)
+        for n, b0, b1 in mounts
+    ]
+    poses = {b: ((0, 0, 1.0), (1, 0, 0, 0)) for b in {WRIST, *(m[2] for m in mounts)}}
+    return _fake_stage(prims, poses, ((0, 0, 1.0), (1, 0, 0, 0)))
+
+
+def test_mount_is_found_through_an_adapter_plate(fake_pxr):
+    plate, gripper = "/World/x/plate", "/World/x/gripper"
+    arm = _mount_world(
+        fake_pxr, [("AdapterJoint", WRIST, plate), ("GripperJoint", plate, gripper)]
+    )
+    # nearest fixed joint in the articulation wins
+    assert ft.usd_joint_frame(arm, None, [*PATHS, plate, gripper]).link == plate
+    # only the far link is in the articulation: still found, transitively
+    assert ft.usd_joint_frame(arm, None, [*PATHS, gripper]).link == gripper
+
+
+def test_ambiguous_mounts_warn_and_name_the_joint_attribute(fake_pxr, monkeypatch):
+    a, b = "/World/x/a", "/World/x/b"
+    arm = _mount_world(fake_pxr, [("CamMount", WRIST, a), ("ToolMount", WRIST, b)])
+    warnings, infos = [], []
+    monkeypatch.setattr(ft.LOGGER, "warning", lambda msg, *args: warnings.append(msg % args))
+    monkeypatch.setattr(ft.LOGGER, "info", lambda msg, *args: infos.append(msg % args))
+    assert ft.usd_joint_frame(arm, None, [*PATHS, a, b]).link == a
+    assert len(warnings) == 1 and "`joint`" in warnings[0] and "CamMount" in warnings[0]
+    assert infos and "measuring joint" in infos[-1]
+
+
+def test_falling_back_to_the_last_joint_is_logged(fake_pxr, monkeypatch):
+    arm = _mount_world(fake_pxr, [("ToolMount", "/World/x/elsewhere", "/World/x/b")])
+    infos = []
+    monkeypatch.setattr(ft.LOGGER, "info", lambda msg, *args: infos.append(msg % args))
+    assert ft.usd_joint_frame(arm, None, [*PATHS, "/World/x/b"]).link == WRIST
+    assert any("last arm joint" in m for m in infos)

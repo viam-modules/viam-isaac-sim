@@ -571,7 +571,11 @@ A six-axis wrist force-torque sensor, compatible with
 unchanged. It reads PhysX's incoming joint force for the tool's mount link: the
 wrench the arm transmits to the gripper, what it holds and what it touches. The
 mount is the gripper's fixed joint (the Robotiq's `WristFixedJoint`) when it is
-a link of the arm's articulation; otherwise the arm's last joint, which also
+a link of the arm's articulation: a fixed joint from the last arm link, directly
+or through other fixed joints (an adapter plate), preferring `WristFixedJoint`,
+then the nearest. If several fixed joints tie, the first in stage order is used
+and the log warns; set `joint` to choose one. The chosen joint is logged at
+startup. Otherwise the arm's last joint, which also
 carries the last arm link's weight. It adds no mass or geometry. The arm needs
 `end_effector_prim`.
 

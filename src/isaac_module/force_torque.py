@@ -23,10 +23,14 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
 
+from viam.logging import getLogger
+
 from .spatial import Quat, Vec3, quat_conj, quat_mul, quat_rotate
 
 if TYPE_CHECKING:
     from .sim_manager import SimManager
+
+LOGGER = getLogger("viam-isaac-sim")
 
 GRAVITY_M_S2 = 9.81
 DEFAULT_FILTER_S = 0.02
@@ -335,6 +339,11 @@ def isaac_source(
         art = getattr(arm, "_art", None)
         if art is None:
             raise RuntimeError(f"arm {spec.arm!r} is not attached to the sim")
+        if not sim.world.is_playing():
+            raise RuntimeError(
+                "joint forces are unavailable: the simulation is not running "
+                "(no physics view yet); play the sim and retry"
+            )
         paths = link_paths(art._articulation_view)
         key = tuple(paths)
         if cached.get("key") != key:
@@ -396,15 +405,52 @@ def usd_joint_frame(
     else:
         last = find(arm.joint_names()[-1])
         last_body = _joint_body_path(UsdPhysics.Joint(last), "Body1")
-        mounts = [
-            p
+        in_arm = set(paths)
+        fixed = [
+            (p, _joint_body_path(UsdPhysics.Joint(p), "Body0"), _joint_body_path(UsdPhysics.Joint(p), "Body1"))
             for p in joints(stage.GetPseudoRoot())
             if p.IsA(UsdPhysics.FixedJoint)
-            and _joint_body_path(UsdPhysics.Joint(p), "Body0") == last_body
-            and _joint_body_path(UsdPhysics.Joint(p), "Body1") in set(paths)
         ]
-        mounts.sort(key=lambda p: p.GetName() != "WristFixedJoint")
-        prim = mounts[0] if mounts else last
+        # fixed joints reachable from the last link through fixed joints (an
+        # adapter plate between the flange and the gripper), nearest first
+        mounts: list[tuple[int, Any]] = []
+        frontier, seen, depth = {last_body}, {last_body}, 0
+        while frontier:
+            depth += 1
+            nxt = set()
+            for p, b0, b1 in fixed:
+                if b0 in frontier and b1 is not None:
+                    if b1 in in_arm:
+                        mounts.append((depth, p))
+                    if b1 not in seen:
+                        seen.add(b1)
+                        nxt.add(b1)
+            frontier = nxt
+        mounts.sort(key=lambda m: (m[1].GetName() != "WristFixedJoint", m[0]))
+        if mounts:
+            best = (mounts[0][1].GetName() != "WristFixedJoint", mounts[0][0])
+            tied = [
+                m[1].GetName()
+                for m in mounts
+                if (m[1].GetName() != "WristFixedJoint", m[0]) == best
+            ]
+            if len(tied) > 1:
+                LOGGER.warning(
+                    "force_torque: %d fixed joints mount to the last arm link (%s); "
+                    "using %s. Set the sensor's `joint` attribute to choose one.",
+                    len(tied),
+                    ", ".join(tied),
+                    tied[0],
+                )
+            prim = mounts[0][1]
+        else:
+            prim = last
+            LOGGER.info(
+                "force_torque: no gripper mount joint in the arm's articulation; "
+                "measuring the last arm joint %s, which includes the last link's weight",
+                last.GetName(),
+            )
+    LOGGER.info("force_torque: measuring joint %s", prim.GetPath() if hasattr(prim, "GetPath") else prim.GetName())
     usd_joint = UsdPhysics.Joint(prim)
     body_path = _joint_body_path(usd_joint, "Body1")
     if body_path is None:
