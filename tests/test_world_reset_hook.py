@@ -94,13 +94,16 @@ def test_failing_before_hook_does_not_stop_the_reset():
 
 
 def test_nested_reset_is_skipped_with_a_warning(caplog):
+    nested = []
+
     class Spawner:
         def on_world_reset(self, user=False):
-            m._reset_world()
+            nested.append(m._reset_world())
 
     m = _manager(Spawner())
     with caplog.at_level("WARNING"):
-        m._reset_world()
+        assert m._reset_world() is True
+    assert nested == [False]  # the skipped nested reset reports it did not run
     assert m.resets == [1]
     assert "nested" in caplog.text
     m._reset_world()  # the guard is released afterwards
