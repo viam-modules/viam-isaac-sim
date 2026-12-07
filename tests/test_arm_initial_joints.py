@@ -134,6 +134,34 @@ def test_initial_pose_rejects_a_non_revolute_joint(authored):
     root = _ur_prim({"elbow_joint": _PrismaticJoint})
     with pytest.raises(ValueError, match="elbow_joint.*not revolute"):
         _author_initial_joint_state(root, UR_JOINT_NAMES, HOME_DEG)
+    assert authored == {}  # validated before any joint was written
+
+
+def test_validation_alone_writes_nothing_and_returns_joints_in_order(authored):
+    joints = sim_manager._validate_initial_joint_state(
+        _ur_prim(), UR_JOINT_NAMES, HOME_DEG
+    )
+    assert [j.GetName() for j in joints] == list(UR_JOINT_NAMES)
+    assert authored == {}
+
+
+def test_shared_pose_check_rejects_before_any_handle_or_authoring(authored):
+    manager = object.__new__(SimManager)
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda path: _ur_prim(
+        {"shoulder_pan_joint": _PrismaticJoint}
+    ))
+    with pytest.raises(ValueError, match="shoulder_pan_joint.*not revolute"):
+        manager._check_shared_initial_pose(
+            "arm", {"initial_joint_positions_deg": HOME_DEG}, KNOWN_ASSETS["ur20"],
+            "/World/arm",
+        )
+    assert authored == {}
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda path: _ur_prim())
+    pose = manager._check_shared_initial_pose(
+        "arm", {"initial_joint_positions_deg": HOME_DEG}, KNOWN_ASSETS["ur20"],
+        "/World/arm",
+    )
+    assert pose == (list(UR_JOINT_NAMES), HOME_DEG)
 
 
 def _spawn(monkeypatch, attrs):
