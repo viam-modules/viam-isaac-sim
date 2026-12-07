@@ -6201,8 +6201,13 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
     def _tip_pose(self):
         from .spatial import quat_rotate
 
+        # reset_xform_properties=False: the default rewrites the prim's xform
+        # ops, a stage edit that makes PhysX drop the cup's collider while
+        # playing and invalidates every tensor view (the next prop read fails)
         position, rotation = _pose_floats(
-            self._sim._isaac.SingleXFormPrim(self._cup).get_world_pose()
+            self._sim._isaac.SingleXFormPrim(
+                self._cup, reset_xform_properties=False
+            ).get_world_pose()
         )
         shift = quat_rotate(rotation, (0.0, 0.0, self._params["cup_height_m"]))
         return tuple(position[i] + shift[i] for i in range(3)), tuple(rotation)
@@ -6248,13 +6253,17 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
 
         isaac = self._sim._isaac
         link_position, link_rotation = _pose_floats(
-            isaac.SingleXFormPrim(self._parent).get_world_pose()
+            isaac.SingleXFormPrim(
+                self._parent, reset_xform_properties=False
+            ).get_world_pose()
         )
         if body == f"/World/{prop}":
             body_position, body_rotation = self._sim._obstacle_pose(prop, body)
         else:
             body_position, body_rotation = _pose_floats(
-                isaac.SingleXFormPrim(body).get_world_pose()
+                isaac.SingleXFormPrim(
+                    body, reset_xform_properties=False
+                ).get_world_pose()
             )
         # the body's pose in the link frame, so nothing jumps when the joint appears
         local_position, local_rotation = pose_in_frame(

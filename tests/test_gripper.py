@@ -1379,3 +1379,30 @@ def test_reset_reinitializes_gripper_contact_views():
     )
     SimManager._reinitialize_contact_views(stub)
     assert calls == [good, bad]
+
+
+def test_isaac_suction_reads_poses_without_rewriting_xform_ops():
+    """A fresh SingleXFormPrim resets the prim's xform ops by default. On the
+    cup collider (and the welded link and prop) that is a stage edit while
+    playing: PhysX drops and re-adds the shape and every tensor view goes
+    stale ("Failed to get rigid body transforms" on the next prop read). The
+    suction handle must read poses with reset_xform_properties=False."""
+    calls = []
+
+    class Xform:
+        def __init__(self, path, **kwargs):
+            calls.append((path, kwargs))
+
+        def get_world_pose(self):
+            return np.array([0.0, 0.0, 0.5]), np.array([1.0, 0.0, 0.0, 0.0])
+
+    sim = SimpleNamespace(_isaac=SimpleNamespace(SingleXFormPrim=Xform))
+    handle = sim_manager.IsaacSuctionGripperHandle.__new__(
+        sim_manager.IsaacSuctionGripperHandle
+    )
+    handle._sim = sim
+    handle._cup = "/World/arm/wrist_3_link/cup"
+    handle._params = {"cup_height_m": 0.02}
+    tip, _rotation = handle._tip_pose()
+    assert tip == pytest.approx((0.0, 0.0, 0.52))
+    assert calls == [("/World/arm/wrist_3_link/cup", {"reset_xform_properties": False})]
