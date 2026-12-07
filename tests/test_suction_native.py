@@ -372,9 +372,10 @@ def test_a_properties_failure_removes_the_authored_prims_and_falls_back(manager,
         def set_surface_gripper_properties(self, **kwargs):
             raise RuntimeError("properties rejected")
 
-    monkeypatch.setattr(
-        sim_manager, "_load_surface_gripper", lambda: ((lambda p: BadView(p)), _fake_schema())
-    )
+    def bad_view(paths=None, prim_paths_expr=None):
+        return BadView(paths or prim_paths_expr)
+
+    monkeypatch.setattr(sim_manager, "_load_surface_gripper", lambda: (bad_view, _fake_schema()))
     handle = _create(manager)
     assert type(handle) is IsaacSuctionGripperHandle
     stage = manager._isaac.get_prim_at_path.return_value.GetStage.return_value
