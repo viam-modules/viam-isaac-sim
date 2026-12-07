@@ -271,6 +271,21 @@ def test_world_frame_is_the_world_pose():
     assert attrs["local_position"] == [0, 0, 1]
 
 
+def test_world_frame_with_explicit_parent_prim_is_ignored(monkeypatch):
+    from isaac_module.models import utils
+
+    warnings = []
+    monkeypatch.setattr(utils.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    cfg = frame_config(parent="world", translation=(1000, 2000, 300), quat=None)
+    attrs = apply_range_sensor_frame_to_attrs(
+        cfg, {"world": "w", "parent_prim": "/World/a"}, lookup
+    )
+    assert attrs["parent_prim"] == "/World/a"
+    assert "local_position" not in attrs  # the world pose is not an offset in /World/a
+    assert "local_orientation_wxyz" not in attrs
+    assert len(warnings) == 1
+
+
 def test_base_without_a_moving_body_needs_chassis_link_or_parent_prim(manager):
     manager._handles["rover"] = ({"prim_path": "/World/rover"}, MockBaseHandle("rover", {}))
     with pytest.raises(ValueError, match="chassis_link"):
@@ -344,6 +359,12 @@ def test_own_link_paths_articulation_and_joints():
 def test_own_link_paths_no_articulation_is_mount_only():
     links = own_link_paths("/World/fixture/", None, lambda r: [], [], None)
     assert links == {"/World/fixture"}
+
+
+def test_own_link_paths_world_mount_owns_nothing():
+    bodies = {"/World": ["/World/bot/chassis"]}
+    assert own_link_paths("/World", None, lambda r: bodies[r], [], None) == frozenset()
+    assert own_link_paths("/World/", "/World", lambda r: bodies[r], [], None) == frozenset()
 
 
 # ---- IsaacRangeSensorHandle._read ----
@@ -444,3 +465,13 @@ def test_read_raises_when_not_playing():
     with pytest.raises(RuntimeError, match="bumper.*not playing"):
         h.readings()
     assert query.calls == []
+
+
+def test_world_mounted_sensor_reports_hits_under_world():
+    # the real link computation for a world mount: nothing is "own"
+    h, _, _ = make_handle(
+        lambda o, d: [hit(0.7, body="/World/box"), hit(1.5, collision="/World/wall/c")],
+        parent_prim="/World",
+    )
+    h._compute_links = lambda: own_link_paths("/World", None, lambda r: [], [], None)
+    assert h.readings() == {"distance": 0.7}

@@ -11,6 +11,8 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 from .spatial import Quat, Vec3, quat_from_euler_deg, quat_mul, quat_rotate
 
+WORLD_PRIM = "/World"
+
 # distance along one unit ray (sensor frame) to the nearest non-own hit, or None
 Cast = Callable[[Vec3], Optional[float]]
 
@@ -166,7 +168,12 @@ def own_link_paths(
     from the mount's body through joints (links of an articulation whose root
     sits on one link, e.g. a wheeled base). With no articulation and no body
     joints, only the mount subtree."""
-    links = {mount.rstrip("/")}
+    mount = mount.rstrip("/")
+    if mount in ("", WORLD_PRIM):
+        # A world mount rides on no robot; "/World" as an own link would match
+        # every hit under the stage and hide the whole scene.
+        return frozenset()
+    links = {mount}
     if articulation_root:
         links.update(p.rstrip("/") for p in bodies_under(articulation_root))
     if owner_body:

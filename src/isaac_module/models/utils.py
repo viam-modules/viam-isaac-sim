@@ -178,7 +178,9 @@ def apply_range_sensor_frame_to_attrs(
     local_orientation_rpy_deg win over the frame; parent_prim defaults to the
     base's mount prim. A frame whose parent is the world is the sensor's world
     pose (as in MuJoCo): parent_prim defaults to "/World" and the pose is taken
-    in that prim's frame (the world's, unless you moved it)."""
+    in that prim's frame (the world's, unless you moved it). With a world frame
+    and an explicit parent_prim the frame is ignored (with a warning): it is a
+    world pose, not an offset in that prim's frame."""
     attrs = dict(attrs)
     offset = attrs.pop("parent_prim_rpy_deg", None)
     parent = frame_parent(config)
@@ -186,8 +188,17 @@ def apply_range_sensor_frame_to_attrs(
     if parent is None:
         if not has_world_frame(config):
             return attrs
-        if not attrs.get("parent_prim"):
-            attrs["parent_prim"] = WORLD_PRIM
+        if attrs.get("parent_prim"):
+            # The frame is a world pose; an explicit parent_prim is some other
+            # prim's frame, so the world pose can't be applied there.
+            LOGGER.warning(
+                "%s: frame.parent is the world but parent_prim is set; the frame "
+                "is ignored (use local_position / local_orientation_* to place "
+                "the sensor on parent_prim)",
+                config.name,
+            )
+            return attrs
+        attrs["parent_prim"] = WORLD_PRIM
     else:
         try:
             base_prim = base_mount_prim(parent)

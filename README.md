@@ -686,6 +686,10 @@ the cone axis, so a frame with no orientation points the cone along Viam +X
 
 A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
 `parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
+With a world frame and an explicit `parent_prim`, the frame is ignored (the
+module logs a warning); place the sensor on that prim with `local_position` /
+`local_orientation_*`. A sensor mounted on `/World` has no robot of its own, so
+its rays report every hit.
 
 To mount on a specific link of a base or arm, set `parent_prim` and
 `local_position` / `local_orientation_rpy_deg` (or `local_orientation_wxyz`);
