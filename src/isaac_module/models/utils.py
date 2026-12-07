@@ -155,6 +155,15 @@ def frame_parent(config: ComponentConfig) -> Optional[str]:
     return None
 
 
+WORLD_PRIM = "/World"
+
+
+def has_world_frame(config: ComponentConfig) -> bool:
+    """True when the component has a frame placed in the world (not under
+    another component)."""
+    return config.HasField("frame") and config.frame.parent in ("", "world")
+
+
 def apply_range_sensor_frame_to_attrs(
     config: ComponentConfig,
     attrs: Dict[str, Any],
@@ -165,21 +174,35 @@ def apply_range_sensor_frame_to_attrs(
     When the parent is a base (+Y forward) the pose is rotated into the mount
     prim's axes (+X forward); `parent_prim_rpy_deg` overrides that rotation
     (e.g. [0,0,0] for a parent whose axes already match its prim).
-    Explicit parent_prim / local_position / local_orientation_* win over the
-    frame; parent_prim defaults to the base's mount prim."""
+    Explicit parent_prim / local_position / local_orientation_wxyz /
+    local_orientation_rpy_deg win over the frame; parent_prim defaults to the
+    base's mount prim. A frame whose parent is the world is the sensor's world
+    pose (as in MuJoCo): parent_prim defaults to "/World" and the pose is taken
+    in that prim's frame (the world's, unless you moved it)."""
     attrs = dict(attrs)
     offset = attrs.pop("parent_prim_rpy_deg", None)
     parent = frame_parent(config)
+    base_prim: Optional[str] = None
     if parent is None:
-        return attrs
-    base_prim = base_mount_prim(parent)
-    if not attrs.get("parent_prim"):
-        if base_prim is None:
-            raise ValueError(
-                f'{config.name}: frame parent "{parent}" is not a configured '
-                'base, so set "parent_prim" to the prim the sensor is mounted on'
-            )
-        attrs["parent_prim"] = base_prim
+        if not has_world_frame(config):
+            return attrs
+        if not attrs.get("parent_prim"):
+            attrs["parent_prim"] = WORLD_PRIM
+    else:
+        try:
+            base_prim = base_mount_prim(parent)
+        except ValueError:
+            if not attrs.get("parent_prim"):
+                raise
+            # a base, but the sensor names its own prim
+            base_prim = attrs["parent_prim"]
+        if not attrs.get("parent_prim"):
+            if base_prim is None:
+                raise ValueError(
+                    f'{config.name}: frame parent "{parent}" is not a configured '
+                    'base, so set "parent_prim" to the prim the sensor is mounted on'
+                )
+            attrs["parent_prim"] = base_prim
     if offset is not None:
         rpy = tuple(float(v) for v in offset)
         if len(rpy) != 3 or not all(math.isfinite(v) for v in rpy):

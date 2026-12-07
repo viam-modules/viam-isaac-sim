@@ -672,8 +672,11 @@ config that places the sensor with a `frame` whose parent is a base (translation
 in mm, orientation in the base's Viam axes: +X right, +Y forward) works
 unchanged. Isaac wheeled-base frames stay at the spawn, so the sensor is
 attached to a prim and rides with it: `parent_prim` defaults to the frame
-parent base's `chassis_link` under its `prim_path` (just `prim_path` when it has
-no `chassis_link`; swerve bases default to `base_link`). The frame is rotated
+parent base's `chassis_link` under its `prim_path` (an `asset` base defaults to
+the asset's chassis link, else `chassis`; swerve bases default to `base_link`).
+A base made from `usd_path` / `prim_path` with no `chassis_link` has no moving
+body to default to, so the config errors: set `chassis_link` on the base or
+`parent_prim` on the sensor. The frame is rotated
 from Viam base axes into that prim's axes (+X forward, the default
 `parent_prim_rpy_deg` of `[0, 0, -90]`); set `parent_prim_rpy_deg` to override,
 e.g. `[0, 0, 0]` for a parent whose axes already match its prim. The frame
@@ -681,18 +684,23 @@ parent is a dependency, so the sensor builds after its base. The sensor's +X is
 the cone axis, so a frame with no orientation points the cone along Viam +X
 (right), as in MuJoCo.
 
-Without a frame (or to mount on a specific link of a base or arm), set
-`parent_prim` and `local_position` / `local_orientation_rpy_deg`; these win over
-the frame. `parent_prim` is required unless the frame's parent is a base.
+A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
+`parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
+
+To mount on a specific link of a base or arm, set `parent_prim` and
+`local_position` / `local_orientation_rpy_deg` (or `local_orientation_wxyz`);
+these win over the frame. `parent_prim` is required unless the frame's parent is
+a base or the world.
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `world` | string | Yes | | The world component's name. |
 | `frame` | frame | No | | Mount pose relative to a base (see above). |
-| `parent_prim` | string | Unless `frame.parent` is a base | the base's chassis prim | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
+| `parent_prim` | string | Unless `frame.parent` is a base or the world | the base's chassis prim, or `/World` for a world frame | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
 | `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,-90]` for a base parent, else `[0,0,0]` | Rotation from the frame parent's Viam axes into the prim's axes. |
 | `local_position` | [x, y, z] m | No | from `frame`, else `[0,0,0]` | Sensor origin in the parent prim's frame. |
 | `local_orientation_rpy_deg` | [r, p, y] | No | from `frame`, else `[0,0,0]` | Sensor orientation in the parent prim's frame; the sensor's +X is the cone axis. |
+| `local_orientation_wxyz` | [w, x, y, z] | No | from `frame`, else identity | Same as a quaternion; wins over `local_orientation_rpy_deg`. |
 | `cone_deg` | float | No | `20` | Full cone angle, at least 0 and under 180. `0` is a single ray along +X. |
 | `rings` | int | No | `2` | Rings of rays around the axis ray. Ring `i` sits at `i / rings * cone_deg / 2` off the axis. |
 | `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. |

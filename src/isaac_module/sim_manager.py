@@ -4460,8 +4460,11 @@ class SimManager:
 
     def base_mount_prim(self, name: str) -> Optional[str]:
         """Prim a sensor framed under base `name` rides on: its chassis_link
-        under its prim_path (just prim_path without one). None when `name` is
-        not a configured base."""
+        under its prim_path (an asset base defaults to the asset's, else
+        "chassis"; swerve bases to "base_link"). None when `name` is not a
+        configured base. Raises ValueError for a usd_path / prim_path base with
+        no chassis_link: its root Xform does not move, so there is no body to
+        mount on."""
         entry = self._handles.get(name)
         if entry is None or not isinstance(entry[1], BaseHandle):
             return None
@@ -4471,13 +4474,18 @@ class SimManager:
             link = attrs["chassis_link"]
         elif "swerve_modules" in attrs:
             link = "base_link"
-        else:
+        elif attrs.get("asset"):
             # the chassis body the base drives (the root Xform does not move), as
-            # _create_base_isaac finds it for its markers: the asset's
-            # chassis_link, default "chassis" (the Jetbot's)
-            meta = KNOWN_ASSETS.get(str(attrs.get("asset") or ""), {})
-            link = meta.get("chassis_link", "chassis") if attrs.get("asset") else None
-        return f"{root}/{link}" if link else root
+            # _create_base_isaac finds it for its markers
+            meta = KNOWN_ASSETS.get(str(attrs["asset"]), {})
+            link = meta.get("chassis_link", "chassis")
+        else:
+            raise ValueError(
+                f'base "{name}" has no asset or chassis_link, so there is no moving '
+                'body to mount on (its root prim does not move): set "chassis_link" '
+                'on the base, or set the sensor\'s "parent_prim"'
+            )
+        return f"{root}/{link}"
 
     def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
         from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec

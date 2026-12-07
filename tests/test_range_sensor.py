@@ -257,21 +257,54 @@ def test_parent_prim_rpy_override_and_non_base_parent():
     assert attrs["local_position"] == pytest.approx([0.01, 0.02, 0.03])
 
 
-def test_world_frame_is_ignored():
+def test_world_frame_is_the_world_pose():
+    cfg = frame_config(parent="world", translation=(1000, 2000, 300), quat=None)
+    attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
+    assert attrs["parent_prim"] == "/World"
+    assert attrs["local_position"] == pytest.approx([1.0, 2.0, 0.3])  # no base rotation
+    assert attrs["local_orientation_wxyz"] == pytest.approx([1, 0, 0, 0])
+    IsaacRangeSensor.validate_config(cfg)  # no parent_prim needed
     attrs = apply_range_sensor_frame_to_attrs(
-        frame_config(parent="world"), {"world": "w", "parent_prim": "/World/a"}, lookup
+        cfg, {"world": "w", "parent_prim": "/World/a", "local_position": [0, 0, 1]}, lookup
     )
-    assert "local_position" not in attrs
+    assert attrs["parent_prim"] == "/World/a"
+    assert attrs["local_position"] == [0, 0, 1]
+
+
+def test_base_without_a_moving_body_needs_chassis_link_or_parent_prim(manager):
+    manager._handles["rover"] = ({"prim_path": "/World/rover"}, MockBaseHandle("rover", {}))
+    with pytest.raises(ValueError, match="chassis_link"):
+        manager.base_mount_prim("rover")
+    with pytest.raises(ValueError, match="bumper-left.*chassis_link"):
+        IsaacRangeSensor.new(frame_config(), {})
+    attrs = apply_range_sensor_frame_to_attrs(
+        frame_config(), {"world": "w", "parent_prim": "/World/rover/body"}, manager.base_mount_prim
+    )
+    assert attrs["parent_prim"] == "/World/rover/body"
+    assert attrs["local_position"] == pytest.approx([0.155, 0.06, 0.08])  # still a base rotation
+    manager._handles["rover"] = (
+        {"prim_path": "/World/rover", "chassis_link": "body"},
+        MockBaseHandle("rover", {}),
+    )
+    assert manager.base_mount_prim("rover") == "/World/rover/body"
+    manager._handles["rover"] = ({"asset": "jetbot"}, MockBaseHandle("rover", {}))
+    assert manager.base_mount_prim("rover").endswith("/chassis")
+
+
+def test_bad_parent_prim_rpy_fails_validate():
+    with pytest.raises(ValueError, match="parent_prim_rpy_deg"):
+        IsaacRangeSensor.validate_config(frame_config(parent_prim_rpy_deg=[0, 0]))
+    with pytest.raises(ValueError, match="parent_prim_rpy_deg"):
+        IsaacRangeSensor.validate_config(frame_config(parent_prim_rpy_deg=["a", 0, 0]))
 
 
 def test_frame_parent_is_a_dependency():
     assert IsaacRangeSensor.validate_config(frame_config()) == (["w", "rover"], [])
-    assert IsaacRangeSensor.validate_config(frame_config(parent="world", parent_prim="/World/a")) == (
-        ["w"],
-        [],
-    )
+    assert IsaacRangeSensor.validate_config(frame_config(parent="world")) == (["w"], [])
     with pytest.raises(ValueError, match="parent_prim"):
-        IsaacRangeSensor.validate_config(frame_config(parent="world"))
+        IsaacRangeSensor.validate_config(
+            ComponentConfig(name="b", attributes=dict_to_struct({"world": "w"}))
+        )  # no frame, no parent_prim
 
 
 def test_reconfigure_resolves_base_prim(manager):
