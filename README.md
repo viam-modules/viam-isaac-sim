@@ -747,8 +747,9 @@ raycast.
 `GetReadings` returns `blocked` (something within range), `distance_m` (to the
 hit, or `range_m`) and `count` (times the beam became blocked since configure or
 reset; a beam already broken at the first step counts once). `DoCommand`
-`{"command": "reset"}` zeroes `count` and returns `{"count": 0}`; a world reset
-zeroes it too, and clears `blocked`.
+`{"command": "reset"}` zeroes `count` and returns `{"count": 0}`; a user
+`reset` of the world zeroes it too, and clears `blocked`. A reset triggered by
+another component spawning leaves `count` and `blocked` alone.
 
 `frame.parent` is `world` (or no frame): the frame is in world coordinates and
 the eye excludes nothing but itself, so it sees everything in the beam's path.

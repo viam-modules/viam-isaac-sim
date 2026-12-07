@@ -289,7 +289,7 @@ def test_world_reset_hook_zeroes_isaac_handle(monkeypatch):
     assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 0}
 
 
-def test_internal_reset_keeps_count_but_clears_beam_and_links(monkeypatch):
+def test_internal_reset_keeps_count_and_beam_and_clears_links(monkeypatch):
     m, query = isaac_manager(monkeypatch, [])
     h = m.create_photo_eye("eye", isaac_attrs())
     query.hits = [hit(0.2)]
@@ -297,10 +297,23 @@ def test_internal_reset_keeps_count_but_clears_beam_and_links(monkeypatch):
     h.own_links()
     assert h._links is not None
     m._notify_world_reset(user=False)  # e.g. another component spawning
-    assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 1}
+    assert h.readings() == {"blocked": True, "distance_m": 0.2, "count": 1}
     assert h._links is None
     m._notify_world_reset(user=True)
-    assert h.readings()["count"] == 0
+    assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 0}
+
+
+def test_internal_reset_with_a_parcel_in_the_beam_does_not_count_again(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+    query.hits = [hit(0.2)]
+    m.world.step()
+    m._notify_world_reset(user=False)
+    m.world.step()  # the parcel is still in the beam: no new rising edge
+    assert h.readings()["count"] == 1
+    m._notify_world_reset(user=True)
+    m.world.step()  # after a user reset the same parcel counts once
+    assert h.readings()["count"] == 1
 
 
 def test_user_reset_vs_internal_reset_through_manager(monkeypatch):

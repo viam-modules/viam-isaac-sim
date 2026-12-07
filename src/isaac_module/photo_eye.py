@@ -74,14 +74,17 @@ class BeamState:
             self._count = 0
 
     def clear_beam(self, zero_count: bool) -> None:
-        """A world reset: the scene went back to its start, so forget the
-        beam's state (a parcel still in the beam counts again). The count is
-        zeroed only when `zero_count` (the user asked for the reset)."""
+        """A world reset. Only a user reset (`zero_count`) forgets the beam's
+        state and zeroes the count (a parcel still in the beam then counts
+        again). An internal reset, e.g. another component spawning, leaves both
+        alone: clearing `_blocked` there would make anything still in the beam
+        a new rising edge and inflate the count."""
+        if not zero_count:
+            return
         with self._lock:
             self._blocked = False
             self._distance = self.range_m
-            if zero_count:
-                self._count = 0
+            self._count = 0
 
     def force(self, blocked: bool) -> None:
         """Set the state without counting (mock configuration)."""
@@ -104,8 +107,8 @@ class PhotoEyeHandle:
         self.state.reset_count()
 
     def on_world_reset(self, user: bool = False) -> None:
-        """Always forget the beam's state; zero the count only on a user reset
-        (an internal reset, e.g. another component spawning, must not)."""
+        """A user reset forgets the beam's state and zeroes the count; an
+        internal reset (e.g. another component spawning) touches neither."""
         self.state.clear_beam(zero_count=user)
 
     def close(self) -> None:
@@ -147,8 +150,7 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
         if self._world_framed:
             return (0.0, 0.0, 0.0), (1.0, 0.0, 0.0, 0.0)  # /World is the identity; no prim access
         # A fresh wrapper each step with reset_xform_properties=False: no xform
-        # op is rewritten on the (possibly physics-driven) mount. UNVERIFIED in
-        # Isaac: needs the reload test that the pose tracks a moving mount.
+        # op is rewritten on the (possibly physics-driven) mount.
         return self._sim._isaac.SingleXFormPrim(
             self.spec.parent_prim, reset_xform_properties=False
         ).get_world_pose()
