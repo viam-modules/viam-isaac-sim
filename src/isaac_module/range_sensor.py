@@ -293,7 +293,11 @@ class IsaacRangeSensorHandle(RangeSensorHandle):
         # A fresh wrapper each read: one cached with reset_xform_properties=False
         # kept returning the spawn pose for a physics-driven chassis in Isaac 5.0
         # (the rays never moved with the rover); the per-read wrapper tracks it.
-        pos, quat = self._sim._isaac.SingleXFormPrim(spec.parent_prim).get_world_pose()
+        # reset_xform_properties=False: the default rewrites the prim's xform ops,
+        # which invalidates PhysX tensor views on a physics body while playing.
+        pos, quat = self._sim._isaac.SingleXFormPrim(
+            spec.parent_prim, reset_xform_properties=False
+        ).get_world_pose()
         pos = tuple(float(v) for v in pos)
         quat = tuple(float(v) for v in quat)
         # sensor frame -> world: parent pose composed with the local offset
