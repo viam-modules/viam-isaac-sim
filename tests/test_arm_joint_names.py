@@ -278,3 +278,173 @@ def test_wheel_only_base_regains_arm_gains_once_a_mounted_arm_adds_dofs(monkeypa
     manager._restore_shared_base_gains()
 
     assert controller.kps.reshape(-1).tolist() == [0.0, 0.0, 1e4]
+
+
+class _LiveArt(_Art):
+    """Records the live joint writes an attaching arm makes."""
+
+    def __init__(self, prim_path, name):
+        super().__init__(prim_path, name)
+        n = len(self.dof_names)
+        self.writes = []
+        self.default = SimpleNamespace(
+            positions=[0.0] * n, velocities=[0.0] * n, efforts=None
+        )
+
+    def get_joints_default_state(self):
+        return self.default
+
+    def set_joints_default_state(self, positions=None, velocities=None, **kw):
+        self.default = SimpleNamespace(positions=positions, velocities=velocities)
+
+    def set_joint_positions(self, positions, joint_indices=None):
+        self.writes.append(("pos", list(positions), list(joint_indices)))
+
+    def set_joint_velocities(self, velocities, joint_indices=None):
+        self.writes.append(("vel", list(velocities), list(joint_indices)))
+
+    def apply_action(self, action):
+        self.writes.append(("action", list(action["joint_positions"]), list(action["joint_indices"])))
+
+
+def _stub_usd(monkeypatch):
+    authored = []
+    monkeypatch.setattr(
+        sim_manager, "_validate_initial_joint_state", lambda prim, names, degrees: []
+    )
+    monkeypatch.setattr(
+        sim_manager,
+        "_author_initial_joint_state",
+        lambda prim, names, degrees: authored.append((list(names), list(degrees))),
+    )
+    return authored
+
+
+def test_shared_arm_initial_pose_authors_usd_and_moves_only_its_dofs(monkeypatch):
+    import math
+
+    manager, calls = _manager()
+    manager._isaac.SingleArticulation = _LiveArt
+    manager._isaac.ArticulationAction = lambda **kw: kw
+    authored = _stub_usd(monkeypatch)
+    manager._create_arm_isaac(
+        "torso",
+        {
+            "usd_path": "/robots/vega.usd",
+            "prim_path": "/World/vega",
+            "joint_names": ["torso_j1", "torso_j2", "torso_j3"],
+        },
+    )
+    spawn_calls = list(calls)
+    names = [f"L_arm_j{i}" for i in range(1, 8)]
+    degrees = [10.0 * i for i in range(1, 8)]
+    left = manager._create_arm_isaac(
+        "left_arm",
+        {
+            "prim_path": "/World/vega",
+            "joint_names": names,
+            "initial_joint_positions_deg": degrees,
+        },
+    )
+
+    assert calls == spawn_calls  # still no reset or re-pose
+    assert authored == [(names, degrees)]
+    art = left._art
+    radians = [math.radians(v) for v in degrees]
+    assert left._joint_indices == list(range(6, 13))
+    assert ("pos", pytest.approx(radians), left._joint_indices) in art.writes
+    assert ("vel", [0.0] * 7, left._joint_indices) in art.writes
+    assert ("action", pytest.approx(radians), left._joint_indices) in art.writes
+    assert {w[2][0] for w in art.writes} == {6}  # never the torso's DOFs
+    default = list(art.default.positions)
+    assert default[6:13] == pytest.approx(radians)
+    assert default[:6] == [0.0] * 6 and all(v == 0.0 for v in default[13:])
+    assert left._target == pytest.approx(radians)  # handle doesn't drive back to zero
+
+
+def test_takeover_authors_usd_and_default_state_but_never_touches_live_joints(
+    monkeypatch,
+):
+    import math
+
+    manager, calls = _manager()
+    manager._isaac.SingleArticulation = _LiveArt
+    manager._isaac.ArticulationAction = lambda **kw: kw
+    authored = _stub_usd(monkeypatch)
+    attrs = {"usd_path": "/robots/vega.usd", "prim_path": "/World/vega"}
+    old = manager._create_arm_isaac("robot", attrs)
+    manager.remove_arm("robot")
+    spawn_calls = list(calls)
+    names = ["torso_j1", "torso_j2", "torso_j3"]
+    degrees = [10.0, 20.0, 30.0]
+    new = manager._create_arm_isaac(
+        "torso",
+        {**attrs, "joint_names": names, "initial_joint_positions_deg": degrees},
+    )
+
+    assert new._art is old._art
+    assert calls == spawn_calls
+    assert authored == [(names, degrees)]
+    assert new._art.writes == []  # the running robot is not teleported
+    radians = [math.radians(v) for v in degrees]
+    assert list(new._art.default.positions)[: len(names)] == pytest.approx(radians)
+
+
+def test_invalid_shared_initial_pose_builds_no_handle_and_writes_nothing(monkeypatch):
+    manager, _ = _manager()
+    manager._isaac.SingleArticulation = _LiveArt
+    authored = []
+    monkeypatch.setattr(
+        sim_manager,
+        "_author_initial_joint_state",
+        lambda prim, names, degrees: authored.append(names),
+    )
+
+    def reject(prim, names, degrees):
+        raise ValueError("joint 'L_arm_j1' is not revolute")
+
+    monkeypatch.setattr(sim_manager, "_validate_initial_joint_state", reject)
+    manager._create_arm_isaac(
+        "torso",
+        {"usd_path": "/robots/vega.usd", "prim_path": "/World/vega", "joint_names": ["torso_j1"]},
+    )
+    built = []
+    real = manager._isaac_arm_handle
+    manager._isaac_arm_handle = lambda *a, **k: built.append(a) or real(*a, **k)
+    with pytest.raises(ValueError, match="not revolute"):
+        manager._create_arm_isaac(
+            "left_arm",
+            {
+                "prim_path": "/World/vega",
+                "joint_names": ["L_arm_j1"],
+                "initial_joint_positions_deg": [5.0],
+            },
+        )
+    assert built == [] and authored == []
+
+
+def test_shared_arm_without_initial_pose_writes_nothing(monkeypatch):
+    manager, _ = _manager()
+    manager._isaac.SingleArticulation = _LiveArt
+    manager._create_arm_isaac(
+        "torso",
+        {"usd_path": "/robots/vega.usd", "prim_path": "/World/vega", "joint_names": ["torso_j1"]},
+    )
+    left = manager._create_arm_isaac(
+        "left_arm", {"prim_path": "/World/vega", "joint_names": ["L_arm_j1"]}
+    )
+    assert left._art.writes == []
+    assert left._target is None
+
+
+def test_shared_arm_initial_pose_needs_joint_names():
+    manager, _ = _manager()
+    manager._isaac.SingleArticulation = _LiveArt
+    manager._create_arm_isaac(
+        "torso",
+        {"usd_path": "/robots/vega.usd", "prim_path": "/World/vega", "joint_names": ["torso_j1"]},
+    )
+    with pytest.raises(ValueError, match="joint_names or a known asset"):
+        manager._create_arm_isaac(
+            "x", {"prim_path": "/World/vega", "initial_joint_positions_deg": [1.0]}
+        )

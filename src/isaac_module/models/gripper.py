@@ -33,6 +33,7 @@ from ..sim_manager import (
     GripperHandle,
     SimManager,
     gripper_meta,
+    suction_params,
 )
 from ..stage_geometry import ply
 from .utils import frame_pose, get_attrs
@@ -126,6 +127,11 @@ class IsaacGripper(Gripper, EasyResource):
         except ValueError as exc:
             raise ValueError(f"{config.name}: {exc}") from None
         asset = str(attrs.get("asset", "" if "joint_names" in attrs else DEFAULT_ASSET))
+        if asset == "suction":
+            try:
+                suction_params(attrs)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{config.name}: {exc}") from None
         jaw_layout = attrs.get("jaw_layout")
         if jaw_layout is not None:
             if asset != "lite6_gripper":
@@ -180,6 +186,12 @@ class IsaacGripper(Gripper, EasyResource):
             position, quat = frame_pose(config)
             self._stage_frame = (position or (0.0, 0.0, 0.0), quat or (1.0, 0.0, 0.0, 0.0))
         self._handle = SimManager.get().create_gripper(self.name, attrs)
+        if meta.get("suction"):
+            # the box is the cup as authored (a changed size needs a restart),
+            # behind the gripper frame, which the Viam frame puts at the cup tip
+            radius_m, height_m = self._handle.cup_geometry()
+            self._jaw_box_mm = (radius_m * 2000.0, radius_m * 2000.0, height_m * 1000.0)
+            self._jaw_box_center_z_mm = self._jaw_box_mm[2] / 2.0 - height_m * 1000.0
         self._asset = str(attrs.get("asset") or attrs.get("gripper_model", "joint_gripper"))
 
     def policy_metadata(self) -> Mapping[str, Any]:
@@ -187,7 +199,9 @@ class IsaacGripper(Gripper, EasyResource):
         return {
             "simulation": True,
             "gripper_model": self._asset,
-            "gripper_mode": "binary" if self._asset == "lite6_gripper" else "position",
+            "gripper_mode": (
+                "binary" if self._asset in ("lite6_gripper", "suction") else "position"
+            ),
         }
 
     def _h(self) -> GripperHandle:
@@ -239,13 +253,14 @@ class IsaacGripper(Gripper, EasyResource):
         span = closed_position - open_position
         normalized = (jaw_position - open_position) / span if span else 0.0
         meta = {"input": min(max(normalized, 0.0), 1.0)}
-        if await asyncio.to_thread(handle.jaw_unit) == "rad":
+        jaw_unit = await asyncio.to_thread(handle.jaw_unit)
+        if jaw_unit == "rad":
             meta.update(
                 jaw_deg=math.degrees(jaw_position),
                 open_deg=math.degrees(open_position),
                 closed_deg=math.degrees(closed_position),
             )
-        else:
+        elif jaw_unit == "m":  # a binary gripper (suction) has no jaw to report
             meta.update(
                 jaw_m=jaw_position,
                 open_m=open_position,
@@ -258,7 +273,16 @@ class IsaacGripper(Gripper, EasyResource):
                 meta.update(force_meta)
         firm_grasp = await asyncio.to_thread(handle.is_holding)
         meta["firm_grasp"] = firm_grasp
-        is_holding = self._active_grip if self._sensorless else firm_grasp
+        # a suction cup knows whether a weld exists (a world reset or a prop
+        # teleport drops it behind this resource's back): never the command
+        is_holding = (
+            self._active_grip
+            if self._sensorless and self._asset != "suction"
+            else firm_grasp
+        )
+        holding_meta = getattr(handle, "holding_meta", None)
+        if holding_meta is not None:
+            meta.update(await asyncio.to_thread(holding_meta))
         return Gripper.HoldingStatus(
             is_holding_something=is_holding,
             meta=meta,
