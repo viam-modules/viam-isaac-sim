@@ -442,6 +442,15 @@ def test_read_composes_pose_and_skips_own_robot(monkeypatch):
     assert max_d == 4.0
 
 
+def test_read_wraps_pose_without_resetting_xform_properties():
+    # the default rewrites xform ops on a physics body while playing, which
+    # invalidates PhysX tensor views (see PR #74)
+    h, sim, query = make_handle(lambda o, d: [])
+    h.readings()
+    assert FakeXform.created
+    assert all(x.reset is False for x in FakeXform.created)
+
+
 def test_read_nothing_hit_is_max_and_all_own_is_max():
     h, _, _ = make_handle(lambda o, d: [hit(0.3, body="/World/bot/chassis")])
     assert h.readings() == {"distance": 4.0}
