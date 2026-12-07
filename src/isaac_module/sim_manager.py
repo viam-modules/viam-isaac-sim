@@ -2582,15 +2582,16 @@ class SimManager:
             except Exception:
                 LOGGER.exception("%s hook failed for %r", name, handle)
 
-    def _guarded_reset(self, user: bool, body: Callable[[], None]) -> None:
+    def _guarded_reset(self, user: bool, body: Callable[[], None]) -> bool:
         """Run before hooks, ``body`` (the reset itself), then after hooks.
 
         The after hooks run even if ``body`` raises, and the error still
         propagates. A reset requested while one is running (a hook that spawns
-        a component, say) is logged and skipped rather than recursed into."""
+        a component, say) is logged and skipped rather than recursed into.
+        Returns True if the reset ran, False if it was skipped as nested."""
         if self._in_reset:
             LOGGER.warning("world reset requested during a world reset; skipping the nested reset")
-            return
+            return False
         self._in_reset = True
         try:
             self._notify_world_reset(user, "before")
@@ -2600,8 +2601,9 @@ class SimManager:
                 self._notify_world_reset(user, "after")
         finally:
             self._in_reset = False
+        return True
 
-    def _reset_world(self, user: bool = False) -> None:
+    def _reset_world(self, user: bool = False) -> bool:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
@@ -2611,7 +2613,8 @@ class SimManager:
         Handles may define ``before_world_reset(self, user=False)`` (called
         before world.reset()) and ``on_world_reset(self, user=False)`` (called
         after the fix-ups, even if they raise). Hooks are isolated from each
-        other; a nested _reset_world from a hook is skipped with a warning."""
+        other; a nested _reset_world from a hook is skipped with a warning and
+        returns False (True if the reset ran)."""
 
         def body() -> None:
             for _, handle in list(self._handles.values()):
@@ -2625,7 +2628,7 @@ class SimManager:
                     handle.refresh_dofs()
             self._reinitialize_contact_views()
 
-        self._guarded_reset(user, body)
+        return self._guarded_reset(user, body)
 
     def _reinitialize_contact_views(self) -> None:
         """world.reset() leaves a gripper's RigidContactView (not in
