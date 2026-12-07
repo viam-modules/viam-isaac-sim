@@ -4,7 +4,8 @@ from a USD stage.
 
 Ported in spirit from viam-mujoco-sim's base (wheels, kinematics "ackermann",
 planning_geometry "box"), with the same Viam semantics. The base frame is the
-chassis link's frame turned so +y is forward and +x right (metres, radians).
+chassis link's own frame (the base component's frame orientation is applied to
+that link), so +x is the link's x whatever its forward_axis (metres, radians).
 Everything is pure Python and numpy except the stage_* functions (pxr, sim
 thread only).
 """
@@ -181,6 +182,14 @@ class DiffGoal:
         self._start: tuple[float, float, float] | None = None
         self._best = abs(self.target)
         self._best_t = 0.0
+        # progress that resets the stall clock: the fixed floor, but no more than a
+        # tenth of what the slowest commanded speed covers in the stall window, so a
+        # very slow move is not called stalled while it creeps along
+        spin = kind == "spin"
+        self._least = min(self.rate, max(0.1 * self.rate, GOAL_MIN_RAD_S if spin else GOAL_MIN_MPS))
+        self._epsilon = min(
+            math.radians(0.1) if spin else GOAL_PROGRESS_M, 0.1 * self._least * stall_s
+        )
         if self.target == 0.0:
             self.done.set()
 
@@ -203,7 +212,7 @@ class DiffGoal:
         if remaining <= (GOAL_DONE_RAD if spin else GOAL_DONE_M):
             self.finish()
             return 0.0, 0.0
-        if remaining < self._best - (math.radians(0.1) if spin else GOAL_PROGRESS_M):
+        if remaining < self._best - self._epsilon:
             self._best, self._best_t = remaining, now
         elif now - self._best_t >= self.stall_s:
             done = math.degrees(progress) if spin else 1000 * progress
@@ -214,8 +223,7 @@ class DiffGoal:
             ))
             return 0.0, 0.0
         accel = GOAL_ANGULAR_ACCEL if spin else GOAL_ACCEL_MPS2
-        least = min(self.rate, max(0.1 * self.rate, GOAL_MIN_RAD_S if spin else GOAL_MIN_MPS))
-        speed = sign * max(least, min(self.rate, math.sqrt(2 * accel * remaining)))
+        speed = sign * max(self._least, min(self.rate, math.sqrt(2 * accel * remaining)))
         if spin:
             return 0.0, speed
         return speed, GOAL_HEADING_GAIN * math.remainder(yaw0 - yaw, math.tau)
@@ -230,17 +238,16 @@ def ackermann_clamp(linear: float, yaw_rate: float, radius: float) -> float:
 
 
 def footprint_box(
-    points: Sequence[Sequence[float]], forward_axis: str
+    points: Sequence[Sequence[float]],
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
     """The box around points (n x 3, the chassis link's frame, metres) as
-    (dims, center) in the base frame (x right, y forward, z up); None for no
-    points. dims are the extents along x, y, z."""
+    (dims, center) in that same frame, which is the base component's frame
+    axes (the frame's orientation goes straight onto the chassis link): dims
+    are the extents along x, y, z; None for no points."""
     pts = np.asarray(points, float).reshape(-1, 3)
     if not len(pts):
         return None
-    xy = np.array([to_viam_xy(p[:2], forward_axis) for p in pts])
-    lo = np.array([xy[:, 0].min(), xy[:, 1].min(), pts[:, 2].min()])
-    hi = np.array([xy[:, 0].max(), xy[:, 1].max(), pts[:, 2].max()])
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
     return tuple(float(v) for v in hi - lo), tuple(float(v) for v in (lo + hi) / 2)  # type: ignore[return-value]
 
 
@@ -305,9 +312,12 @@ def _gprim_points(prim: Any) -> np.ndarray:
     return _triangles(prim)[0]
 
 
-def _collision_points(root: Any, frame: Any, skip: Sequence[str] = ()) -> np.ndarray:
+def _collision_points(
+    root: Any, frame: Any, skip: Sequence[str] = (), keep: Any = None
+) -> np.ndarray:
     """Collision prims' extreme points under root, in `frame`'s (a prim)
-    coordinates and metres, leaving out the subtrees at `skip` paths."""
+    coordinates and metres, leaving out the subtrees at `skip` paths and any
+    prim whose path `keep` (when given) rejects."""
     from pxr import Usd, UsdGeom, UsdPhysics
 
     from .stage_geometry import _matrix, moved
@@ -322,6 +332,8 @@ def _collision_points(root: Any, frame: Any, skip: Sequence[str] = ()) -> np.nda
             it.PruneChildren()
             continue
         if not prim.IsA(UsdGeom.Gprim) or not prim.HasAPI(UsdPhysics.CollisionAPI):
+            continue
+        if keep is not None and not keep(path):
             continue
         enabled = UsdPhysics.CollisionAPI(prim).GetCollisionEnabledAttr().Get()
         if enabled is False:
@@ -339,22 +351,56 @@ def _joint_prims(root: Any) -> dict[str, Any]:
     return {p.GetName(): p for p in Usd.PrimRange(root) if p.IsA(UsdPhysics.Joint)}
 
 
-def stage_footprint(root: Any, chassis_path: str, forward_axis: str):
-    """(dims, center) in the base frame of the box around the robot's collision
-    geometry, from the prims under `root` (the robot prim) in the chassis link's
-    frame; None if it has none. Left out: whatever hangs off a movable joint
-    (wheels, casters, arms), which is not the footprint."""
+def _fixed_to_chassis(root: Any, chassis_path: str) -> tuple[set[str], set[str]]:
+    """(links held to the chassis by fixed joints, every link a joint names),
+    as prim paths. Fixed joints are followed in either direction."""
     from pxr import UsdPhysics
 
-    stage = root.GetStage()
-    skip = []
+    bodies: set[str] = {chassis_path}
+    fixed: dict[str, set[str]] = {}
     for joint in _joint_prims(root).values():
-        if joint.IsA(UsdPhysics.FixedJoint):
-            continue
-        targets = UsdPhysics.Joint(joint).GetBody1Rel().GetTargets()
-        skip.extend(str(t) for t in targets)
-    points = _collision_points(root, stage.GetPrimAtPath(chassis_path), skip)
-    return footprint_box(points, forward_axis)
+        j = UsdPhysics.Joint(joint)
+        ends = [
+            str(t)
+            for rel in (j.GetBody0Rel(), j.GetBody1Rel())
+            for t in rel.GetTargets()
+        ]
+        bodies.update(ends)
+        if joint.IsA(UsdPhysics.FixedJoint) and len(ends) == 2:
+            fixed.setdefault(ends[0], set()).add(ends[1])
+            fixed.setdefault(ends[1], set()).add(ends[0])
+    held, todo = {chassis_path}, [chassis_path]
+    while todo:
+        for other in fixed.get(todo.pop(), ()):
+            if other not in held:
+                held.add(other)
+                todo.append(other)
+    return held, bodies
+
+
+def stage_footprint(root: Any, chassis_path: str):
+    """(dims, center) in the base component's frame axes (the chassis link's
+    own) of the box around the robot's collision geometry, from the prims under
+    `root` (the robot prim) in the chassis link's frame; None if it has none.
+    Only links held to the chassis through fixed joints count: wheels, casters
+    and arms (and whatever is fixed on to them) are not the footprint. Collision
+    prims under no link a joint names are kept."""
+    held, bodies = _fixed_to_chassis(root, chassis_path)
+
+    def owner(path: str) -> str | None:
+        while path and path != "/":
+            if path in bodies:
+                return path
+            path = path.rsplit("/", 1)[0]
+        return None
+
+    stage = root.GetStage()
+    points = _collision_points(
+        root,
+        stage.GetPrimAtPath(chassis_path),
+        keep=lambda path: owner(path) is None or owner(path) in held,
+    )
+    return footprint_box(points)
 
 
 def stage_wheels(

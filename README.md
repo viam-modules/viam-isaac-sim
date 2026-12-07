@@ -703,7 +703,9 @@ whose FK falls below the configured floor.
 
 `world` (required), `asset` (`jetbot` or `jackal`, which bring wheel defaults) or
 `usd_path`/`prim_path` plus the wheels. `max_linear_mps` / `max_angular_rps`
-scale `SetPower`. A differential or skid-steer base drives its wheel joints
+scale `SetPower` and also cap `SetVelocity`, `MoveStraight` and `Spin` on every
+base, including the Jetbot and planar-joint bases (**behaviour change:** these
+were uncapped before; set the two attributes higher for faster moves). A differential or skid-steer base drives its wheel joints
 through the articulation's velocity targets; a swerve or planar-joint base
 (below) uses its own attributes.
 
@@ -714,10 +716,10 @@ through the articulation's velocity targets; a swerve or planar-joint base
 | `wheel_radius`, `wheel_base` | asset's, else 0.05, 0.3 | Wheel radius and track in meters. For `jackal` (and a `usd_path` base given neither) they are read from the stage when the base is built: the track from where the wheel joints sit in the chassis link, the radius from the wheels' collision geometry; if that fails the asset's numbers are used and a warning is logged. Set either to override. |
 | `kinematics` | `"differential"` | `"differential"` or `"ackermann"`. |
 | `min_turning_radius_m` | | Required with `"ackermann"`: the tightest turn at the base origin. `SetVelocity` and `SetPower` clamp \|yaw rate\| to \|linear speed\| / radius, a turn with no linear speed does nothing, sideways motion (`linear.x`) is rejected, `Spin` fails and `GetProperties` reports the turning radius. It limits the diff-drive command, as in MuJoCo: the wheels don't steer. |
-| `planning_geometry` | `"box"` | What `GetGeometries` serves: `"box"`, one box around the robot's collision geometry, found on the stage when the base is built, in the base's frame (x right, y forward, z up, about the chassis link's origin), in mm. Wheels and anything hanging off a movable joint are left out. `"mesh"` is not implemented and is rejected. Swerve and planar-joint bases serve no geometry. |
-| `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); turns the box into the Viam frame and sets the axis `MoveStraight` measures progress along. A `"-x"` or `"-y"` link drives forward on negative wheel speeds, so those commands are negated. |
+| `planning_geometry` | `"box"` | What `GetGeometries` serves: `"box"`, one box around the robot's collision geometry, found on the stage when the base is built, in the base's frame axes (the chassis link's own axes: x forward for a ROS-style link, y left, z up, about the chassis link's origin), in mm. Only links held to the chassis by fixed joints count; wheels, casters, arms and anything fixed onto them are left out. `"mesh"` is not implemented and is rejected. Swerve and planar-joint bases serve no geometry. |
+| `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); sets the axis `MoveStraight` measures progress along. A `"-x"` or `"-y"` link drives forward on negative wheel speeds, so both the linear and the angular command are negated (left and right are the vehicle's own sides). |
 | `chassis_link` | the asset's (`chassis`; `base_link` for `jackal`) | The link under `prim_path` the markers ride on and the wheels and footprint are read from. |
-| `closed_loop` | `true` for a skid-steer, else `false` | Whether `MoveStraight` and `Spin` are closed on the chassis link's world pose. Unset, a base with more than one wheel joint on a side closes them and a one-wheel-a-side base (the Jetbot) stays open loop; `true` / `false` force either. |
+| `closed_loop` | `true` for a skid-steer, else `false` | Whether `MoveStraight` and `Spin` are closed on the chassis link's world pose. Unset, a base with more than one wheel joint on a side closes them and a one-wheel-a-side base (the Jetbot) stays open loop; `true` / `false` force either. It can be changed on a live reconfigure when the chassis link was found at build time (the base then holds its pose); with no chassis link, `closed_loop: true` needs `chassis_link` and a module restart. `kinematics` and `min_turning_radius_m` also apply live. |
 
 `jackal` is the Clearpath Jackal from the Isaac asset server
 (`/Isaac/Robots/Clearpath/Jackal/jackal.usd`): a four-wheel skid-steer, wheels
@@ -737,7 +739,7 @@ The MuJoCo base's frame is on the floor under the chassis, +Y forward, and a
 world +Y. Here the frame's orientation goes straight onto the chassis link, so
 **an identity frame faces world +X** (the Jetbot and Jackal drive along their
 link's +x; the spawn is unchanged so existing configs keep working), and the
-frame system's base axes stay Viam's (x right, y forward) for the box only.
+`GetGeometries` box is served in those same axes.
 When moving a MuJoCo config:
 
 1. **Heading.** To face the way the MuJoCo config did, add a 90 degree yaw to
@@ -755,11 +757,11 @@ When moving a MuJoCo config:
 3. **Heights.** MuJoCo's z is from the floor. The box and a child's z here are
    from the chassis link's origin (Jackal `base_link`, near axle height), so
    subtract that height from a MuJoCo z.
-4. **The box.** `GetGeometries` serves the chassis box in Viam's axes (long side
-   along y for a link that is long in x), about the link's origin and
-   not the floor, so in the frame system it is turned a quarter turn from the
-   simulated chassis. A square-ish footprint is unaffected; for a long one,
-   plan with the box's dimensions swapped, or ignore it.
+4. **The box.** `GetGeometries` serves the chassis box in the frame's own axes
+   (the chassis link's, x forward), about the link's origin and not the floor,
+   so it matches the simulated chassis in the frame system. A MuJoCo box is
+   x right, y forward: a config that relied on that long side being along y
+   needs its length read along x here.
 5. **Attributes.** `max_angular_dps`, `wheel_radius_m` (wheeled bases),
    `move_timeout_margin_sec`, `chassis`, `drive` and `mjcf` are refused at
    validation rather than ignored: use `max_angular_rps`, `wheel_radius`,

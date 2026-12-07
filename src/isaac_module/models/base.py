@@ -27,10 +27,13 @@ Attributes:
   planning_geometry (string)   - "box" (default): GetGeometries serves one box
                                  around the chassis's collision geometry
                                  (wheels, casters and arms left out), in the
-                                 base's frame. "mesh" isn't implemented
+                                 base's frame axes (the chassis link's own: x
+                                 forward for a ROS-style link, y left, z up).
+                                 "mesh" isn't implemented
   forward_axis (string)        - the chassis link's forward axis, "+x" (default),
-                                 "-x", "+y" or "-y"; turns the box into the
-                                 Viam frame (+y forward)
+                                 "-x", "+y" or "-y"; sets the axis
+                                 MoveStraight measures along and the sign of
+                                 the wheel command
   max_linear_mps (float)       - full-power linear speed, default 0.5
   max_angular_rps (float)      - full-power angular speed (rad/s), default 2.0
   markers (list)               - visual-only colored squares riding on the
@@ -287,8 +290,9 @@ class IsaacBase(Base, EasyResource):
 
     async def get_geometries(self, **kwargs) -> list[Geometry]:
         """A wheeled base's chassis as one box (planning_geometry "box"), in the
-        base's frame (x right, y forward, z up, from the chassis link's origin),
-        read from the stage when the base was built. Planar-joint and swerve
+        base's frame axes (the chassis link's own, so x forward for a ROS-style
+        link, y left, z up, from the link's origin), read from the stage when
+        the base was built. Planar-joint and swerve
         bases, and bases with no collision geometry, serve none."""
         footprint = getattr(self._handle, "footprint", None)
         if footprint is None:

@@ -327,7 +327,7 @@ def test_creation_passes_every_wheel_joint_and_the_side_counts(monkeypatch):
         sim_manager, "stage_wheels", lambda *a: (0.4, 0.1)
     )
     monkeypatch.setattr(
-        sim_manager, "stage_footprint", lambda root, chassis, fwd: ((0.5, 0.6, 0.2), (0.0, 0.0, 0.1))
+        sim_manager, "stage_footprint", lambda root, chassis: ((0.5, 0.6, 0.2), (0.0, 0.0, 0.1))
     )
     handle = manager._create_base_isaac("j", {"asset": "jackal"})
     assert made["robot"]["wheel_dof_names"] == [
@@ -373,20 +373,13 @@ def test_a_base_with_no_wheels_says_how_to_name_them():
 # --- geometry ---
 
 
-def test_footprint_box_in_the_base_frame():
+def test_footprint_box_is_in_the_chassis_links_axes():
     # a ROS base (+x forward): 0.6 long in x, 0.4 wide in y, 0.2 to 0.5 high
     points = [(x, y, z) for x in (-0.2, 0.4) for y in (-0.2, 0.2) for z in (0.2, 0.5)]
-    dims, center = footprint_box(points, "+x")
-    assert dims == pytest.approx((0.4, 0.6, 0.3))  # x right (width), y forward (length), z
-    assert center == pytest.approx((0.0, 0.1, 0.35))  # 0.1 ahead of the origin
-    # a Viam-axes base keeps its x and y
-    dims, center = footprint_box(points, "+y")
-    assert dims == pytest.approx((0.6, 0.4, 0.3))
-    assert center == pytest.approx((0.1, 0.0, 0.35))
-    # facing -x: ahead is toward -x
-    _, center = footprint_box(points, "-x")
-    assert center == pytest.approx((0.0, -0.1, 0.35))
-    assert footprint_box([], "+x") is None
+    dims, center = footprint_box(points)
+    assert dims == pytest.approx((0.6, 0.4, 0.3))  # x forward (length), y left (width), z
+    assert center == pytest.approx((0.1, 0.0, 0.35))  # 0.1 ahead of the origin
+    assert footprint_box([]) is None
 
 
 def test_wheel_numbers_from_joint_positions_and_points():
@@ -411,7 +404,7 @@ def test_wheel_numbers_from_joint_positions_and_points():
 
 def test_get_geometries_serves_the_box_in_mm_or_nothing(monkeypatch):
     handle = RecordingHandle()
-    handle.footprint = ((0.4, 0.6, 0.3), (0.0, 0.1, 0.35))
+    handle.footprint = ((0.6, 0.4, 0.3), (0.1, 0.0, 0.35))
     base, _ = _base(monkeypatch, {}, handle)
 
     async def scenario():
@@ -419,9 +412,9 @@ def test_get_geometries_serves_the_box_in_mm_or_nothing(monkeypatch):
         assert geometry.label == "b"
         assert geometry.WhichOneof("geometry_type") == "box"
         dims = geometry.box.dims_mm
-        assert (dims.x, dims.y, dims.z) == pytest.approx((400.0, 600.0, 300.0))
+        assert (dims.x, dims.y, dims.z) == pytest.approx((600.0, 400.0, 300.0))
         c = geometry.center
-        assert (c.x, c.y, c.z) == pytest.approx((0.0, 100.0, 350.0))
+        assert (c.x, c.y, c.z) == pytest.approx((100.0, 0.0, 350.0))
         handle.footprint = None
         assert await base.get_geometries() == []
 
@@ -483,9 +476,39 @@ def test_stage_footprint_is_the_chassis_boxes_without_wheels_or_movable_links():
     from isaac_module.wheeled import stage_footprint
 
     stage = _jackal_stage()
-    dims, center = stage_footprint(stage.GetPrimAtPath("/r"), "/r/base_link", "+x")
-    assert dims == pytest.approx((0.4, 0.5, 0.2))  # width across, length ahead
+    dims, center = stage_footprint(stage.GetPrimAtPath("/r"), "/r/base_link")
+    assert dims == pytest.approx((0.5, 0.4, 0.2))  # length along x, width along y
     assert center == pytest.approx((0.0, 0.0, 0.2))
+
+
+def test_stage_footprint_counts_only_links_fixed_to_the_chassis():
+    pytest.importorskip("pxr")
+    from pxr import Gf, UsdGeom, UsdPhysics
+
+    from isaac_module.wheeled import stage_footprint
+
+    stage = _jackal_stage()
+
+    def link(path, size, fixed_to, fixed=True):
+        UsdGeom.Xform.Define(stage, path)
+        cube = UsdGeom.Cube.Define(stage, f"{path}/collision")
+        cube.GetSizeAttr().Set(size)
+        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
+        joint = (UsdPhysics.FixedJoint if fixed else UsdPhysics.RevoluteJoint).Define(
+            stage, f"/r/joints/{path.rsplit('/', 1)[-1]}_joint"
+        )
+        joint.CreateBody0Rel().SetTargets([fixed_to])
+        joint.CreateBody1Rel().SetTargets([path])
+        joint.CreateLocalPos0Attr(Gf.Vec3f(0, 0, 0))
+
+    # a gripper fixed to the (movable) arm link, huge: not the footprint
+    link("/r/gripper_link", 3.0, "/r/arm_link")
+    # a sensor mast fixed to the chassis, and a plate fixed to the mast: both count
+    link("/r/mast_link", 0.1, "/r/base_link")
+    link("/r/plate_link", 0.1, "/r/mast_link")
+    dims, _ = stage_footprint(stage.GetPrimAtPath("/r"), "/r/base_link")
+    # the mast and plate (0.1 cubes at the origin) reach 0.05 m below the body (z 0.1 to 0.3)
+    assert dims == pytest.approx((0.5, 0.4, 0.35))
 
 
 def test_stage_wheels_read_track_and_radius():
@@ -739,7 +762,7 @@ def test_world_reset_fails_a_running_move_and_zeroes_the_command():
     handle.on_world_reset(user=True)  # idempotent
 
 
-def test_reset_world_calls_the_hooks_by_hand_until_the_shared_one_exists():
+def test_reset_world_notifies_the_wheeled_base_around_the_reset():
     calls = []
 
     class H(IsaacBaseHandle):
@@ -758,10 +781,6 @@ def test_reset_world_calls_the_hooks_by_hand_until_the_shared_one_exists():
     )
     SimManager._reset_world(sim)
     assert calls == ["before", "reset", "after"]
-    calls.clear()
-    sim._notify_world_reset = lambda *a, **k: None  # the shared hook will call them
-    SimManager._reset_world(sim)
-    assert calls == ["reset"]
 
 
 def test_a_failing_physics_step_fails_the_move_at_once():
@@ -822,6 +841,39 @@ def test_a_negative_forward_axis_negates_the_wheel_command():
         handle.set_velocity(0.5, 0.0)
         handle._on_physics_step(1 / 60)
         assert list(applied[-1].joint_velocities) == pytest.approx([5.0 * sign] * 2), axis
+
+
+def test_a_negative_forward_axis_negates_yaw_too():
+    # the controller: left = (lin - ang*L/2)/r, right = (lin + ang*L/2)/r. A -x link's
+    # wheels turn the other way for the same vehicle motion, so both terms flip.
+    for axis, sign in [("+x", 1.0), ("-y", -1.0)]:
+        applied = []
+        robot = SimpleNamespace(apply_wheel_actions=applied.append)
+        handle = IsaacBaseHandle(None, robot, FakeController(), 0.1, 0.4, forward_axis=axis)
+        handle.set_velocity(0.5, 1.0)
+        handle._on_physics_step(1 / 60)
+        assert list(applied[-1].joint_velocities) == pytest.approx([3.0 * sign, 7.0 * sign]), axis
+        handle.set_velocity(0.0, 1.0)  # a pure spin
+        handle._on_physics_step(1 / 60)
+        assert list(applied[-1].joint_velocities) == pytest.approx([-2.0 * sign, 2.0 * sign]), axis
+
+
+def test_runtime_attrs_of_a_wheeled_base_do_not_warn_of_a_restart():
+    assert {"closed_loop", "kinematics", "min_turning_radius_m"} <= SimManager._RUNTIME_KEYS
+
+
+def test_a_very_slow_straight_move_is_not_called_stalled():
+    rate = 0.0003  # m/s: 0.9 mm per stall window, under the 1 mm floor
+    from isaac_module.wheeled import DiffGoal
+
+    goal = DiffGoal("straight", 0.01, rate)
+    t, x = 0.0, 0.0
+    while t < 20.0 and not goal.done.is_set():
+        goal.command(x, 0.0, 0.0, t)
+        t += 0.1
+        x += rate * 0.1
+    assert goal.error is None
+    assert goal._epsilon < 0.0003 * 0.1 * 3.0 * 1.01  # scaled to the commanded rate
 
 
 def test_refused_spin_does_not_supersede_the_running_command(monkeypatch):

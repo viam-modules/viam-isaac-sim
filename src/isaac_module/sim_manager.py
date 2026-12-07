@@ -2601,9 +2601,7 @@ class SimManager:
             if isinstance(handle, SuctionGripperHandle):
                 handle.on_world_reset()  # a joint to a respawned prop would yank it
         swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
-        # until the shared reset hook exists, call the wheeled bases' by hand
-        if not hasattr(self, "_notify_world_reset"):
-            swerve += [h for _, h in list(self._handles.values()) if isinstance(h, IsaacBaseHandle)]
+        swerve += [h for _, h in list(self._handles.values()) if isinstance(h, IsaacBaseHandle)]
         for handle in swerve:  # before: no physics step during the reset drives a stale goal
             if hasattr(handle, "before_world_reset"):
                 handle.before_world_reset()
@@ -3089,6 +3087,11 @@ class SimManager:
             "move_timeout_sec",
             "max_linear_mps",
             "max_angular_rps",
+            # a wheeled base re-reads these on reconfigure (IsaacBaseHandle.configure
+            # and the model's own turning-radius limit)
+            "closed_loop",
+            "kinematics",
+            "min_turning_radius_m",
             # a suction gripper's pick limits are re-read on reconfigure
             "reach_m",
             "max_payload_kg",
@@ -4243,7 +4246,7 @@ class SimManager:
         footprint = None
         if have_chassis and wheeled["planning_geometry"] == "box":
             try:
-                footprint = stage_footprint(root, chassis_path, wheeled["forward_axis"])
+                footprint = stage_footprint(root, chassis_path)
             except Exception as exc:
                 LOGGER.warning("base %s: no footprint box from the stage: %s", name, exc)
         LOGGER.info(
@@ -4269,7 +4272,8 @@ class SimManager:
             closed_loop = False
         handle = IsaacBaseHandle(
             self, robot, controller, wheel_radius, wheel_base, sides,
-            chassis=self._isaac.SingleXFormPrim(chassis_path) if closed_loop else None,
+            # built whenever the link exists, so closed_loop can be turned on live
+            chassis=self._isaac.SingleXFormPrim(chassis_path) if have_chassis else None,
             forward_axis=wheeled["forward_axis"],
             closed_loop=closed_loop,
         )
@@ -6598,8 +6602,10 @@ class IsaacBaseHandle(BaseHandle):
         self._chassis = chassis  # the chassis link's xform prim, read for closed-loop moves
         self._forward = (*FORWARD_AXES[forward_axis], 0.0)
         self.closed_loop = closed_loop and chassis is not None
-        # a link whose forward is -x/-y is driven by negative wheel speeds (the wheels'
-        # own positive direction is the link's +x), so a forward command is negated
+        # A link whose forward is -x/-y is driven by negative wheel speeds (the wheels'
+        # own positive direction is the link's +x). Left and right are the vehicle's
+        # (forward-axis) sides, so reversing both wheel speeds reverses forward AND
+        # yaw: the whole (linear, angular) command is negated.
         self._drive_sign = -1.0 if forward_axis.startswith("-") else 1.0
         self.turning_radius: float | None = None  # ackermann: caps the yaw rate of any command
         self._goal: DiffGoal | None = None
@@ -6619,7 +6625,9 @@ class IsaacBaseHandle(BaseHandle):
                 self._step_goal(float(step_size))
             with self._lock:
                 lin, ang = self._cmd
-            action = self._controller.forward(command=[lin * self._drive_sign, ang])
+            action = self._controller.forward(
+                command=[lin * self._drive_sign, ang * self._drive_sign]
+            )
             if self._sides != (1, 1):
                 left, right = (float(v) for v in action.joint_velocities)
                 action.joint_velocities = [left] * self._sides[0] + [right] * self._sides[1]
@@ -6674,8 +6682,8 @@ class IsaacBaseHandle(BaseHandle):
         wanted = wants_closed_loop(closed_loop, self._sides)
         if wanted and self._chassis is None:
             LOGGER.warning(
-                "base: closed_loop was off when the base was built, so there is no chassis "
-                "pose to close on; restart the module to turn it on"
+                "base: no chassis link was found when the base was built, so there is no "
+                "chassis pose to close on; set chassis_link and restart the module"
             )
         self.closed_loop = wanted and self._chassis is not None
         self.turning_radius = turning_radius
