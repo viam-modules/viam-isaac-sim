@@ -179,11 +179,16 @@ def test_scalar_local_position_names_component():
 
 # ---- frame folding ----
 
-# MuJoCo examples/mobile-nav/rover-avoid.json bumper-left
-BUMPER_QUAT = {"w": 0.67189, "x": 0.07707, "y": -0.07062, "z": 0.73324}
+# MuJoCo examples/mobile-nav/rover-avoid.json bumper-left, in MuJoCo base axes
+# (+X right, +Y forward)
+MUJOCO_BUMPER_TRANSLATION = (-60, 155, 80)
+MUJOCO_BUMPER_QUAT = {"w": 0.67189, "x": 0.07707, "y": -0.07062, "z": 0.73324}
+# the same bumper in the chassis link's axes (+X forward, +Y left): turned -90 about z
+BUMPER_TRANSLATION = (155, 60, 80)
+BUMPER_QUAT = {"w": 0.99358, "x": 0.00456, "y": -0.10443, "z": 0.04338}
 
 
-def frame_config(parent="rover", translation=(-60, 155, 80), quat=BUMPER_QUAT, **attrs):
+def frame_config(parent="rover", translation=BUMPER_TRANSLATION, quat=BUMPER_QUAT, **attrs):
     cfg = ComponentConfig(
         name="bumper-left", attributes=dict_to_struct({"world": "w", **attrs})
     )
@@ -206,7 +211,7 @@ def test_frame_only_config_folds_into_prim_axes():
     IsaacRangeSensor.validate_config(cfg)  # no parent_prim needed
     attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
     assert attrs["parent_prim"] == "/World/rover/chassis"
-    # Viam base axes (x right, y forward) -> prim axes (x forward, y left)
+    # a base's frame is in its chassis link's axes (x forward, y left): no rotation
     assert attrs["local_position"] == pytest.approx([0.155, 0.06, 0.08])
     s = RangeSpec.from_attrs(attrs)
     axis = quat_rotate(s.local_orientation_wxyz, (1.0, 0.0, 0.0))
@@ -214,14 +219,31 @@ def test_frame_only_config_folds_into_prim_axes():
     assert axis[0] > 0.95 and abs(axis[1]) < 0.1 and 0.15 < axis[2] < 0.25  # tilted up ~12 deg
 
 
-def test_frame_without_orientation_points_along_viam_right():
+def test_frame_without_orientation_points_forward():
     from isaac_module.spatial import quat_rotate
 
-    cfg = frame_config(translation=(0, 100, 0), quat=None)
+    cfg = frame_config(translation=(100, 0, 0), quat=None)
     attrs = apply_range_sensor_frame_to_attrs(cfg, {"world": "w"}, lookup)
     assert attrs["local_position"] == pytest.approx([0.1, 0.0, 0.0])
     axis = quat_rotate(RangeSpec.from_attrs(attrs).local_orientation_wxyz, (1.0, 0.0, 0.0))
-    assert axis == pytest.approx((0.0, -1.0, 0.0))  # Viam +X (right) = prim -Y
+    assert axis == pytest.approx((1.0, 0.0, 0.0))  # the base's +X, forward
+
+
+def test_mujoco_frame_ports_with_parent_prim_rpy():
+    from isaac_module.spatial import quat_rotate
+
+    cfg = frame_config(
+        translation=MUJOCO_BUMPER_TRANSLATION,
+        quat=MUJOCO_BUMPER_QUAT,
+    )
+    attrs = apply_range_sensor_frame_to_attrs(
+        cfg, {"world": "w", "parent_prim_rpy_deg": [0, 0, -90]}, lookup
+    )
+    native = apply_range_sensor_frame_to_attrs(frame_config(), {"world": "w"}, lookup)
+    assert attrs["local_position"] == pytest.approx(native["local_position"])
+    a = quat_rotate(attrs["local_orientation_wxyz"], (1.0, 0.0, 0.0))
+    b = quat_rotate(native["local_orientation_wxyz"], (1.0, 0.0, 0.0))
+    assert a == pytest.approx(b, abs=1e-4)
 
 
 def test_explicit_attrs_win_over_frame():
@@ -309,7 +331,7 @@ def test_base_without_a_moving_body_needs_chassis_link_or_parent_prim(manager):
         frame_config(), {"world": "w", "parent_prim": "/World/rover/body"}, manager.base_mount_prim
     )
     assert attrs["parent_prim"] == "/World/rover/body"
-    assert attrs["local_position"] == pytest.approx([0.155, 0.06, 0.08])  # still a base rotation
+    assert attrs["local_position"] == pytest.approx([0.155, 0.06, 0.08])
     manager._handles["rover"] = (
         {"prim_path": "/World/rover", "chassis_link": "body"},
         MockBaseHandle("rover", {}),
