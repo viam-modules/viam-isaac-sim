@@ -668,22 +668,22 @@ the component the prim belongs to, not `world` (rejected).
 
 A cone of PhysX raycasts cast when you read it, reporting the nearest hit as
 `distance` in meters (like RDK's ultrasonic sensor). Same attributes and
-readings as the MuJoCo module's `range_sensor`, and the same mounting: a MuJoCo
-config that places the sensor with a `frame` whose parent is a base (translation
-in mm, orientation in the base's Viam axes: +X right, +Y forward) works
-unchanged. Isaac wheeled-base frames stay at the spawn, so the sensor is
+readings as the MuJoCo module's `range_sensor`. A sensor on a base is placed with
+a `frame` whose parent is the base: translation in mm, orientation in the base's
+chassis link axes (+X forward, +Y left, +Z up), the same axes the wheeled bases
+use. Isaac wheeled-base frames stay at the spawn, so the sensor is
 attached to a prim and rides with it: `parent_prim` defaults to the frame
 parent base's `chassis_link` under its `prim_path` (an `asset` base defaults to
 the asset's chassis link, else `chassis`; swerve bases default to `base_link`).
 A base made from `usd_path` / `prim_path` with no `chassis_link` has no moving
 body to default to, so the config errors: set `chassis_link` on the base or
-`parent_prim` on the sensor. The frame is rotated
-from Viam base axes into that prim's axes (+X forward, the default
-`parent_prim_rpy_deg` of `[0, 0, -90]`); set `parent_prim_rpy_deg` to override,
-e.g. `[0, 0, 0]` for a parent whose axes already match its prim. The frame
+`parent_prim` on the sensor. The frame is read in that prim's axes;
+`parent_prim_rpy_deg` rotates it first. A MuJoCo base frame is +X right, +Y
+forward: keep a MuJoCo sensor frame unchanged by setting
+`"parent_prim_rpy_deg": [0, 0, -90]`, or convert it (an offset `(x, y, z)` is
+`(y, -x, z)` here, and the orientation turns -90 degrees about z). The frame
 parent is a dependency, so the sensor builds after its base. The sensor's +X is
-the cone axis, so a frame with no orientation points the cone along Viam +X
-(right), as in MuJoCo.
+the cone axis, so a frame with no orientation points the cone forward.
 
 A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
 `parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
@@ -702,7 +702,7 @@ a base or the world.
 | `world` | string | Yes | | The world component's name. |
 | `frame` | frame | No | | Mount pose relative to a base (see above). |
 | `parent_prim` | string | Unless `frame.parent` is a base or the world | the base's chassis prim, or `/World` for a world frame | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
-| `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,-90]` for a base parent, else `[0,0,0]` | Rotation from the frame parent's Viam axes into the prim's axes. |
+| `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,0]` | Rotation from the frame's axes into the prim's axes; `[0,0,-90]` keeps a MuJoCo base frame (+Y forward). |
 | `local_position` | [x, y, z] m | No | from `frame`, else `[0,0,0]` | Sensor origin in the parent prim's frame. |
 | `local_orientation_rpy_deg` | [r, p, y] | No | from `frame`, else `[0,0,0]` | Sensor orientation in the parent prim's frame; the sensor's +X is the cone axis. |
 | `local_orientation_wxyz` | [w, x, y, z] | No | from `frame`, else identity | Same as a quaternion; wins over `local_orientation_rpy_deg`. |
@@ -726,8 +726,7 @@ floor if it is mounted low: pitch the sensor up by about half the cone, or use
   "type": "sensor",
   "frame": {
     "parent": "my-jetbot",
-    "translation": { "x": 0, "y": 60, "z": 20 },
-    "orientation": { "type": "quaternion", "value": { "w": 0.7071, "x": 0, "y": 0, "z": 0.7071 } }
+    "translation": { "x": 60, "y": 0, "z": 20 }
   },
   "attributes": {
     "world": "sim-world",
@@ -737,9 +736,9 @@ floor if it is mounted low: pitch the sensor up by about half the cone, or use
 }
 ```
 
-The frame is in Viam base axes (60 mm forward along +Y; a +90 degree yaw turns
-the sensor's +X onto the base's +Y), and the base's `chassis_link` supplies the
-mount prim.
+The frame is in the chassis link's axes (60 mm forward along +X, and with no
+orientation the cone points forward), and the base's `chassis_link` supplies
+the mount prim.
 
 ### photo_eye attributes
 

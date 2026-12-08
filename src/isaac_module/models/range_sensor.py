@@ -7,16 +7,16 @@ Attributes:
   frame                          - mount, as in the MuJoCo module: frame.parent is
                                    a base (or the component owning parent_prim), or
                                    the world (then parent_prim defaults to /World),
-                                   translation in mm, orientation in the parent's
-                                   Viam axes (+Y forward for a base); the sensor's
-                                   +X is the cone axis. parent_prim defaults to
+                                   translation in mm, orientation in the mount
+                                   prim's axes (a base's chassis link: +X forward,
+                                   +Y left, +Z up); the sensor's +X is the cone axis. parent_prim defaults to
                                    the base's chassis_link (else its prim_path)
   parent_prim (string)           - prim the sensor is mounted on (a link of a
                                    base or arm, or a world-fixed Xform); required
                                    unless the frame's parent is a base
-  parent_prim_rpy_deg            - rotation from the frame parent's Viam axes to
-                                   the prim's; default [0,0,-90] (base +Y forward
-                                   -> prim +X forward) when the parent is a base
+  parent_prim_rpy_deg            - rotation from the frame's axes to the prim's;
+                                   default [0,0,0]; [0,0,-90] keeps a MuJoCo base
+                                   frame (+Y forward)
   local_position ([x,y,z] m)     - overrides the frame: origin in the prim's frame
   local_orientation_rpy_deg      - overrides the frame: [roll, pitch, yaw] of the
                                    sensor in the prim's frame
