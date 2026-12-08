@@ -394,3 +394,29 @@ def test_visual_models_without_quadric_decimation_are_clustered_not_hulled(monke
     centre = mesh.vertices.mean(axis=0)
     ring = np.hypot(*(mesh.vertices - centre)[:, :2].T)
     assert ring.min() < 0.075
+
+
+def _rpy_matrix(roll, pitch, yaw):
+    cr, sr, cp, sp, cy, sy = (math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch),
+                              math.cos(yaw), math.sin(yaw))
+    return np.array([
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ])
+
+
+@pytest.mark.parametrize("rpy", [(0, -math.pi / 2, math.pi / 2), (0, math.pi / 2, -math.pi / 2),
+                                 (0.3, -math.pi / 2, 1.2), (0.4, 0.2, -2.5)])
+def test_rpy_survives_float32_near_gimbal_lock(rpy):
+    """TIAGo's arm_left_4_joint (rpy 0 -90 90) read back from a float32 stage transform:
+    |r20| lands a few 1e-7 short of 1, and the yaw must still come back."""
+    m = np.eye(4)
+    m[:3, :3] = _rpy_matrix(*rpy)
+    m32 = m.astype(np.float32).astype(np.float64)
+    if abs(m32[2, 0]) == 1.0:  # as Isaac served it: two float32 steps short of 1, the column's
+        # other entries rounding noise (the old asin read 89.97 deg and atan2(0, 0) a yaw of 0)
+        m32[2, 0] = np.sign(m32[2, 0]) * float(np.nextafter(np.nextafter(np.float32(1), np.float32(0)), np.float32(0)))
+        m32[0, 0] = m32[1, 0] = 0.0
+    out = stage_geometry._rpy(m32)
+    assert _rpy_matrix(*out) == pytest.approx(m[:3, :3], abs=1e-6)
