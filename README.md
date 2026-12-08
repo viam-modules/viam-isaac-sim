@@ -766,7 +766,8 @@ another component spawning leaves `count` and `blocked` alone.
 the eye excludes nothing but itself, so it sees everything in the beam's path.
 Otherwise the parent must be a component that stands for a prim: a base, or a
 component whose attributes name a world prop (`prop`) or a `prim_path`. The
-frame pose is relative to that prim, and the eye never sees that prim's subtree
+frame pose is relative to that prim, in its axes (for a base, the chassis
+link's: +X forward, +Y left, +Z up), and the eye never sees that prim's subtree
 (for a base or an articulated parent, its whole robot, as in `range_sensor`).
 This approximates MuJoCo's "ignores its parent and everything attached below
 it": Isaac has no kinematic-tree attachment for props, so objects fixed to the
