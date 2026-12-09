@@ -73,6 +73,16 @@ Attributes:
                                       the default ground plane with a visual
                                       surface (no collision) and a seabed
                                       collider depth_m below it
+  lighting (object)                 - lights, set as in viam-labs:mujoco-sim:
+                                      {"lights": [{"type": "directional"|
+                                      "spot"|"point", "position": [x,y,z] m,
+                                      "direction": [x,y,z], "color": [r,g,b]
+                                      0-1 (also brightness), "shadows": bool,
+                                      "cutoff_deg": spot half-angle}],
+                                      "keep_default_light": bool}. lights
+                                      replaces the default lights unless
+                                      keep_default_light. Applies without a
+                                      restart. See isaac_module.lighting
   world_state_store (string)        - name of a world state store service to
                                       publish props to, default
                                       "world_state_store" (the name rdk gives
@@ -143,6 +153,7 @@ from .. import FAMILY, NAMESPACE
 from ..dataset_upload import UploadRequest, upload_episode
 from ..episode_schema import MINIMUM_STAGE_FRAMES
 from ..nudge import NudgeConfig
+from ..lighting import parse_lighting
 from ..sim_manager import (
     RENDER_QUALITY_PRESETS,
     SimConfig,
@@ -241,6 +252,7 @@ class IsaacWorld(Generic, EasyResource):
                 raise ValueError("camera_idle_sec must be 0 (off) or >= 0.5")
         if "kit_settings" in attrs:
             validate_kit_settings(attrs["kit_settings"])
+        parse_lighting(attrs.get("lighting"))
         if attrs.get("world_state_render", "colliders") not in RENDER_MODES:
             raise ValueError(f"world_state_render must be one of {list(RENDER_MODES)}")
         store = attrs.get("world_state_store", DEFAULT_STORE_NAME)
@@ -285,6 +297,8 @@ class IsaacWorld(Generic, EasyResource):
         )
         sim = SimManager.get()
         sim.ensure_booted(cfg)
+        # lights, unlike the rest of the world config, apply without a restart
+        sim.apply_lighting(parse_lighting(attrs.get("lighting")))
         self._sync_world_state(attrs, dependencies, sim)
 
     def _sync_world_state(
