@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -119,6 +120,8 @@ Isaac cubes. Generated entries have `"from_toggler": true`; each run replaces
 those entries while preserving authored props. Dimensions and positions are
 converted from Viam millimeters to Isaac meters. Rotated boxes are rejected
 until orientation composition is supported.
+For a new fixed shape, an [obstacle](#obstacle-attributes) does the same in one
+component, with rotations, spheres and capsules, and needs no toggler run.
 The mapping's `static_materials` object optionally assigns the lightweight
 `wood` and `brushed_metal` USD Preview Surface presets to generated props. These
 presets set base color, roughness, and metallic response; they do not use image
@@ -280,6 +283,51 @@ A prop held by a gripper is still published, touching the gripper. If something
 that plans around the store's contents can't plan with a held object, set
 `"world_state": false` on that prop.
 
+
+### obstacle attributes
+
+An obstacle is a fixed box, sphere or capsule, such as a table, wall, bin or
+post. Its shape is the frame's `geometry`. RDK puts that geometry in the frame
+system, so Viam's motion planner avoids it and the 3D scene shows it, and the
+module adds the same shape to the stage as a fixed collider, so the arm, props
+and cameras meet it too. Configure the shape once:
+
+```json
+{
+  "name": "table",
+  "api": "rdk:component:generic",
+  "model": "viam-labs:isaac-sim:obstacle",
+  "frame": {
+    "parent": "world",
+    "translation": { "x": 400, "y": 0, "z": 0 },
+    "geometry": { "type": "box", "x": 600, "y": 800, "z": 20,
+                  "translation": { "x": 0, "y": 0, "z": -10 } }
+  },
+  "attributes": { "world": "sim-world", "color": [0.6, 0.5, 0.4] }
+}
+```
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `color` | [r, g, b] | No | `[0.7, 0.7, 0.7]` | RGB, 0 to 1. |
+| `visual_material` | string | No | | `wood` or `brushed_metal`, as for props; replaces `color` in camera images. |
+| `static_friction` | float | No | `1.0` | Non-negative. |
+| `dynamic_friction` | float | No | `1.0` | Non-negative. |
+
+The frame's `parent` must be `world`. A geometry is a `box` (`x`, `y`, `z` in
+mm), a `sphere` (`r`) or a `capsule` (`r`, and `l` tip to tip along the
+geometry's Z; `l` must be at least `2r`). The geometry's `translation` and
+`orientation` place the shape within the frame, and the frame's orientation
+turns both. Mesh geometries aren't supported yet. Viam's geometry API has no
+cylinder, so use a capsule or box for a round post.
+
+Obstacles never move, and `reset` leaves them where they are. Unlike arms and
+cameras, editing or removing an obstacle takes effect without restarting the
+module: its prim is rebuilt or removed. The prim is at
+`/World/Obstacles/<name>`. It is a static collider with no rigid body, so
+props rest on it. It isn't published to the world state store, because the
+frame system already has it.
 
 ### arm attributes
 
