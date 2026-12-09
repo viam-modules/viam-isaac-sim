@@ -11,6 +11,7 @@ handle interfaces with plain python so the module can run and be tested on
 machines without Isaac Sim installed.
 """
 
+import dataclasses
 import hashlib
 import logging
 import math
@@ -1612,13 +1613,23 @@ class SimManager:
     # ------------------------------------------------------------------
 
     def ensure_booted(self, cfg: SimConfig) -> None:
-        """Boot the simulator once; later world changes require a restart."""
+        """Boot the simulator once. Later, apply a changed props list live;
+        any other world change needs a module restart."""
         if self._booted.is_set():
-            if self.cfg != cfg:
-                LOGGER.warning(
-                    "isaac sim is already running; world config changes require "
-                    "restarting the module"
-                )
+            if self.cfg is not None and self.cfg != cfg:
+                changed = {
+                    f.name
+                    for f in dataclasses.fields(cfg)
+                    if f.name != "props"
+                    and getattr(cfg, f.name) != getattr(self.cfg, f.name)
+                }
+                if changed:
+                    raise ValueError(
+                        "the isaac sim world requires a module restart to change: "
+                        + ", ".join(sorted(changed))
+                    )
+                self.update_props(cfg.props)
+                self.cfg = cfg
             return
         if self._boot_error is not None:
             raise RuntimeError(
@@ -1633,6 +1644,12 @@ class SimManager:
             raise RuntimeError(f"isaac sim failed to boot: {self._boot_error}")
 
     def _register_props(self, raw_props: Sequence[dict[str, Any]]) -> None:
+        self._prop_specs, self._mock_prop_poses = self._parse_props(raw_props)
+
+    def _parse_props(
+        self, raw_props: Sequence[dict[str, Any]]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Validate props and return (spec, spawn pose) by prim name."""
         specs: dict[str, dict[str, Any]] = {}
         poses: dict[str, dict[str, Any]] = {}
         for raw_prop in raw_props:
@@ -1664,8 +1681,87 @@ class SimManager:
                 "position": position,
                 "orientation_wxyz": orientation,
             }
-        self._prop_specs = specs
-        self._mock_prop_poses = poses
+        return specs, poses
+
+    def update_props(self, raw_props: Sequence[dict[str, Any]]) -> None:
+        """Apply a changed props list without restarting kit: remove, add and
+        respawn props by name, then reset the world so physics takes the new
+        bodies (everything returns to its spawn pose, as on a reset)."""
+        self._require_booted()
+        specs, poses = self._parse_props(raw_props)
+        old = self._prop_specs
+        removed = set(old) - set(specs)
+        added = set(specs) - set(old)
+        changed = {name for name in set(old) & set(specs) if old[name] != specs[name]}
+        if not (removed or added or changed):
+            return
+        if self._episode_id is not None:
+            raise RuntimeError("props cannot change during episode capture")
+        blocked = sorted(name for name in removed | changed if self._prop_body_in_use(name))
+        if blocked:
+            raise ValueError(
+                f"props {blocked} drive a rigid body (a motor, movement sensor or "
+                "buoyancy); changing them requires a module restart"
+            )
+
+        def apply() -> None:
+            # ponytail: a spawn that fails part way leaves the props applied so
+            # far; the error names the prop, and a restart rebuilds from config
+            for name in removed | changed:
+                self._remove_prop(name)
+            self._prop_specs, self._mock_prop_poses = specs, poses
+            for name in sorted(added | changed):
+                if self.mock:
+                    self._mock_body_for_prop(specs[name])
+                else:
+                    self._spawn_prop(specs[name])
+            if not self.mock:
+                self._reset_world()
+
+        start = time.perf_counter()
+        self.run(apply, timeout=120.0)
+        LOGGER.info(
+            "props updated in %.1fs: added %s, removed %s, respawned %s",
+            time.perf_counter() - start,
+            sorted(added),
+            sorted(removed),
+            sorted(changed),
+        )
+
+    def _prop_body_in_use(self, name: str) -> bool:
+        """Whether removing a prop would strand a rigid body something drives.
+        Isaac only builds one for buoyancy or a motor or movement sensor; the
+        mock gives every prop one, so there only a component holding it counts."""
+        body = self._bodies.get(name)
+        if body is None:
+            return False
+        if not self.mock:
+            return True
+        return any(
+            getattr(handle, "body", None) is body for _, handle in self._handles.values()
+        )
+
+    def _remove_prop(self, name: str) -> None:
+        """Sim thread: take a prop out of the scene and forget what was
+        derived from it."""
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, SuctionGripperHandle):
+                handle.release_prop(name)
+        self._bodies.pop(name, None)
+        self._bodies.pop(f"/World/{name}", None)
+        self._obstacle_colliders.pop(name, None)
+        self._obstacle_meshes.pop(name, None)
+        self._obstacle_errors.discard(name)
+        if self.mock:
+            return
+        import omni.usd
+
+        if self.world.scene.get_object(name) is not None:
+            self.world.scene.remove_object(name, registry_only=True)
+        stage = omni.usd.get_context().get_stage()
+        for path in (f"/World/{name}", f"/World/Physics_Materials/{name}"):
+            if stage.GetPrimAtPath(path).IsValid():
+                stage.RemovePrim(path)
 
     def request_stop(self) -> None:
         self._stop.set()
