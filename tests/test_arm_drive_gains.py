@@ -239,6 +239,7 @@ def _spawn(attrs, monkeypatch, dofs=UR):
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
     manager._shared_bases = []
     art = _Art(dofs)
     manager._resolve_usd = lambda a: ("/fake.usd", KNOWN_ASSETS.get(a.get("asset"), {}))
@@ -534,6 +535,7 @@ def test_remove_arm_clears_the_null_warning_state(monkeypatch):
     manager.mock = True
     manager._isaac = None
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
     manager._handles = {"a": ({"drive_stiffness": 100.0}, arm)}
     manager._update_arm_gains("a", {"drive_stiffness": None}, arm)
     assert "a" in manager._arm_gain_attrs

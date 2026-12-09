@@ -1337,15 +1337,15 @@ def test_suction_sensorless_holding_follows_the_attachment(manager):
     asyncio.run(scenario())
 
 
-def test_suction_reconfigure_applies_reach_and_keeps_the_authored_cup(manager):
+def test_suction_reconfigure_applies_reach_and_refuses_a_new_cup(manager):
     gripper = _suction(manager, {"cup_radius_m": 0.03})
     far = [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
     manager._register_props(far)
     assert asyncio.run(gripper.grab()) is False
-    gripper = _gripper({**SUCTION_DOWN, "cup_radius_m": 0.05, "reach_m": 0.04})
+    gripper = _gripper({**SUCTION_DOWN, "cup_radius_m": 0.03, "reach_m": 0.04})
     assert asyncio.run(gripper.grab()) is True
-    geometry = asyncio.run(gripper.get_geometries())[0]
-    assert geometry.box.dims_mm.x == pytest.approx(60.0)  # still the authored cup
+    with pytest.raises(ValueError, match="restart to change: cup_radius_m"):
+        _gripper({**SUCTION_DOWN, "cup_radius_m": 0.05})
 
 
 def test_suction_policy_metadata_is_binary(manager):

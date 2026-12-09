@@ -126,6 +126,7 @@ def env(monkeypatch):
     manager = object.__new__(SimManager)
     manager._arm_articulations = {RAIL: art}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
     manager._handles = {}
     manager._shared_bases = []
     manager.world = SimpleNamespace(reset=reset)

@@ -12,6 +12,7 @@ machines without Isaac Sim installed.
 """
 
 import hashlib
+import logging
 import math
 import os
 import queue
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+import viam.logging
 from viam.logging import getLogger
 
 from .bodies import (
@@ -1550,6 +1552,9 @@ class SimManager:
         # renamed or replacement arm can attach to the articulation left in the stage
         self._arm_usd_owners: dict[str, str] = {}
         self._arm_gain_attrs: dict[str, dict[str, Any]] = {}
+        # prim path -> what loaded its USD, so an arm taking it over with a
+        # different usd or base pose is refused instead of silently ignored
+        self._arm_usd_spawns: dict[str, dict[str, Any]] = {}
         # Bases that share an articulation with arms. WheeledRobot switches its whole
         # articulation to velocity control (stiffness 0) whenever it initializes, which
         # turns every non-wheel joint into a damper; re-apply their USD gains after resets.
@@ -2554,6 +2559,8 @@ class SimManager:
             return
 
         LOGGER.info("booting isaac sim (headless=%s)...", cfg.headless)
+        logging_before = _logging_snapshot()
+        boot_start = time.perf_counter()
         try:
             from isaacsim import SimulationApp  # isaac sim >= 4.5
         except ImportError:
@@ -2599,6 +2606,8 @@ class SimManager:
             )
 
         self._sim_app = SimulationApp(launch)
+        _restore_logging(logging_before)
+        kit_s = time.perf_counter() - boot_start
 
         try:
             import carb.settings
@@ -2643,6 +2652,7 @@ class SimManager:
                 LOGGER.exception("could not enable livestream; continuing without it")
 
         self._isaac = _import_isaac()
+        streaming_s = time.perf_counter() - boot_start - kit_s
 
         if cfg.usd_stage:
             LOGGER.info("opening stage %s", cfg.usd_stage)
@@ -2684,8 +2694,18 @@ class SimManager:
         if cfg.headless and not cfg.livestream:
             self._disable_viewport()
         self.world.reset()
+        _restore_logging(logging_before)
         self._log_physics_settings()
-        LOGGER.info("isaac sim world ready")
+        total_s = time.perf_counter() - boot_start
+        LOGGER.info(
+            "isaac sim world ready in %.1fs: kit %.1fs, livestream and imports %.1fs, "
+            "stage and %d props %.1fs",
+            total_s,
+            kit_s,
+            streaming_s,
+            len(self._prop_specs),
+            total_s - kit_s - streaming_s,
+        )
 
     def apply_lighting(self, spec: Any) -> None:
         """Make the stage's lights match the world's `lighting` (a
@@ -3743,6 +3763,13 @@ class SimManager:
             "max_payload_kg",
             "coaxial_force_limit_n",
             "shear_force_limit_n",
+            # an arm's planning and path settings live on the viam side
+            "kinematics_url",
+            "planning_geometry",
+            "visual_models",
+            "path_tolerance_delta_deg",
+            "path_max_step_deg",
+            "robot_control_freq_hz",
         }
     )
 
@@ -3770,21 +3797,30 @@ class SimManager:
     ) -> Any:
         if name in self._handles:
             old_attrs, handle = self._handles[name]
-            runtime = self._RUNTIME_KEYS | (
-                self._ARM_RUNTIME_KEYS if kind == "arm" else frozenset()
-            )
-            strip = lambda a: {k: v for k, v in a.items() if k not in runtime}
-            if strip(old_attrs) != strip(attrs):
-                LOGGER.warning(
-                    "%s %r: spawn config changed but the prim is already in the "
-                    "stage; restart the module to apply",
-                    kind,
-                    name,
-                )
+            changed = self._spawn_changes(old_attrs, attrs)
+            if kind == "arm":
+                changed -= self._ARM_RUNTIME_KEYS
+            if changed:
+                # the prim keeps its spawn config until kit restarts: fail
+                # the resource instead of running on what it replaced
+                raise _restart_required(kind, name, changed)
             return handle
+        start = time.perf_counter()
         handle = factory()
+        LOGGER.info("%s %r spawned in %.1fs", kind, name, time.perf_counter() - start)
         self._handles[name] = (dict(attrs), handle)
         return handle
+
+    def _spawn_changes(
+        self, old: Mapping[str, Any], new: Mapping[str, Any]
+    ) -> set[str]:
+        """Attributes that differ between two spawn configs, runtime-only
+        keys aside."""
+        return {
+            key
+            for key in set(old) | set(new)
+            if key not in self._RUNTIME_KEYS and old.get(key) != new.get(key)
+        }
 
     def _usd_exists(self, path: str) -> bool | None:
         """True/False if we can check, None if omni.client is unavailable."""
@@ -3843,8 +3879,21 @@ class SimManager:
             self.run(lambda: self._resolve_usd(attrs), timeout=URDF_IMPORT_TIMEOUT_S)
         return self.run(create, timeout=120.0)
 
+    # arm attributes a spawned handle takes without a restart
+    _ARM_LIVE_KEYS = frozenset(
+        {"max_joint_deg_s", "max_joint_deg_s2", "is_moving_velocity_threshold_rad_s"}
+    )
+
     def create_arm(self, name: str, attrs: dict[str, Any]) -> "ArmHandle":
         self._require_booted()
+        entry = self._handles.get(name)
+        if entry is not None:
+            old_attrs, handle = entry
+            changed = self._spawn_changes(old_attrs, attrs)
+            if changed and changed <= self._ARM_LIVE_KEYS:
+                self.run(lambda: handle.apply_live_attrs(attrs))
+                self._handles[name] = (dict(attrs), handle)
+                return handle
         if self.mock:
             factory = lambda: MockArmHandle(self, name, attrs)
         else:
@@ -3945,6 +3994,11 @@ class SimManager:
                 # the stage, so take over the articulation instead of re-loading.
                 # The robot is live and not ours to disturb: author the USD
                 # and default state only, no joint writes.
+                loaded = self._arm_usd_spawns.get(prim_path)
+                if loaded is not None:
+                    changed = self._spawn_changes(loaded, _arm_usd_spawn(usd, attrs))
+                    if changed:
+                        raise _restart_required("arm", name, changed)
                 pose = self._check_shared_initial_pose(name, attrs, meta, prim_path)
                 if pose is not None:  # seed the handle from the clamped values
                     attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
@@ -4056,6 +4110,7 @@ class SimManager:
         self._arm_articulations[prim_path] = art
         if usd:
             self._arm_usd_owners[prim_path] = name
+            self._arm_usd_spawns[prim_path] = _arm_usd_spawn(usd, attrs)
         return handle
 
     @staticmethod
@@ -5222,12 +5277,7 @@ class SimManager:
         existing = self._handles.get(name)
         if existing is not None:
             old_attrs, handle = existing
-            changed = {
-                key
-                for key in set(old_attrs) | set(attrs)
-                if key not in self._RUNTIME_KEYS
-                and old_attrs.get(key) != attrs.get(key)
-            }
+            changed = self._spawn_changes(old_attrs, attrs)
             if not changed:
                 return handle
             restart_required = changed - self._CAMERA_MUTABLE_KEYS
@@ -5265,10 +5315,7 @@ class SimManager:
             ):
                 restart_required.add("fov_deg")
             if restart_required:
-                fields = ", ".join(sorted(restart_required))
-                raise ValueError(
-                    f"camera {name!r} requires a module restart to change: {fields}"
-                )
+                raise _restart_required("camera", name, restart_required)
             if not isinstance(handle, CameraHandle):
                 raise TypeError(f"cached resource {name!r} is not a camera")
 
@@ -6433,6 +6480,62 @@ def _prim_name(name: str) -> str:
     return "".join(c if c.isalnum() or c == "_" else "_" for c in name)
 
 
+def _logging_snapshot() -> tuple[int, dict[str, tuple[bool, int, list]]]:
+    """The global logging.disable level and each viam logger's state."""
+    return logging.root.manager.disable, {
+        name: (logger.disabled, logger.level, list(logger.handlers))
+        for name, logger in viam.logging.LOGGERS.items()
+    }
+
+
+def _restore_logging(snapshot: tuple[int, dict[str, tuple[bool, int, list]]]) -> None:
+    """Undo what kit's boot did to Python logging. Without this the module's
+    own logs stop reaching viam-server once SimulationApp starts. Logs what
+    it had to undo, so the cause shows up in the machine's logs."""
+    disable, loggers = snapshot
+    changed = []
+    if logging.root.manager.disable != disable:
+        changed.append(f"logging.disable({logging.root.manager.disable})")
+        logging.disable(disable)
+    for name, (disabled, level, handlers) in loggers.items():
+        logger = viam.logging.LOGGERS[name]
+        if (logger.disabled, logger.level, logger.handlers) != (disabled, level, handlers):
+            changed.append(f"{name} (disabled={logger.disabled}, level={logger.level}, "
+                           f"{len(logger.handlers)} handlers)")
+            logger.disabled = disabled
+            logger.setLevel(level)
+            logger.handlers[:] = handlers
+    module_handler = next(
+        (h for h in LOGGER.handlers if isinstance(h, viam.logging._ModuleHandler)), None
+    )
+    if module_handler is not None and not module_handler._worker._thread.is_alive():
+        # Something in kit's boot runs logging.shutdown() (dictConfig does),
+        # which closes viam's handler: its send thread stops but the handler
+        # stays attached, so every later record is dropped. Build new ones.
+        # ponytail: reaches into viam.logging internals; drop once the SDK
+        # survives a closed handler
+        viam.logging._SingletonEventLoopThread._instance = None
+        viam.logging._addHandlers(viam.logging.LOGGERS.values())
+        changed.append("viam's module log handler was closed")
+    if changed:
+        LOGGER.warning("restored Python logging changed by kit: %s", "; ".join(changed))
+
+
+def _restart_required(kind: str, name: str, fields: set[str]) -> ValueError:
+    return ValueError(
+        f"{kind} {name!r} requires a module restart to change: "
+        + ", ".join(sorted(fields))
+    )
+
+
+def _arm_usd_spawn(usd: str, attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """What an arm that loads a USD fixes in the stage: the resolved file
+    (a new package version is a new path) and the base it was posed on."""
+    spawn = {k: attrs.get(k) for k in ("position", "orientation_wxyz", "fixed_base_link")}
+    spawn["usd"] = usd
+    return spawn
+
+
 def _body_key(prim_path: str) -> str:
     """A name for a body attached by prim path that is unique per path:
     /World/A/hull -> World_A_hull."""
@@ -6571,6 +6674,21 @@ class ArmHandle:
 
     def get_joint_positions(self) -> list[float]:  # radians
         raise NotImplementedError
+
+    def apply_live_attrs(self, attrs: Mapping[str, Any]) -> None:
+        """Sim thread: take new velocity and acceleration limits."""
+        deg_s = attrs.get("max_joint_deg_s")
+        deg_s2 = attrs.get("max_joint_deg_s2")
+        self._max_joint_rad_s = math.radians(float(deg_s)) if deg_s is not None else None
+        self._max_joint_acceleration_rad_s2 = (
+            math.radians(float(deg_s2)) if deg_s2 is not None else None
+        )
+        self._is_moving_velocity_threshold_rad_s = float(
+            attrs.get(
+                "is_moving_velocity_threshold_rad_s",
+                DEFAULT_ARM_IS_MOVING_VELOCITY_THRESHOLD_RAD_S,
+            )
+        )
 
     def _positions_on_sim_thread(self) -> list[float]:
         """Read joint positions (radians) while already on the sim thread."""
