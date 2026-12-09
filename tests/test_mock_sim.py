@@ -82,6 +82,7 @@ def test_world_boots_and_status(world):
         "real_time_factor",
         "step_ms",
         "loop_ms",
+        "tasks_ms",
         "render_hz",
     }
     assert set(status["perf_totals"]) == {

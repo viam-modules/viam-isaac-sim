@@ -589,8 +589,8 @@ class StepStats:
         self._window_s = window_s
         self._clock = clock
         self._lock = threading.Lock()
-        # (recorded_at, step_s, loop_s, sim_dt)
-        self._samples: deque[tuple[float, float, float, float]] = deque()
+        # (recorded_at, step_s, loop_s, sim_dt, tasks_s)
+        self._samples: deque[tuple[float, float, float, float, float]] = deque()
         # cumulative since boot; never pruned
         self._loops = 0
         self._loop_s = 0.0
@@ -600,10 +600,12 @@ class StepStats:
         self._playing_loops = 0
         self._playing_step_s = 0.0
 
-    def record(self, step_s: float, loop_s: float, sim_dt: float) -> None:
+    def record(
+        self, step_s: float, loop_s: float, sim_dt: float, tasks_s: float = 0.0
+    ) -> None:
         now = self._clock()
         with self._lock:
-            self._samples.append((now, step_s, loop_s, sim_dt))
+            self._samples.append((now, step_s, loop_s, sim_dt, tasks_s))
             self._loops += 1
             self._loop_s += loop_s
             self._step_s += step_s
@@ -637,12 +639,15 @@ class StepStats:
                 "real_time_factor": 0.0,
                 "step_ms": 0.0,
                 "loop_ms": 0.0,
+                "tasks_ms": 0.0,
                 "render_hz": 0.0,
             }
         return {
             "real_time_factor": sum(s[3] for s in samples) / wall,
             "step_ms": 1000.0 * sum(s[1] for s in samples) / n,
             "loop_ms": 1000.0 * wall / n,
+            # sim-thread work queued by viam calls (camera reads, world state)
+            "tasks_ms": 1000.0 * sum(s[4] for s in samples) / n,
             "render_hz": n / wall,
         }
 
@@ -1541,6 +1546,8 @@ class SimManager:
         self._loop_index = 0  # main_loop iterations started
         self._mock_sim_time_s = 0.0
         self._stats = StepStats()
+        # queued-task qualname -> [calls, seconds] since boot
+        self._task_totals: dict[str, list] = {}
         # component name -> (spawn attrs, handle). viam-server rebuilds
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
@@ -1854,7 +1861,9 @@ class SimManager:
             else:
                 pacer = None
             self._loop_index += 1
+            tasks_start = time.perf_counter()
             self._drain_tasks()
+            tasks_s = time.perf_counter() - tasks_start
             now = time.monotonic()
             dt = now - last
             last = now
@@ -1887,7 +1896,7 @@ class SimManager:
                     self._capture_after_render()
                 if pacer is not None:
                     pacer.after_step(self.cfg.resolved_rendering_dt())
-            self._stats.record(step_s, time.perf_counter() - loop_start, sim_dt)
+            self._stats.record(step_s, time.perf_counter() - loop_start, sim_dt, tasks_s)
 
         if self._episode_id is not None:
             try:
@@ -1908,10 +1917,17 @@ class SimManager:
             except queue.Empty:
                 return
             if fut.set_running_or_notify_cancel():
+                start = time.perf_counter()
                 try:
                     fut.set_result(fn())
                 except BaseException as e:
                     fut.set_exception(e)
+                # which callers cost the loop: status()["task_totals"]
+                total = self._task_totals.setdefault(
+                    getattr(fn, "__qualname__", "?"), [0, 0.0]
+                )
+                total[0] += 1
+                total[1] += time.perf_counter() - start
 
     def run_after_next_step(self, fn: Callable[[], Any], steps: int = 1) -> Future:
         """Sim thread only: run fn after `steps` more world.steps and resolve
@@ -3333,6 +3349,12 @@ class SimManager:
             "error": str(self._boot_error) if self._boot_error else "",
             "perf": self._stats.snapshot(),
             "perf_totals": self._stats.totals(),
+            "task_totals": {
+                name: {"calls": calls, "s": round(seconds, 3)}
+                for name, (calls, seconds) in sorted(
+                    self._task_totals.items(), key=lambda kv: -kv[1][1]
+                )[:10]
+            },
         }
         if self.cfg is not None:
             out["settings"] = {
@@ -3746,19 +3768,33 @@ class SimManager:
             return _vector3(pose["position"], "position"), _quaternion(
                 pose["orientation_wxyz"], "orientation_wxyz"
             )
+        spec = self._prop_specs.get(name)
+        # a dynamic cube's pose comes from physics; everything else is in USD
         scene_object = (
-            self.world.scene.get_object(name) if name in self._prop_specs else None
+            self.world.scene.get_object(name)
+            if spec is not None and not spec.get("fixed")
+            else None
         )
-        target = (
-            scene_object
-            if scene_object is not None
-            else self._isaac.SingleXFormPrim(
-                prim_path, reset_xform_properties=False
+        if scene_object is not None:
+            position, orientation = scene_object.get_world_pose()
+            return _vector3(position, "position"), _quaternion(
+                orientation, "orientation_wxyz"
             )
+        # Read USD directly: building a SingleXFormPrim per prim per tick
+        # dominated the world state sync. Same source: that wrapper and a
+        # fixed cube read the prim's USD transform too.
+        import omni.usd
+        from pxr import Gf, Usd, UsdGeom
+
+        prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
+        if not prim.IsValid():
+            raise ValueError(f"prim not found: {prim_path}")
+        transform = Gf.Transform(
+            UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
         )
-        position, orientation = target.get_world_pose()
-        return _vector3(position, "position"), _quaternion(
-            orientation, "orientation_wxyz"
+        quat = transform.GetRotation().GetQuat()
+        return _vector3(transform.GetTranslation(), "position"), _quaternion(
+            (quat.GetReal(), *quat.GetImaginary()), "orientation_wxyz"
         )
 
     def _obstacle_collider(

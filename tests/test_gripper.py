@@ -1473,25 +1473,6 @@ def test_isaac_suction_weld_reads_nested_body_without_rewriting_xform_ops(
     ]
 
 
-def test_obstacle_pose_fallback_reads_without_rewriting_xform_ops():
-    """A usd prop is not a scene object; the fallback prim read must not
-    reset its xform ops (a stage edit while playing)."""
-    calls = []
-    stub = SimpleNamespace(
-        mock=False,
-        _prop_specs={"carton": {}},
-        world=SimpleNamespace(
-            scene=SimpleNamespace(get_object=lambda name: None)
-        ),
-        _isaac=SimpleNamespace(SingleXFormPrim=_recording_xform(calls)),
-    )
-    position, _orientation = sim_manager.SimManager._obstacle_pose(
-        stub, "carton", "/World/carton"
-    )
-    assert position == pytest.approx((0.0, 0.0, 0.5))
-    assert calls == [("/World/carton", {"reset_xform_properties": False})]
-
-
 def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
     """get_prop_pose on a usd prop (not a scene object) must not reset its
     xform ops either: it is called while playing, e.g. to check a suction target."""
