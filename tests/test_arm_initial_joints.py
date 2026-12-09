@@ -338,6 +338,7 @@ def _spawn(monkeypatch, attrs, author=None):
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
     manager._arm_usd_spawns = {}
+    manager._attached = {}
     manager._shared_bases = []
     manager._resolve_usd = lambda a: ("/fake/arm.usd", KNOWN_ASSETS.get(a.get("asset"), {}))
     manager._require_prim = lambda path: None

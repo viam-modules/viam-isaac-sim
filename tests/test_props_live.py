@@ -42,12 +42,44 @@ def test_timing_and_lighting_apply_live(sim):
     assert sim.cfg.dome_light is True
 
 
-def test_stage_and_launch_changes_still_need_a_restart(sim):
-    with pytest.raises(ValueError, match="restart to change: headless, usd_stage"):
+def test_launch_changes_still_need_a_restart(sim):
+    with pytest.raises(ValueError, match="restart to change: headless$"):
         sim.ensure_booted(
             SimConfig(mock=True, headless=False, usd_stage="/a.usd", props=[TRAY, PEG])
         )
     assert sim.cfg.usd_stage is None
+
+
+class _Thruster:
+    """Stands in for a component model: attaches in reconfigure."""
+
+    def __init__(self, sim, name, calls):
+        self.name, self._sim, self._calls = name, sim, calls
+        self._handle = None
+
+    def reconfigure(self, config, dependencies):
+        self._calls.append(self.name)
+        self._handle = self._sim.create_motor(self.name, config)
+        self._sim.attached(self, config, dependencies)
+
+
+def test_a_new_stage_rebuilds_props_and_reattaches_components_in_order(sim):
+    calls = []
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+    first = _Thruster(sim, "first", calls)
+    second = _Thruster(sim, "second", calls)
+    first.reconfigure({"prop": "peg"}, {})
+    second.reconfigure({"prop": "nut"}, {})
+    old_handle, old_peg = first._handle, sim._bodies["peg"]
+    calls.clear()
+
+    sim.ensure_booted(SimConfig(mock=True, usd_stage="/room.usda", props=[TRAY, PEG, NUT]))
+
+    assert sim.cfg.usd_stage == "/room.usda"
+    assert calls == ["first", "second"]
+    assert first._handle is not old_handle
+    assert sim._bodies["peg"] is not old_peg
+    assert first._handle.body is sim._bodies["peg"]
 
 
 def test_dropping_a_kit_setting_needs_a_restart(sim):

@@ -144,6 +144,7 @@ class IsaacCamera(Camera, EasyResource):
         depth_first = bool(attrs.pop("depth_first", False))
         # create_camera may raise (restart required); only commit state after it
         self._handle = SimManager.get().create_camera(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
         self._max_depth_m = float(max_depth) if max_depth is not None else None
         self._depth = bool(attrs.get("depth", False))
         self._depth_first = depth_first

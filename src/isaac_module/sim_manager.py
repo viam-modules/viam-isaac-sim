@@ -12,6 +12,7 @@ machines without Isaac Sim installed.
 """
 
 import dataclasses
+import weakref
 import hashlib
 import logging
 import math
@@ -1553,6 +1554,9 @@ class SimManager:
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
         self._reset_epoch = 0  # bumped by every world reset
+        # component name -> (model, its config, its dependencies), in attach
+        # order, so a stage rebuild can re-run each one's reconfigure
+        self._attached: dict[str, tuple[weakref.ref, Any, Any]] = {}
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -1648,11 +1652,10 @@ class SimManager:
             "livestream_height",
             "livestream_public_ip",
             "capture_after_render",
-            "usd_stage",
-            "water",
-            "isaac_default_environment",
         }
     )
+    # world settings that need a new stage: rebuilt inside the running kit
+    _WORLD_REBUILD_KEYS = frozenset({"usd_stage", "water", "isaac_default_environment"})
     _WORLD_TIMING_KEYS = frozenset({"physics_dt", "rendering_dt", "capture_rate_hz"})
 
     def _reconfigure_world(self, old: SimConfig, new: SimConfig) -> None:
@@ -1674,12 +1677,105 @@ class SimManager:
             )
         if changed & self._WORLD_TIMING_KEYS and self._episode_id is not None:
             raise RuntimeError("world timing cannot change during episode capture")
+        if changed & self._WORLD_REBUILD_KEYS:
+            self._rebuild_world(old, new)
+            return
         self.update_props(new.props)
         if changed:
             if not self.mock:
                 self.run(lambda: self._apply_world_settings(old, new, new_kit))
             LOGGER.info("world settings applied live: %s", ", ".join(sorted(changed)))
         self.cfg = new
+
+    def attached(self, model: Any, config: Any, dependencies: Any) -> None:
+        """A component model attached to the sim with this config; a stage
+        rebuild re-runs its reconfigure with it."""
+        # ponytail: a weakref, since cameras, grippers and bases have no
+        # close() to forget them by; a removed one lingers until collected.
+        self._attached[model.name] = (weakref.ref(model), config, dependencies)
+
+    def _rebuild_world(self, old: SimConfig, new: SimConfig) -> None:
+        """Build a new stage in the running kit (no ~40 s kit restart), then
+        re-attach every component in the order it first attached, so an arm
+        is back before the gripper or camera mounted on it."""
+        if self._episode_id is not None:
+            raise RuntimeError("the stage cannot be rebuilt during episode capture")
+        start = time.perf_counter()
+        self._parse_props(new.props)  # refuse bad props before tearing down
+        models = []
+        for model_ref, config, dependencies in self._attached.values():
+            model = model_ref()
+            if model is not None:
+                model._handle = None  # "not attached" until it is again
+                models.append((model, config, dependencies))
+        self.cfg = new
+        self.run(self._replace_stage, timeout=300.0)
+        if not self.mock:
+            new_kit = kit_settings_for(new.render_quality, new.kit_settings)
+            self.run(lambda: self._apply_world_settings(old, new, new_kit))
+        failed = []
+        for model, config, dependencies in models:
+            try:
+                model.reconfigure(config, dependencies)
+            except Exception:
+                LOGGER.exception("%s could not re-attach to the rebuilt stage", model.name)
+                failed.append(model.name)
+        LOGGER.info(
+            "stage rebuilt in %.1fs with %d props and %d components%s",
+            time.perf_counter() - start,
+            len(self._prop_specs),
+            len(models) - len(failed),
+            f"; failed to re-attach: {', '.join(failed)}" if failed else "",
+        )
+
+    def _replace_stage(self) -> None:
+        """Sim thread: drop everything bound to the current stage and build
+        the configured one."""
+        cfg = self.cfg
+        assert cfg is not None
+        if not self.mock:
+            self.world.stop()
+            for _, handle in self._handles.values():
+                release = getattr(handle, "release", None)
+                if release is not None:
+                    try:
+                        release()
+                    except Exception:
+                        LOGGER.exception("could not release a handle before the rebuild")
+            self.world.clear_all_callbacks()
+            self._isaac.World.clear_instance()
+            if not cfg.usd_stage:
+                self._isaac.create_new_stage()
+        self._step_callbacks.clear()
+        self._render_callbacks.clear()
+        for _, _, future in self._after_step:
+            if not future.done():
+                future.set_exception(RuntimeError("the stage was rebuilt"))
+        self._after_step.clear()
+        if self._added_usd:
+            LOGGER.warning(
+                "add_usd prims are not in the rebuilt stage: %s",
+                ", ".join(sorted(self._added_usd)),
+            )
+        for state in (
+            self._handles,
+            self._arm_articulations,
+            self._arm_usd_owners,
+            self._arm_usd_spawns,
+            self._added_usd,
+            self._obstacle_colliders,
+            self._obstacle_meshes,
+            self._obstacle_errors,
+            self._bodies,
+        ):
+            state.clear()
+        self._shared_bases.clear()
+        self._register_props(cfg.props)
+        if self.mock:
+            for prop in self._prop_specs.values():
+                self._mock_body_for_prop(prop)
+        else:
+            self._build_stage(cfg)
 
     def _apply_world_settings(
         self, old: SimConfig, new: SimConfig, kit_settings: Mapping[str, KitValue]
@@ -2827,6 +2923,25 @@ class SimManager:
         self._isaac = _import_isaac()
         streaming_s = time.perf_counter() - boot_start - kit_s
 
+        self._build_stage(cfg)
+        if cfg.headless and not cfg.livestream:
+            self._disable_viewport()
+        _restore_logging(logging_before)
+        self._log_physics_settings()
+        total_s = time.perf_counter() - boot_start
+        LOGGER.info(
+            "isaac sim world ready in %.1fs: kit %.1fs, livestream and imports %.1fs, "
+            "stage and %d props %.1fs",
+            total_s,
+            kit_s,
+            streaming_s,
+            len(self._prop_specs),
+            total_s - kit_s - streaming_s,
+        )
+
+    def _build_stage(self, cfg: SimConfig) -> None:
+        """Sim thread: open or fill the stage, make the World and spawn props."""
+        kit_settings = kit_settings_for(cfg.render_quality, cfg.kit_settings)
         if cfg.usd_stage:
             LOGGER.info("opening stage %s", cfg.usd_stage)
             self._isaac.open_stage(cfg.usd_stage)
@@ -2864,21 +2979,7 @@ class SimManager:
                 self._add_fallback_lighting()
         for prop in self._prop_specs.values():
             self._spawn_prop(prop)
-        if cfg.headless and not cfg.livestream:
-            self._disable_viewport()
         self.world.reset()
-        _restore_logging(logging_before)
-        self._log_physics_settings()
-        total_s = time.perf_counter() - boot_start
-        LOGGER.info(
-            "isaac sim world ready in %.1fs: kit %.1fs, livestream and imports %.1fs, "
-            "stage and %d props %.1fs",
-            total_s,
-            kit_s,
-            streaming_s,
-            len(self._prop_specs),
-            total_s - kit_s - streaming_s,
-        )
 
     def apply_lighting(self, spec: Any) -> None:
         """Make the stage's lights match the world's `lighting` (a
@@ -5633,6 +5734,7 @@ class SimManager:
         """Tear down a closed lidar so a rename or re-add with new settings
         builds a fresh sensor instead of being refused."""
         entry = self._handles.pop(name, None)
+        self._attached.pop(name, None)
         if entry is None or self.mock:
             return
 
@@ -6110,6 +6212,7 @@ class SimManager:
         """Forget a component's handle when viam-server closes it, so a
         renamed or removed resource does not leave a stale entry behind."""
         self._handles.pop(name, None)
+        self._attached.pop(name, None)
 
     def remove_arm(self, name: str) -> None:
         """Forget a closed arm's handle and release any USD it loaded. The
@@ -6761,10 +6864,19 @@ def _import_isaac():
     ns.World = World
 
     try:
-        from isaacsim.core.utils.stage import add_reference_to_stage, open_stage
+        from isaacsim.core.utils.stage import (
+            add_reference_to_stage,
+            create_new_stage,
+            open_stage,
+        )
     except ImportError:
-        from omni.isaac.core.utils.stage import add_reference_to_stage, open_stage
+        from omni.isaac.core.utils.stage import (
+            add_reference_to_stage,
+            create_new_stage,
+            open_stage,
+        )
     ns.add_reference_to_stage = add_reference_to_stage
+    ns.create_new_stage = create_new_stage
     ns.open_stage = open_stage
 
     try:
@@ -9014,6 +9126,20 @@ class IsaacCameraHandle(CameraHandle):
 
     def reconfigure(self, attrs: dict[str, Any]) -> None:
         _apply_camera_configuration(self._cam, attrs)
+
+    def release(self) -> None:
+        """Sim thread, before a stage rebuild: free the render product."""
+        try:
+            self._cam.destroy()
+        except Exception:
+            # Isaac Sim 5.0: once one camera is destroyed, the others'
+            # annotators point into a torn-down synthetic data graph and
+            # detach raises before their render product is freed.
+            # ponytail: reaches into Camera._render_product; no public accessor.
+            product = getattr(self._cam, "_render_product", None)
+            if product is None:
+                raise
+            product.destroy()
 
     # Steps to wait after resume before reading. With the render product
     # switched off while paused, its annotators still hold the pre-pause
