@@ -259,7 +259,7 @@ Each light:
 | `type` | string | `"directional"` | `"directional"` (parallel rays, like the sun), `"spot"` or `"point"`. |
 | `position` | [x, y, z] | see description | Meters, in the world frame. A directional light pointing down defaults to 3 m up along its ray through the world origin (`[0, 0, 3]` for a light straight down); anything else defaults to `[0, 0, 3]`. Only spot and point lights depend on it. |
 | `direction` | [x, y, z] | `[0, 0, -1]` | Where it points; any length but zero. A point light ignores it. |
-| `color` | [r, g, b] | `[0.7, 0.7, 0.7]` | 0 to 1; also its brightness. A directional light with the default color is as bright as Isaac's default sun. |
+| `color` | [r, g, b] | `[0.7, 0.7, 0.7]` | 0 to 1; also its brightness, which scales linearly with it. The default was tuned to light a scene well as its only light. |
 | `shadows` | bool | `true` | Whether it casts shadows. |
 | `cutoff_deg` | float | `45` | `"spot"` only: the cone's half-angle, up to 90. |
 

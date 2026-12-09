@@ -14,8 +14,8 @@ Setting `lights` replaces the module's default lights (those of Isaac's
 default environment, or the fallback lights added without it); [] leaves the
 world unlit apart from `dome_light` and any lights in a `usd_stage`.
 keep_default_light keeps the default lights alongside. A light's color is also
-its brightness: the default [0.7, 0.7, 0.7] directional light is as bright as
-Isaac's default sun.
+its brightness, scaling linearly; the default [0.7, 0.7, 0.7] was tuned to
+look right as a scene's only light.
 
 MuJoCo's other lighting keys (headlight, skybox, shadows, shadow_size,
 reflections, antialias) have no Isaac equivalent here; they are accepted so a
@@ -37,9 +37,11 @@ LIGHT_TYPES = ("directional", "spot", "point")
 DEFAULT_COLOR = (0.7, 0.7, 0.7)
 DEFAULT_CUTOFF_DEG = 45.0
 DEFAULT_HEIGHT_M = 3.0
-# Isaac's fallback DistantLight is 3000 with white light; the default color
-# (0.7 grey) gives the same, so a ported MuJoCo light looks like Isaac's sun
-DIRECTIONAL_INTENSITY = 3000.0 / 0.7
+# Tuned by eye in a camera image: Isaac's fallback sun (3000) was far too
+# bright as the only light, and color [0.15]*3 at that scale looked right. The
+# default color (0.7 grey) gives that brightness
+DEFAULT_LIGHT_INTENSITY = 3000.0 * 0.15
+DIRECTIONAL_INTENSITY = DEFAULT_LIGHT_INTENSITY / 0.7
 # Spot and point lights are normalized sphere lights, whose illuminance at
 # distance d is about intensity / (4 d^2): this matches the directional light
 # at 2 m
