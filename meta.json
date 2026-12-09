@@ -48,6 +48,11 @@
       "model": "viam-labs:isaac-sim:movement_sensor",
       "api": "rdk:component:movement_sensor",
       "short_description": "GPS, IMU and compass readings from a simulated rigid body"
+    },
+    {
+      "model": "viam-labs:isaac-sim:obstacle",
+      "api": "rdk:component:generic",
+      "short_description": "A fixed box, sphere or capsule that both Isaac Sim and Viam's motion planner see"
     }
   ],
   "entrypoint": "run.sh",
