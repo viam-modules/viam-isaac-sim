@@ -1153,6 +1153,8 @@ class SimManager:
         # prims added with add_usd, by obstacle name: {"prim_path", "position",
         # "world_state", "collider"}
         self._added_usd: dict[str, dict[str, Any]] = {}
+        # the world's `lighting`, as last applied (lighting.LightingSpec)
+        self._lighting: Any = None
         # what each prop publishes to a world state store, computed on first
         # use: obstacle name -> Collider (None: none could be worked out) and
         # obstacle name -> PLY bytes (None: no usable mesh)
@@ -2263,6 +2265,34 @@ class SimManager:
         self.world.reset()
         self._log_physics_settings()
         LOGGER.info("isaac sim world ready")
+
+    def apply_lighting(self, spec: Any) -> None:
+        """Make the stage's lights match the world's `lighting` (a
+        lighting.LightingSpec). Runs on every world reconfigure; an unchanged
+        spec is left alone."""
+        from . import lighting
+
+        self._require_booted()
+        if spec == self._lighting:
+            return
+        for key in spec.ignored:
+            LOGGER.warning(
+                "lighting.%s has no effect in isaac-sim; it is ignored", key
+            )
+
+        def _apply() -> None:
+            if not self.mock:
+                lighting.author(self.world.stage, spec)
+            self._lighting = spec
+
+        self.run(_apply, timeout=60.0)
+        if spec.lights is not None:
+            LOGGER.info(
+                "lighting: %d light(s)%s%s",
+                len(spec.lights),
+                "" if spec.replaces_default_lights else ", default lights kept",
+                "".join(f"; {line}" for line in lighting.describe(spec)),
+            )
 
     def _spawn_water(self, water: dict[str, Any]) -> None:
         """A visual-only water surface plus a seabed collider under it."""
