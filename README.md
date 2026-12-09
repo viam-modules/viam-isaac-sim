@@ -193,6 +193,7 @@ origin), since the module can't resolve the parent's pose.
 | `livestream_public_ip` | _auto-detected_ | IP advertised to streaming clients |
 | `livestream_width` / `livestream_height` | `1280` / `720` | streamed resolution |
 | `dome_light` | `false` | add a neutral dome light at `/World/DomeLight` with intensity 1000 |
+| `lighting` | _Isaac's default lights_ | lights set the same way as in `viam-labs:mujoco-sim`; see [Lighting](#lighting) |
 | `usd_stage` | _empty stage + ground plane_ | USD file or omniverse:// URL to open |
 | `physics_dt` | `1/60` | physics step size in seconds |
 | `rendering_dt` | one render per capture sample | render period in seconds; must be an integer multiple of `physics_dt`. Defaults to `1/capture_rate_hz` when that is a whole number of physics steps (`1/20` for 20 Hz capture at 60 Hz physics), else `physics_dt`. Set it explicitly to `physics_dt` for a smooth livestream |
@@ -233,6 +234,49 @@ restores configured spawn poses. Pose changes zero linear and angular velocity.
 Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
+
+### Lighting
+
+`lighting` adds lights to the world. It takes the same config as the
+`viam-labs:mujoco-sim` world, so a MuJoCo world's lights work here unchanged.
+Without it, the world keeps Isaac's default lights.
+
+```json
+"lighting": {
+  "lights": [
+    {"type": "directional", "direction": [0, 1, 0], "position": [0, -6.8, 1.25]},
+    {"type": "spot", "position": [0.5, 0, 1.5], "direction": [0, 0, -1], "cutoff_deg": 40, "shadows": false}
+  ]
+}
+```
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `lights` | list | Isaac's default lights | The world's lights. Setting it switches off the module's default lights (those of Isaac's default environment, or the fallback lights added without it). `[]` leaves the world unlit apart from `dome_light` and any lights in a `usd_stage`, which are never switched off. |
+| `keep_default_light` | bool | `false` | Keep the default lights as well as `lights`. |
+
+Each light:
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `type` | string | `"directional"` | `"directional"` (parallel rays, like the sun), `"spot"` or `"point"`. |
+| `position` | [x, y, z] | see description | Meters, in the world frame. A directional light pointing down defaults to 3 m up along its ray through the world origin (`[0, 0, 3]` for a light straight down); anything else defaults to `[0, 0, 3]`. Only spot and point lights depend on it. |
+| `direction` | [x, y, z] | `[0, 0, -1]` | Where it points; any length but zero. A point light ignores it. |
+| `color` | [r, g, b] | `[0.7, 0.7, 0.7]` | 0 to 1; also its brightness, which scales linearly with it. The default was tuned to light a scene well as its only light. |
+| `shadows` | bool | `true` | Whether it casts shadows. |
+| `cutoff_deg` | float | `45` | `"spot"` only: the cone's half-angle, up to 90. |
+
+Lights are rebuilt whenever the world is reconfigured, so editing them takes
+effect without restarting the module. Unlike the rest of the world config,
+they don't need a restart. They are under `/World/Lights`. Spot and point
+lights are 5 cm sphere lights, as bright at 2 m as a default directional
+light. With the default lights off, the sky is black, as in MuJoCo.
+
+MuJoCo's other lighting keys (`headlight`, `skybox`, `shadows`,
+`shadow_size`, `reflections`, `antialias`) are accepted, so a MuJoCo config
+still loads, but have no effect here; each is logged as a warning. For global
+shadows and reflections, use `kit_settings`, for example
+`{"/rtx/reflections/enabled": false}`.
 
 ### World state store
 
