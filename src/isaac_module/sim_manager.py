@@ -1613,23 +1613,11 @@ class SimManager:
     # ------------------------------------------------------------------
 
     def ensure_booted(self, cfg: SimConfig) -> None:
-        """Boot the simulator once. Later, apply a changed props list live;
-        any other world change needs a module restart."""
+        """Boot the simulator once. Later, apply what a running sim can take
+        (props, timing, lighting, kit settings); the rest needs a restart."""
         if self._booted.is_set():
             if self.cfg is not None and self.cfg != cfg:
-                changed = {
-                    f.name
-                    for f in dataclasses.fields(cfg)
-                    if f.name != "props"
-                    and getattr(cfg, f.name) != getattr(self.cfg, f.name)
-                }
-                if changed:
-                    raise ValueError(
-                        "the isaac sim world requires a module restart to change: "
-                        + ", ".join(sorted(changed))
-                    )
-                self.update_props(cfg.props)
-                self.cfg = cfg
+                self._reconfigure_world(self.cfg, cfg)
             return
         if self._boot_error is not None:
             raise RuntimeError(
@@ -1642,6 +1630,75 @@ class SimManager:
             raise TimeoutError(f"isaac sim did not boot within {cfg.boot_timeout}s")
         if self._boot_error is not None:
             raise RuntimeError(f"isaac sim failed to boot: {self._boot_error}")
+
+    # world settings fixed when kit launches or the stage is built
+    _WORLD_RESTART_KEYS = frozenset(
+        {
+            "mock",
+            "headless",
+            "livestream",
+            "livestream_width",
+            "livestream_height",
+            "livestream_public_ip",
+            "capture_after_render",
+            "usd_stage",
+            "water",
+            "isaac_default_environment",
+        }
+    )
+    _WORLD_TIMING_KEYS = frozenset({"physics_dt", "rendering_dt", "capture_rate_hz"})
+
+    def _reconfigure_world(self, old: SimConfig, new: SimConfig) -> None:
+        changed = {
+            f.name
+            for f in dataclasses.fields(new)
+            if f.name != "props" and getattr(new, f.name) != getattr(old, f.name)
+        }
+        restart = changed & self._WORLD_RESTART_KEYS
+        old_kit = kit_settings_for(old.render_quality, old.kit_settings)
+        new_kit = kit_settings_for(new.render_quality, new.kit_settings)
+        if set(old_kit) - set(new_kit):
+            # carb has no "unset": a dropped setting would keep its value
+            restart |= changed & {"kit_settings", "render_quality"}
+        if restart:
+            raise ValueError(
+                "the isaac sim world requires a module restart to change: "
+                + ", ".join(sorted(restart))
+            )
+        if changed & self._WORLD_TIMING_KEYS and self._episode_id is not None:
+            raise RuntimeError("world timing cannot change during episode capture")
+        self.update_props(new.props)
+        if changed:
+            if not self.mock:
+                self.run(lambda: self._apply_world_settings(old, new, new_kit))
+            LOGGER.info("world settings applied live: %s", ", ".join(sorted(changed)))
+        self.cfg = new
+
+    def _apply_world_settings(
+        self, old: SimConfig, new: SimConfig, kit_settings: Mapping[str, KitValue]
+    ) -> None:
+        """Sim thread: push changed world settings into the running sim."""
+        rendering_dt = new.resolved_rendering_dt()
+        if (new.physics_dt, rendering_dt) != (old.physics_dt, old.resolved_rendering_dt()):
+            self.world.set_simulation_dt(physics_dt=new.physics_dt, rendering_dt=rendering_dt)
+        if new.dome_light != old.dome_light:
+            import omni.usd
+            from pxr import Sdf, UsdLux
+
+            stage = omni.usd.get_context().get_stage()
+            if new.dome_light:
+                light = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
+                light.CreateIntensityAttr(1000.0)
+            else:
+                stage.RemovePrim("/World/DomeLight")
+        if kit_settings != kit_settings_for(old.render_quality, old.kit_settings):
+            self._apply_kit_settings(kit_settings)
+        if new.kit_log_level != old.kit_log_level:
+            import carb.settings
+
+            carb.settings.get_settings().set(
+                "/log/outputStreamLevel", new.kit_log_level.capitalize()
+            )
 
     def _register_props(self, raw_props: Sequence[dict[str, Any]]) -> None:
         self._prop_specs, self._mock_prop_poses = self._parse_props(raw_props)
@@ -1788,10 +1845,14 @@ class SimManager:
         self._booted.set()
 
         last = time.monotonic()
-        pacer = RealTimePacer() if self.cfg and self.cfg.real_time and not self.mock else None
-        step_dt = self.cfg.resolved_rendering_dt() if pacer else 0.0
+        pacer: RealTimePacer | None = None
         while not self._stop.is_set():
             loop_start = time.perf_counter()
+            # re-read each loop: real_time and the step can change live
+            if self.cfg and self.cfg.real_time and not self.mock:
+                pacer = pacer or RealTimePacer()
+            else:
+                pacer = None
             self._loop_index += 1
             self._drain_tasks()
             now = time.monotonic()
@@ -1825,7 +1886,7 @@ class SimManager:
                 if self._capture_after_render_active:
                     self._capture_after_render()
                 if pacer is not None:
-                    pacer.after_step(step_dt)
+                    pacer.after_step(self.cfg.resolved_rendering_dt())
             self._stats.record(step_s, time.perf_counter() - loop_start, sim_dt)
 
         if self._episode_id is not None:

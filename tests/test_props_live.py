@@ -34,9 +34,29 @@ def test_props_are_added_removed_and_respawned(sim):
     assert "tray" not in sim._bodies
 
 
-def test_other_world_changes_still_need_a_restart(sim):
-    with pytest.raises(ValueError, match="restart to change: physics_dt"):
-        sim.ensure_booted(SimConfig(mock=True, physics_dt=0.001, props=[TRAY, PEG]))
+def test_timing_and_lighting_apply_live(sim):
+    sim.ensure_booted(
+        SimConfig(mock=True, physics_dt=0.005, dome_light=True, props=[TRAY, PEG])
+    )
+    assert sim.cfg.physics_dt == 0.005
+    assert sim.cfg.dome_light is True
+
+
+def test_stage_and_launch_changes_still_need_a_restart(sim):
+    with pytest.raises(ValueError, match="restart to change: headless, usd_stage"):
+        sim.ensure_booted(
+            SimConfig(mock=True, headless=False, usd_stage="/a.usd", props=[TRAY, PEG])
+        )
+    assert sim.cfg.usd_stage is None
+
+
+def test_dropping_a_kit_setting_needs_a_restart(sim):
+    sim.ensure_booted(
+        SimConfig(mock=True, kit_settings={"/rtx/post/aa/op": 3}, props=[TRAY, PEG])
+    )
+    # carb cannot unset it, so it would silently keep its value
+    with pytest.raises(ValueError, match="restart to change: kit_settings"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
 
 
 def test_a_prop_a_motor_pushes_is_not_pulled_out_from_under_it(sim):
