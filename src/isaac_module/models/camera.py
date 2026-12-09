@@ -36,8 +36,8 @@ Attributes:
   standard frame                  - preferred placement; conflicting legacy
                                     pose attributes are rejected
 
-Frame-derived pose, target, fov_deg, and near_clip_m changes apply live between
-episodes. prim_path, parent_prim, width, and height changes require a module
+Frame-derived pose, target, fov_deg, near_clip_m, width, and height changes
+apply live between episodes. prim_path and parent_prim changes require a module
 restart.
 """
 

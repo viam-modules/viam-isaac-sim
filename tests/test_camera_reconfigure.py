@@ -83,6 +83,11 @@ def test_camera_live_configuration_reuses_handle_and_updates_cache():
     assert reconfigured is handle
     assert manager._handles["scene-cam"][0] == updated
 
+    resized = manager.create_camera("scene-cam", {**updated, "width": 320, "height": 240})
+    assert resized is handle
+    assert handle.get_rgb().shape == (240, 320, 3)
+    assert handle.intrinsics()[2:] == (160.0, 120.0)
+
 
 def test_camera_reconfigure_rejects_restart_fields_and_active_capture():
     manager = _camera_manager()
@@ -94,8 +99,8 @@ def test_camera_reconfigure_rejects_restart_fields_and_active_capture():
     }
     manager.create_camera("scene-cam", initial)
 
-    with pytest.raises(ValueError, match="module restart.*width"):
-        manager.create_camera("scene-cam", {**initial, "width": 1280})
+    with pytest.raises(ValueError, match="module restart.*prim_path"):
+        manager.create_camera("scene-cam", {**initial, "prim_path": "/World/other"})
 
     manager._episode_id = "000001"
     with pytest.raises(RuntimeError, match="during episode capture"):

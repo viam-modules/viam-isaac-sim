@@ -4083,6 +4083,8 @@ class SimManager:
             "camera_axes",
             "fov_deg",
             "near_clip_m",
+            "width",
+            "height",
         }
     )
 
@@ -9125,6 +9127,12 @@ class IsaacCameraHandle(CameraHandle):
         self.last_read = time.monotonic()
 
     def reconfigure(self, attrs: dict[str, Any]) -> None:
+        resolution = (int(attrs.get("width", 640)), int(attrs.get("height", 480)))
+        if tuple(self._cam.get_resolution()) != resolution:
+            # resizes the render product; its annotators hold old-size
+            # frames until the frames in flight render out
+            self._cam.set_resolution(resolution)
+            self.fresh_from = self._sim._loop_index + self.RESUME_STEPS
         _apply_camera_configuration(self._cam, attrs)
 
     def release(self) -> None:
@@ -9216,6 +9224,8 @@ class MockCameraHandle(CameraHandle):
 
     def reconfigure(self, attrs: dict[str, Any]) -> None:
         self._attrs = dict(attrs)
+        self._w = int(attrs.get("width", 640))
+        self._h = int(attrs.get("height", 480))
 
     def get_rgb(self):
         import numpy as np
