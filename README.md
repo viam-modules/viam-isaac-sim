@@ -29,6 +29,7 @@ What it is/does
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
 | `viam-labs:isaac-sim:spawner` | `sensor` | Feeds randomised box parcels onto an infeed spot from a pool of physics cubes. |
+| `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -120,6 +121,8 @@ Isaac cubes. Generated entries have `"from_toggler": true`; each run replaces
 those entries while preserving authored props. Dimensions and positions are
 converted from Viam millimeters to Isaac meters. Rotated boxes are rejected
 until orientation composition is supported.
+For a new fixed shape, an [obstacle](#obstacle-attributes) does the same in one
+component, with rotations, spheres and capsules, and needs no toggler run.
 The mapping's `static_materials` object optionally assigns the lightweight
 `wood` and `brushed_metal` USD Preview Surface presets to generated props. These
 presets set base color, roughness, and metallic response; they do not use image
@@ -191,6 +194,7 @@ origin), since the module can't resolve the parent's pose.
 | `livestream_public_ip` | _auto-detected_ | IP advertised to streaming clients |
 | `livestream_width` / `livestream_height` | `1280` / `720` | streamed resolution |
 | `dome_light` | `false` | add a neutral dome light at `/World/DomeLight` with intensity 1000 |
+| `lighting` | _Isaac's default lights_ | lights set the same way as in `viam-labs:mujoco-sim`; see [Lighting](#lighting) |
 | `usd_stage` | _empty stage + ground plane_ | USD file or omniverse:// URL to open |
 | `physics_dt` | `1/60` | physics step size in seconds |
 | `rendering_dt` | one render per capture sample | render period in seconds; must be an integer multiple of `physics_dt`. Defaults to `1/capture_rate_hz` when that is a whole number of physics steps (`1/20` for 20 Hz capture at 60 Hz physics), else `physics_dt`. Set it explicitly to `physics_dt` for a smooth livestream |
@@ -231,6 +235,49 @@ restores configured spawn poses. Pose changes zero linear and angular velocity.
 Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
+
+### Lighting
+
+`lighting` adds lights to the world. It takes the same config as the
+`viam-labs:mujoco-sim` world, so a MuJoCo world's lights work here unchanged.
+Without it, the world keeps Isaac's default lights.
+
+```json
+"lighting": {
+  "lights": [
+    {"type": "directional", "direction": [0, 1, 0], "position": [0, -6.8, 1.25]},
+    {"type": "spot", "position": [0.5, 0, 1.5], "direction": [0, 0, -1], "cutoff_deg": 40, "shadows": false}
+  ]
+}
+```
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `lights` | list | Isaac's default lights | The world's lights. Setting it switches off the module's default lights (those of Isaac's default environment, or the fallback lights added without it). `[]` leaves the world unlit apart from `dome_light` and any lights in a `usd_stage`, which are never switched off. |
+| `keep_default_light` | bool | `false` | Keep the default lights as well as `lights`. |
+
+Each light:
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `type` | string | `"directional"` | `"directional"` (parallel rays, like the sun), `"spot"` or `"point"`. |
+| `position` | [x, y, z] | see description | Meters, in the world frame. A directional light pointing down defaults to 3 m up along its ray through the world origin (`[0, 0, 3]` for a light straight down); anything else defaults to `[0, 0, 3]`. Only spot and point lights depend on it. |
+| `direction` | [x, y, z] | `[0, 0, -1]` | Where it points; any length but zero. A point light ignores it. |
+| `color` | [r, g, b] | `[0.7, 0.7, 0.7]` | 0 to 1; also its brightness, which scales linearly with it. The default was tuned to light a scene well as its only light. |
+| `shadows` | bool | `true` | Whether it casts shadows. |
+| `cutoff_deg` | float | `45` | `"spot"` only: the cone's half-angle, up to 90. |
+
+Lights are rebuilt whenever the world is reconfigured, so editing them takes
+effect without restarting the module. Unlike the rest of the world config,
+they don't need a restart. They are under `/World/Lights`. Spot and point
+lights are 5 cm sphere lights, as bright at 2 m as a default directional
+light. With the default lights off, the sky is black, as in MuJoCo.
+
+MuJoCo's other lighting keys (`headlight`, `skybox`, `shadows`,
+`shadow_size`, `reflections`, `antialias`) are accepted, so a MuJoCo config
+still loads, but have no effect here; each is logged as a warning. For global
+shadows and reflections, use `kit_settings`, for example
+`{"/rtx/reflections/enabled": false}`.
 
 ### World state store
 
@@ -281,6 +328,51 @@ A prop held by a gripper is still published, touching the gripper. If something
 that plans around the store's contents can't plan with a held object, set
 `"world_state": false` on that prop.
 
+
+### obstacle attributes
+
+An obstacle is a fixed box, sphere or capsule, such as a table, wall, bin or
+post. Its shape is the frame's `geometry`. RDK puts that geometry in the frame
+system, so Viam's motion planner avoids it and the 3D scene shows it, and the
+module adds the same shape to the stage as a fixed collider, so the arm, props
+and cameras meet it too. Configure the shape once:
+
+```json
+{
+  "name": "table",
+  "api": "rdk:component:generic",
+  "model": "viam-labs:isaac-sim:obstacle",
+  "frame": {
+    "parent": "world",
+    "translation": { "x": 400, "y": 0, "z": 0 },
+    "geometry": { "type": "box", "x": 600, "y": 800, "z": 20,
+                  "translation": { "x": 0, "y": 0, "z": -10 } }
+  },
+  "attributes": { "world": "sim-world", "color": [0.6, 0.5, 0.4] }
+}
+```
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `color` | [r, g, b] | No | `[0.7, 0.7, 0.7]` | RGB, 0 to 1. |
+| `visual_material` | string | No | | `wood` or `brushed_metal`, as for props; replaces `color` in camera images. |
+| `static_friction` | float | No | `1.0` | Non-negative. |
+| `dynamic_friction` | float | No | `1.0` | Non-negative. |
+
+The frame's `parent` must be `world`. A geometry is a `box` (`x`, `y`, `z` in
+mm), a `sphere` (`r`) or a `capsule` (`r`, and `l` tip to tip along the
+geometry's Z; `l` must be at least `2r`). The geometry's `translation` and
+`orientation` place the shape within the frame, and the frame's orientation
+turns both. Mesh geometries aren't supported yet. Viam's geometry API has no
+cylinder, so use a capsule or box for a round post.
+
+Obstacles never move, and `reset` leaves them where they are. Unlike arms and
+cameras, editing or removing an obstacle takes effect without restarting the
+module: its prim is rebuilt or removed. The prim is at
+`/World/Obstacles/<name>`. It is a static collider with no rigid body, so
+props rest on it. It isn't published to the world state store, because the
+frame system already has it.
 
 ### arm attributes
 
