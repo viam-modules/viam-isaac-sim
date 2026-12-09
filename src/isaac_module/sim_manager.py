@@ -9171,9 +9171,19 @@ class IsaacCameraHandle(CameraHandle):
         result = self._sim.run(lambda: self._read(capture))
         return result.result(timeout=30.0) if isinstance(result, Future) else result
 
+    def _latest(self, key: str, fetch: Callable[[], Any]):
+        # Isaac's Camera already get_data()s every attached annotator on each
+        # rendered frame (its NEW_FRAME acquisition callback, inside
+        # world.step); reuse that instead of a second readback per read.
+        # fetch() covers reads before the first frame lands.
+        # ponytail: trusts Camera's per-frame copy is current; it lags when
+        # rendering outpaces Camera.get_frequency() (rateLimitFrequency).
+        frame = self._cam.get_current_frame().get(key)
+        return fetch() if frame is None else frame
+
     def capture_rgb(self):
         self.last_read = time.monotonic()
-        frame = self._cam.get_rgba()
+        frame = self._latest("rgb", self._cam.get_rgba)
         if frame is None or frame.size == 0:
             raise RuntimeError("no frame available yet - is the simulation playing?")
         return frame[:, :, :3].copy()
@@ -9188,7 +9198,7 @@ class IsaacCameraHandle(CameraHandle):
         import numpy as np
 
         rgb = self.capture_rgb()
-        depth = self._cam.get_depth()
+        depth = self._latest("distance_to_image_plane", self._cam.get_depth)
         if depth is None or depth.size == 0:
             raise RuntimeError("no depth frame available yet - is the simulation playing?")
         return rgb, np.asarray(depth, dtype=np.float32).squeeze().copy()  # some versions return (H, W, 1)
