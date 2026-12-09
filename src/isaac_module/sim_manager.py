@@ -4806,6 +4806,16 @@ class SimManager:
         if "joint_names" not in gripper_attrs:
             gripper_attrs.setdefault("asset", "robotiq_2f_85")
         meta = gripper_meta(gripper_attrs)
+        cached = self._handles.get(name)
+        if cached is not None:
+            changed = self._spawn_changes(cached[0], gripper_attrs)
+            if changed and changed <= {"drive_stiffness", "drive_damping"}:
+                handle = cached[1]
+                stiffness = float(meta.get("drive_stiffness", GRIPPER_DRIVE_STIFFNESS))
+                damping = float(meta.get("drive_damping", GRIPPER_DRIVE_DAMPING))
+                self.run(lambda: handle.set_drive_gains(stiffness, damping))
+                self._handles[name] = (dict(gripper_attrs), handle)
+                return handle
 
         arm_name = str(gripper_attrs.get("arm", ""))
         arm_entry = self._handles.get(arm_name)
@@ -7773,6 +7783,9 @@ class GripperHandle:
         """Return policy command and observation state in the gripper's mode."""
         raise NotImplementedError
 
+    def set_drive_gains(self, stiffness: float, damping: float) -> None:
+        """Sim thread: new finger drive gains. Grippers without drives ignore it."""
+
     def collision_pieces(
         self, position: Sequence[float], quat_wxyz: Sequence[float]
     ) -> list[tuple[str, Any, Any]]:
@@ -7883,6 +7896,12 @@ class IsaacGripperHandle(GripperHandle):
             controller.set_gains(kps=kps, kds=kds)
         except Exception as exc:
             raise RuntimeError("could not configure gripper joint drives") from exc
+
+    def set_drive_gains(self, stiffness: float, damping: float) -> None:
+        self._drive_stiffness = stiffness
+        self._drive_damping = damping
+        if not self._effort_closing:  # a hold re-applies them when it ends
+            self._set_drive_gains(stiffness, damping)
 
     def _set_drive_gains(self, stiffness: float, damping: float) -> None:
         import numpy as np

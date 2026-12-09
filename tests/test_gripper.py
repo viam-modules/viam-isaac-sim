@@ -1529,3 +1529,27 @@ def test_set_prop_pose_fallback_writes_without_rewriting_xform_ops():
     sim_manager.SimManager._set_prop_pose(stub, "carton", (0.1, 0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
     assert calls == [("/World/carton", {"reset_xform_properties": False})]
     assert writes == [([0.1, 0.2, 0.3], [1.0, 0.0, 0.0, 0.0])]
+
+
+def test_drive_gains_apply_live_and_other_changes_need_a_restart(manager):
+    import threading
+
+    manager._sim_thread_id = threading.get_ident()  # run() inline
+    _arm()
+    # a joint-name hand takes its gains from config (an asset uses its own)
+    fingers = {
+        "joint_names": ["finger_left", "finger_right"],
+        "open_position": 0.05,
+        "closed_position": 0.0,
+    }
+    gripper = _gripper({**fingers, "drive_stiffness": 2000.0})
+    handle = gripper._handle
+    seen = []
+    handle.set_drive_gains = lambda stiffness, damping: seen.append((stiffness, damping))
+
+    gripper = _gripper({**fingers, "drive_stiffness": 500.0, "drive_damping": 20.0})
+
+    assert gripper._handle is handle
+    assert seen == [(500.0, 20.0)]
+    with pytest.raises(ValueError, match="restart to change: open_position"):
+        _gripper({**fingers, "open_position": 0.04, "drive_stiffness": 500.0, "drive_damping": 20.0})
