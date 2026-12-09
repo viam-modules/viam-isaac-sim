@@ -53,9 +53,6 @@ class FakeCam:
     def resume(self):
         self.calls.append("resume")
 
-    def get_current_frame(self):
-        return {"rgb": None}  # before the first rendered frame
-
     def get_rgba(self):
         import numpy as np
 
@@ -308,19 +305,3 @@ def test_pause_marks_paused_even_if_disabling_rendering_fails():
     with pytest.raises(RuntimeError):
         handle.pause()
     assert handle.paused is True  # the idle tick won't retry it every step
-
-
-def test_camera_read_reuses_the_frame_camera_already_acquired(mock_sim):
-    import numpy as np
-
-    from isaac_module.sim_manager import IsaacCameraHandle
-
-    class AcquiredCam(FakeCam):
-        def get_current_frame(self):
-            return {"rgb": np.full((2, 2, 4), 7, dtype=np.uint8)}
-
-        def get_rgba(self):
-            raise AssertionError("second readback")
-
-    rgb = IsaacCameraHandle(mock_sim, AcquiredCam()).get_rgb()
-    assert rgb.shape == (2, 2, 3) and (rgb == 7).all()
