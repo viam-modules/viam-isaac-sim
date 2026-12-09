@@ -1171,6 +1171,11 @@ class SimManager:
         # prims added with add_usd, by obstacle name: {"prim_path", "position",
         # "world_state", "collider"}
         self._added_usd: dict[str, dict[str, Any]] = {}
+        # the world's `lighting`, as last applied (lighting.LightingSpec)
+        self._lighting: Any = None
+        # obstacle components' fixed colliders, by component name: (token, spec).
+        # The token tells a closing instance whether the prim is still its own.
+        self._obstacles: dict[str, tuple[object, Any]] = {}
         # what each prop publishes to a world state store, computed on first
         # use: obstacle name -> Collider (None: none could be worked out) and
         # obstacle name -> PLY bytes (None: no usable mesh)
@@ -2282,6 +2287,34 @@ class SimManager:
         self._log_physics_settings()
         LOGGER.info("isaac sim world ready")
 
+    def apply_lighting(self, spec: Any) -> None:
+        """Make the stage's lights match the world's `lighting` (a
+        lighting.LightingSpec). Runs on every world reconfigure; an unchanged
+        spec is left alone."""
+        from . import lighting
+
+        self._require_booted()
+        if spec == self._lighting:
+            return
+        for key in spec.ignored:
+            LOGGER.warning(
+                "lighting.%s has no effect in isaac-sim; it is ignored", key
+            )
+
+        def _apply() -> None:
+            if not self.mock:
+                lighting.author(self.world.stage, spec)
+            self._lighting = spec
+
+        self.run(_apply, timeout=60.0)
+        if spec.lights is not None:
+            LOGGER.info(
+                "lighting: %d light(s)%s%s",
+                len(spec.lights),
+                "" if spec.replaces_default_lights else ", default lights kept",
+                "".join(f"; {line}" for line in lighting.describe(spec)),
+            )
+
     def _spawn_water(self, water: dict[str, Any]) -> None:
         """A visual-only water surface plus a seabed collider under it."""
         import numpy as np
@@ -2818,6 +2851,122 @@ class SimManager:
             self._obstacle_meshes.pop(name, None)
 
         self.run(_add, timeout=60.0)
+
+    # ------------------------------------------------------------------
+    # obstacle components: fixed colliders that are also in the frame system
+    # ------------------------------------------------------------------
+
+    def add_obstacle(self, spec: Any) -> object:
+        """Add (or rebuild) an obstacle component's fixed collider and return
+        a token for remove_obstacle. spec is a models.obstacle.ObstacleSpec."""
+        self._require_booted()
+        token = object()
+
+        def _add() -> None:
+            if not self.mock:
+                if spec.name in self._obstacles:
+                    self._remove_obstacle_prim(spec.name)
+                self._author_obstacle(spec)
+            self._obstacles[spec.name] = (token, spec)
+
+        self.run(_add, timeout=60.0)
+        return token
+
+    def remove_obstacle(self, name: str, token: object) -> None:
+        """Remove an obstacle's collider, unless another instance has since
+        rebuilt it under the same name."""
+        if not self._booted.is_set() or self._boot_error is not None:
+            return
+
+        def _remove() -> None:
+            entry = self._obstacles.get(name)
+            if entry is None or entry[0] is not token:
+                return
+            del self._obstacles[name]
+            if not self.mock:
+                self._remove_obstacle_prim(name)
+
+        self.run(_remove, timeout=60.0)
+
+    def obstacle_specs(self) -> dict[str, Any]:
+        """The obstacle components in the stage, by name."""
+        return self.run(lambda: {name: spec for name, (_, spec) in self._obstacles.items()})
+
+    @staticmethod
+    def _obstacle_prim_path(name: str) -> str:
+        return f"/World/Obstacles/{_prim_name(name)}"
+
+    def _author_obstacle(self, spec: Any) -> None:
+        """Sim thread only: one gprim with a static collider (no rigid body),
+        a look and a physics material."""
+        from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdPhysics, UsdShade
+
+        stage = self.world.stage
+        UsdGeom.Xform.Define(stage, Sdf.Path("/World/Obstacles"))
+        prim_path = self._obstacle_prim_path(spec.name)
+        if spec.kind == "box":
+            gprim = UsdGeom.Cube.Define(stage, Sdf.Path(prim_path))
+            gprim.GetSizeAttr().Set(1.0)
+        elif spec.kind == "sphere":
+            gprim = UsdGeom.Sphere.Define(stage, Sdf.Path(prim_path))
+            gprim.GetRadiusAttr().Set(spec.size[0])
+        elif spec.kind == "capsule":
+            radius, length = spec.size
+            gprim = UsdGeom.Capsule.Define(stage, Sdf.Path(prim_path))
+            gprim.GetRadiusAttr().Set(radius)
+            gprim.GetHeightAttr().Set(length - 2 * radius)  # the straight part
+            gprim.GetAxisAttr().Set(UsdGeom.Tokens.z)
+        else:
+            raise ValueError(f"obstacle {spec.name}: unknown shape {spec.kind!r}")
+        xform = UsdGeom.Xformable(gprim.GetPrim())
+        xform.AddTranslateOp().Set(Gf.Vec3d(*spec.position))
+        w, x, y, z = spec.orientation_wxyz
+        xform.AddOrientOp(UsdGeom.XformOp.PrecisionDouble).Set(
+            Gf.Quatd(w, Gf.Vec3d(x, y, z))
+        )
+        if spec.kind == "box":
+            xform.AddScaleOp().Set(Gf.Vec3f(*spec.size))
+        gprim.CreateDisplayColorAttr([Gf.Vec3f(*spec.color)])
+
+        prim = gprim.GetPrim()
+        UsdPhysics.CollisionAPI.Apply(prim)
+        # the same offsets as props, so a prop rests flush on a table obstacle
+        physx = PhysxSchema.PhysxCollisionAPI.Apply(prim)
+        physx.CreateRestOffsetAttr(GRASP_REST_OFFSET_M)
+        physx.CreateContactOffsetAttr(GRASP_CONTACT_OFFSET_M)
+
+        material_path = f"{prim_path}_physics_material"
+        material = UsdShade.Material.Define(stage, Sdf.Path(material_path))
+        physics = UsdPhysics.MaterialAPI.Apply(material.GetPrim())
+        physics.CreateStaticFrictionAttr(spec.static_friction)
+        physics.CreateDynamicFrictionAttr(spec.dynamic_friction)
+        physics.CreateRestitutionAttr(0.0)
+        UsdShade.MaterialBindingAPI.Apply(prim).Bind(
+            material, UsdShade.Tokens.weakerThanDescendants, "physics"
+        )
+
+        if spec.visual_material is not None:
+            properties = _visual_material_properties(spec.visual_material)
+            look = {
+                "diffuse_color": properties["diffuse_color"],
+                "roughness": properties["roughness"],
+                "metallic": properties["metallic"],
+            }
+        else:
+            look = {"diffuse_color": spec.color, "roughness": 0.6, "metallic": 0.0}
+        self._bind_preview_surface(prim_path, material_suffix="obstacle", **look)
+
+    def _remove_obstacle_prim(self, name: str) -> None:
+        """Sim thread only: the obstacle's gprim and the materials made for it."""
+        stage = self.world.stage
+        prim_path = self._obstacle_prim_path(name)
+        for path in (
+            prim_path,
+            f"{prim_path}_physics_material",
+            f"/World/Looks/{_prim_name(name)}_obstacle",
+        ):
+            if stage.GetPrimAtPath(path).IsValid():
+                stage.RemovePrim(path)
 
     # ------------------------------------------------------------------
     # world state store obstacles
