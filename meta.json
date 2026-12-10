@@ -25,6 +25,11 @@
       "short_description": "A simulated RTX lidar (RPLidar, Ouster) serving point clouds"
     },
     {
+      "model": "viam-labs:isaac-sim:range_sensor",
+      "api": "rdk:component:sensor",
+      "short_description": "A cone of PhysX raycasts read as one distance, like an ultrasonic sensor"
+    },
+    {
       "model": "viam-labs:isaac-sim:gripper",
       "api": "rdk:component:gripper",
       "short_description": "A simulated UR-mounted Robotiq 2F-85 gripper"

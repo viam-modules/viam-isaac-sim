@@ -1,1 +1,1 @@
-from . import world, arm, camera, base, gripper, lidar, motor, movement_sensor, spawner, obstacle
+from . import world, arm, camera, base, gripper, lidar, motor, movement_sensor, spawner, obstacle, range_sensor
