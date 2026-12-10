@@ -50,6 +50,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
 LOGGER = getLogger("viam-isaac-sim")
@@ -1101,6 +1102,17 @@ def _apply_camera_configuration(camera: Any, attrs: dict[str, Any]) -> None:
             raise RuntimeError("camera field-of-view update did not apply")
 
 
+def _accepts_user(hook: Callable[..., Any]) -> bool:
+    """Whether a reset hook takes ``user`` (older hooks take only self)."""
+    import inspect
+
+    try:
+        params = inspect.signature(hook).parameters
+    except (TypeError, ValueError):
+        return True
+    return "user" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
 class SimManager:
     """Owns the sim thread. Get the process-wide instance via SimManager.get()."""
 
@@ -1140,6 +1152,7 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._reset_epoch = 0  # bumped by every world reset
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -2592,6 +2605,7 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
+    _world_reset_ran = True  # False while world.reset() is running or if it raised
     _in_reset = False  # True while a world reset is running (re-entrancy guard)
 
     def _notify_world_reset(self, user: bool, phase: str = "after") -> None:
@@ -2609,27 +2623,37 @@ class SimManager:
             if hook is None:
                 continue
             try:
-                hook(user=user)
+                if _accepts_user(hook):
+                    hook(user=user)
+                else:  # an older hook, ``def on_world_reset(self)``
+                    hook()
             except Exception:
                 LOGGER.exception("%s hook failed for %r", name, handle)
 
     def _guarded_reset(self, user: bool, body: Callable[[], None]) -> bool:
         """Run before hooks, ``body`` (the reset itself), then after hooks.
 
-        The after hooks run even if ``body`` raises, and the error still
-        propagates. A reset requested while one is running (a hook that spawns
-        a component, say) is logged and skipped rather than recursed into.
+        The after hooks run if the reset itself completed, even when a later
+        fix-up in ``body`` raises; the error still propagates. If
+        ``world.reset()`` itself raised, no reset happened and the after hooks
+        are skipped (``body`` reports this through ``_world_reset_ran``), so a
+        before hook is not guaranteed an after hook. A reset requested while
+        one is running (a hook that spawns a component, say) is logged and skipped rather than recursed into.
         Returns True if the reset ran, False if it was skipped as nested."""
         if self._in_reset:
             LOGGER.warning("world reset requested during a world reset; skipping the nested reset")
             return False
         self._in_reset = True
+        self._world_reset_ran = True
         try:
             self._notify_world_reset(user, "before")
             try:
                 body()
             finally:
-                self._notify_world_reset(user, "after")
+                if self._world_reset_ran:
+                    self._notify_world_reset(user, "after")
+                else:
+                    LOGGER.warning("world.reset() failed; skipping the on_world_reset hooks")
         finally:
             self._in_reset = False
         return True
@@ -2643,8 +2667,12 @@ class SimManager:
 
         Handles may define ``before_world_reset(self, user=False)`` (called
         before world.reset()) and ``on_world_reset(self, user=False)`` (called
-        after the fix-ups, even if they raise). Hooks are isolated from each
-        other; a nested _reset_world from a hook is skipped with a warning and
+        after the fix-ups, even if they raise). The after hook is NOT called
+        when ``world.reset()`` itself raises, so a hook must not rely on
+        before/after pairing: state set in ``before_world_reset`` must also be
+        recoverable without ``on_world_reset``. ``self._in_reset`` is False
+        again once the reset is over (including after a failure), which is
+        how a hook can detect that. Hooks are isolated from each other; a nested _reset_world from a hook is skipped with a warning and
         returns False (True if the reset ran)."""
 
         def body() -> None:
@@ -2652,7 +2680,11 @@ class SimManager:
                 if isinstance(handle, IsaacArmHandle):
                     handle._target = None
                     handle._commanded = None
+            self._world_reset_ran = False
             self.world.reset()
+            self._world_reset_ran = True
+            # cached per-sensor state (a range sensor's own-robot links) is stale
+            self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1
             self._restore_shared_base_gains()
             for _, handle in list(self._handles.values()):
                 if isinstance(handle, IsaacArmHandle):
@@ -2660,6 +2692,17 @@ class SimManager:
             self._reinitialize_contact_views()
 
         return self._guarded_reset(user, body)
+
+    def _reset_world_for_spawn(self, what: str) -> None:
+        """Internal reset a spawn needs to rebuild PhysX state. If it is
+        skipped because a reset is already running, say so: the component is
+        about to be used without the rebuild."""
+        if not self._reset_world():
+            LOGGER.warning(
+                "%s: the world reset it needs was skipped (nested in another reset); "
+                "the component may be used without its PhysX rebuild",
+                what,
+            )
 
     def _reinitialize_contact_views(self) -> None:
         """world.reset() leaves a gripper's RigidContactView (not in
@@ -2761,7 +2804,8 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(f"/World/{name}")
+            # _spawn_prop already normalized the ops; don't rewrite them while playing
+            else self._isaac.SingleXFormPrim(f"/World/{name}", reset_xform_properties=False)
         )
         target.set_world_pose(position=list(position), orientation=list(orientation))
         for setter_name in ("set_linear_velocity", "set_angular_velocity"):
@@ -2793,7 +2837,8 @@ class SimManager:
             target = (
                 scene_object
                 if scene_object is not None
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}")
+                # a read: don't let the wrapper rewrite the prop's xform ops while playing
+                else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
             )
             position, orientation = target.get_world_pose()
             return {
@@ -3119,7 +3164,9 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(prim_path)
+            else self._isaac.SingleXFormPrim(
+                prim_path, reset_xform_properties=False
+            )
         )
         position, orientation = target.get_world_pose()
         return _vector3(position, "position"), _quaternion(
@@ -3477,7 +3524,12 @@ class SimManager:
 
         art = self._isaac.SingleArticulation(prim_path=prim_path, name=name)
         self.world.scene.add(art)
-        _reset_articulation_at_pose(self._reset_world, art, position, orientation)
+        _reset_articulation_at_pose(
+            lambda: self._reset_world_for_spawn("URDF arm spawn"),
+            art,
+            position,
+            orientation,
+        )
         if attrs.get("fixed_base_link"):
             view = getattr(getattr(art, "_articulation_view", None), "_physics_view", None)
             LOGGER.info(
@@ -3879,7 +3931,7 @@ class SimManager:
             )
         # Editing collision prims invalidates Isaac's live tensor view. Rebuild
         # it before reading DOF names or limits from the articulation wrapper.
-        self._reset_world()
+        self._reset_world_for_spawn("gripper contact-prim edit")
         if contact_view is not None:
             contact_view.initialize()
         articulation = arm._art
@@ -4008,7 +4060,7 @@ class SimManager:
         articulation_view._is_initialized = False
         articulation_view._physics_view = None
         articulation_view._default_joints_state = None
-        self._reset_world()
+        self._reset_world_for_spawn("gripper DOF attach")
         articulation = arm._art
 
         drive_joint = str(meta.get("drive_joint", "finger_joint"))
@@ -4382,7 +4434,7 @@ class SimManager:
         # an arm attaching later reuses this wrapper instead of re-spawning
         # (which would move the base to the arm's position)
         self._arm_articulations.setdefault(prim_path, robot)
-        self._reset_world()
+        self._reset_world_for_spawn("wheeled base spawn")
         non_wheel = tuple(n for n in robot.dof_names if n not in wheel_joints)
         if non_wheel:
             self._shared_bases.append((robot, prim_path, non_wheel))
@@ -4474,7 +4526,9 @@ class SimManager:
         damping = float(attrs.get("wheel_drive_damping", SWERVE_WHEEL_DAMPING))
         # ponytail: the reset returns the robot to its spawn pose; fine at boot,
         # a jump if the base is reconfigured mid-session
-        _velocity_drives(root, art, wheels, damping, self._reset_world)
+        _velocity_drives(
+            root, art, wheels, damping, lambda: self._reset_world_for_spawn("swerve drive setup")
+        )
         drive = SwerveDrive(
             modules,
             max_linear_mps=float(attrs.get("max_linear_mps", 0.5)),
@@ -5055,6 +5109,52 @@ class SimManager:
                     LOGGER.exception("scale %s: could not restore the sleep thresholds", name)
 
         self.run(drop)
+
+
+    def base_mount_prim(self, name: str) -> Optional[str]:
+        """Prim a sensor framed under base `name` rides on: its chassis_link
+        under its prim_path (an asset base defaults to the asset's, else
+        "chassis"; swerve bases to "base_link"). None when `name` is not a
+        configured base. Raises ValueError for a usd_path / prim_path base with
+        no chassis_link: its root Xform does not move, so there is no body to
+        mount on."""
+        entry = self._handles.get(name)
+        if entry is None or not isinstance(entry[1], BaseHandle):
+            return None
+        attrs = entry[0]
+        root = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+        if attrs.get("chassis_link"):
+            link = attrs["chassis_link"]
+        elif "swerve_modules" in attrs:
+            link = "base_link"
+        elif attrs.get("asset"):
+            # the chassis body the base drives (the root Xform does not move), as
+            # _create_base_isaac finds it for its markers
+            meta = KNOWN_ASSETS.get(str(attrs["asset"]), {})
+            link = meta.get("chassis_link", "chassis")
+        else:
+            raise ValueError(
+                f'base "{name}" has no asset or chassis_link, so there is no moving '
+                'body to mount on (its root prim does not move): set "chassis_link" '
+                'on the base, or set the sensor\'s "parent_prim"'
+            )
+        return f"{root}/{link}"
+
+    def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
+        from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec
+
+        self._require_booted()
+        spec = RangeSpec.from_attrs(attrs)
+        if self.mock:
+            handle: "RangeSensorHandle" = MockRangeSensorHandle(spec)
+        else:
+            def build() -> "RangeSensorHandle":
+                self._require_prim(spec.parent_prim)
+                return IsaacRangeSensorHandle(self, spec, name)
+
+            handle = self.run(build)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
 
 
 def _local_ip() -> str:
@@ -6803,8 +6903,13 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
     def _tip_pose(self):
         from .spatial import quat_rotate
 
+        # reset_xform_properties=False: the default rewrites the prim's xform
+        # ops, a stage edit that makes PhysX drop the cup's collider while
+        # playing and invalidates every tensor view (the next prop read fails)
         position, rotation = _pose_floats(
-            self._sim._isaac.SingleXFormPrim(self._cup).get_world_pose()
+            self._sim._isaac.SingleXFormPrim(
+                self._cup, reset_xform_properties=False
+            ).get_world_pose()
         )
         shift = quat_rotate(rotation, (0.0, 0.0, self._params["cup_height_m"]))
         return tuple(position[i] + shift[i] for i in range(3)), tuple(rotation)
@@ -6850,13 +6955,17 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
 
         isaac = self._sim._isaac
         link_position, link_rotation = _pose_floats(
-            isaac.SingleXFormPrim(self._parent).get_world_pose()
+            isaac.SingleXFormPrim(
+                self._parent, reset_xform_properties=False
+            ).get_world_pose()
         )
         if body == f"/World/{prop}":
             body_position, body_rotation = self._sim._obstacle_pose(prop, body)
         else:
             body_position, body_rotation = _pose_floats(
-                isaac.SingleXFormPrim(body).get_world_pose()
+                isaac.SingleXFormPrim(
+                    body, reset_xform_properties=False
+                ).get_world_pose()
             )
         # the body's pose in the link frame, so nothing jumps when the joint appears
         local_position, local_rotation = pose_in_frame(
