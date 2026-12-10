@@ -29,6 +29,7 @@ What it is/does
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
 | `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
+| `viam-labs:isaac-sim:photo_eye` | `sensor` | A through-beam photo-eye: one PhysX ray sampled every physics step, counting each time the beam becomes blocked. |
 | `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
@@ -844,6 +845,74 @@ floor if it is mounted low: pitch the sensor up by about half the cone, or use
 The frame is in the chassis link's axes (60 mm forward along +X, and with no
 orientation the cone points forward), and the base's `chassis_link` supplies
 the mount prim.
+
+### photo_eye attributes
+
+A through-beam photo-eye with the MuJoCo module's `photo_eye` attributes and
+readings. The beam starts at the frame's origin and runs along its +X. It is
+sampled in a physics callback on every physics step (not at read time), so a
+parcel that passes between two reads is still counted; `GetReadings` returns the
+latest state; it raises while the simulation is not playing or before the first
+physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
+raycast.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `range_m` | float | No | `2` | Beam length, finite and above 0. |
+| `mock_blocked` | bool | No | `false` | Mock mode only: the beam starts blocked (not counted). |
+
+`GetReadings` returns `blocked` (something within range), `distance_m` (to the
+hit, or `range_m`) and `count` (times the beam became blocked since configure or
+reset; a beam already broken at the first step counts once). `DoCommand`
+`{"command": "reset"}` zeroes `count` and returns `{"count": 0}`; a user
+`reset` of the world zeroes it too, and clears `blocked`. A reset triggered by
+another component spawning leaves `count` and `blocked` alone.
+
+`frame.parent` is `world` (or no frame): the frame is in world coordinates and
+the eye excludes nothing but itself, so it sees everything in the beam's path.
+Otherwise the parent must be a component that stands for a prim: a base, or a
+component whose attributes name a world prop (`prop`) or a `prim_path`. The
+frame pose is relative to that prim, in its axes (for a base, the chassis
+link's: +X forward, +Y left, +Z up; `photo_eye` has no `parent_prim_rpy_deg`, so
+convert a MuJoCo base frame: an offset `(x, y, z)` is `(y, -x, z)` and the
+orientation turns -90 degrees about z), and the eye never sees that prim's subtree
+(for a base or an articulated parent, its whole robot, as in `range_sensor`).
+This approximates MuJoCo's "ignores its parent and everything attached below
+it": Isaac has no kinematic-tree attachment for props, so objects fixed to the
+parent by a physics joint are excluded but objects merely placed under it in the
+USD hierarchy are excluded only if they are under the prim's path. A component
+that is only a world prop (not a Viam component) cannot be a frame parent, since
+viam-server resolves frame parents among components. An `obstacle` component
+names no prim, so it cannot be a frame parent either. `local_position` and
+`local_orientation_*` are ignored: the frame places the beam.
+
+Looking across a conveyor, with the eye framed on the belt so the rails and belt
+are not in the way:
+
+```json
+{
+  "name": "eye",
+  "model": "viam-labs:isaac-sim:photo_eye",
+  "type": "sensor",
+  "frame": {
+    "parent": "belt",
+    "translation": { "x": -250, "y": -400, "z": 30 }
+  },
+  "attributes": { "world": "sim-world", "range_m": 0.5 }
+}
+```
+
+Here `belt` is a component whose `prop` (or `prim_path`) is the conveyor's prim.
+An arm cannot be the frame parent (the beam would mount on the arm's root while
+Viam places the frame on its end effector).
+
+This module has no conveyor belt component yet, so the MuJoCo parcel-sort
+config's `frame.parent: "belt"` is not available. Until it has one, use the
+world-framed equivalent: `frame.parent: "world"` with the beam's pose in world
+coordinates (translation in mm, any orientation, e.g. `ov_degrees` yaw 90 to
+point +X across the belt). A world-framed eye excludes nothing, so it sees the
+belt's own rails if the beam crosses them; keep the beam above them.
 
 ### Policy execution
 
