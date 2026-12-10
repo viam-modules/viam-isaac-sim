@@ -514,6 +514,20 @@ joint targets, and the other arms hold within 0.1°. After every `world.reset()`
 gripper attaching) each arm looks up its joint indices again, and a shared
 base's arm joints get their USD drive gains back.
 
+`GetEndPosition` reports the end effector in the arm's base frame. One rule
+picks that base for every custom arm, whether it loads the file (`.usd`,
+`.usda` or `.urdf`), attaches to a shared `prim_path`, or is the first arm on
+a robot already in the stage: an arm with `joint_names`, or one that loads a
+`.urdf`, reports against the live pose of the link its first joint hangs off,
+which moves with the robot. Any other arm reports against its spawn pose
+(`position` and `orientation`), and so does every known `asset` that is not
+mounted (a `mount_prim` arm reports against its own root link, fixed to the
+mount link; see below). An arm
+that is closed and re-created gets the same base again. An arm that sets
+`joint_names` to leave gripper joints out of a single custom USD arm also
+gets the link base; on a fixed robot whose first link sits at the prim origin
+with no rotation, the pose it reports is the same.
+
 `MoveToJointPositions`, `MoveThroughJointPositions`, and
 `MoveThroughJointPositionsStreamed` work today. Streamed trajectories use their
 timestamps as simulator time: a physics callback applies each complete
@@ -527,10 +541,14 @@ Viam kinematics files automatically and cache them in the module data directory.
 For anything else set `kinematics_url` to an SVA `.json` or `.urdf` (http(s)://
 or file://). With kinematics served, the motion service can plan
 for the simulated arm. Module-level `MoveToPosition` still raises - use the
-motion service.
+motion service. When the arm's base is a link (see the base rule above), a
+`kinematics_url` file's root frame must be that link, the first joint's parent:
+`GetEndPosition` reports against it, so a file rooted anywhere else gives
+`GetKinematics` and `GetEndPosition` that disagree. When the file is a URDF
+whose root link has a different name, the module logs a warning when it loads
+the file; an SVA `.json` names no root link and is not checked.
 
-An arm with no `kinematics_url` whose base is a link (a `.urdf` `usd_path`,
-or `joint_names` on a shared `prim_path`) derives its kinematics from the live
+An arm with no `kinematics_url` whose base is a link derives its kinematics from the live
 stage instead, served as URDF: the joints from the link its first joint hangs
 off to `end_effector_prim` (fixed joints included, in meters and radians; the
 movable ones must be `joint_names`, in order), each URDF joint at the USD

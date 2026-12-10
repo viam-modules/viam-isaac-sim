@@ -6697,6 +6697,11 @@ class ArmHandle:
         """Return positions, velocities, target, and EE pose on the sim thread."""
         raise NotImplementedError
 
+    def base_link_path(self) -> str | None:
+        """Prim path of the link GetEndPosition reports against, or None when
+        the arm reports against its spawn pose."""
+        return None if self._base_prim is None else str(self._base_prim.prim_path)
+
     def stage_chain(self, name: str, visual: bool) -> dict[str, Any]:
         """The arm's chain read from the stage, for stage_geometry.build_urdf."""
         raise NotImplementedError(

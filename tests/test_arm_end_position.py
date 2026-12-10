@@ -258,3 +258,14 @@ def test_attaching_arm_without_joint_names_keeps_the_spawn_pose_base(monkeypatch
     manager._create_arm_isaac("urdf", {"usd_path": "/r/bot.urdf", "prim_path": "/World/b"})
     manager._create_arm_isaac("sibling", {"prim_path": "/World/b"})
     assert calls == {"urdf": [True], "sibling": [False]}
+
+
+def test_base_link_path_names_the_link_base_or_none():
+    root = _prim("robot", [_prim("arm_1", body0="/World/robot/torso")])
+    art = SimpleNamespace(dof_names=["arm_1", "arm_2"])
+    attrs = {"joint_names": ["arm_1", "arm_2"]}
+    manager = _wiring_manager(root)
+    linked = manager._isaac_arm_handle("arm", attrs, {}, art, "/World/robot", link_base=True)
+    spawned = manager._isaac_arm_handle("arm", attrs, {}, art, "/World/robot", link_base=False)
+    assert linked.base_link_path() == "/World/robot/torso"
+    assert spawned.base_link_path() is None
