@@ -3042,7 +3042,9 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(prim_path)
+            else self._isaac.SingleXFormPrim(
+                prim_path, reset_xform_properties=False
+            )
         )
         position, orientation = target.get_world_pose()
         return _vector3(position, "position"), _quaternion(
