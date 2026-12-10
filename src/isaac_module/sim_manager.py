@@ -973,6 +973,8 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        # cameras whose set_view override differs from their config
+        self._camera_view_overrides: set[str] = set()
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -2439,7 +2441,21 @@ class SimManager:
         if self._booted.is_set() and not self.mock:
             out["playing"] = self.is_playing()
             out["sim_time"] = self.sim_time_s()
+        out["cameras"] = {
+            name: {"differs_from_config": name in self._camera_view_overrides}
+            # list(): viam threads add handles while this runs
+            for name, (_, handle) in list(self._handles.items())
+            if isinstance(handle, IsaacCameraHandle)
+        }
         return out
+
+    def note_camera_view(self, name: str, differs_from_config: bool) -> None:
+        """Record for status whether a camera's live view differs from its
+        config; the frame system still places the camera at its config's frame."""
+        if differs_from_config:
+            self._camera_view_overrides.add(name)
+        else:
+            self._camera_view_overrides.discard(name)
 
     def _prop_spec(self, name: str) -> tuple[str, dict[str, Any]]:
         prim_name = _prim_name(name)
