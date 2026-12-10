@@ -203,10 +203,11 @@ async def check_initial_pose(rig: Rig) -> str:
 
 
 async def check_force_torque_and_tare(rig: Rig) -> str:
+    await rig.ft.do_command({"command": "untare"})  # a tare outlives a run, and a world reset
     reading = await rig.ft.get_readings()
     values = [float(reading[group][axis]) for group in ("force", "torque") for axis in "xyz"]
     require(all(math.isfinite(v) for v in values), f"non-finite wrench {values}")
-    require(reading["tared"] is False, "the sensor started out tared")
+    require(reading["tared"] is False, "untare did not clear the tare")
     reply = await rig.ft.do_command({"command": "tare"})
     require(reply.get("tared") is True, f"tare replied {dict(reply)}")
     after = await rig.ft.get_readings()
@@ -294,12 +295,16 @@ async def check_dropped_cube_trips_the_photo_eye(rig: Rig) -> str:
 
 
 async def check_spawner(rig: Rig) -> str:
+    await rig.feed.do_command({"command": "clear"})  # a rerun may find parcels from the last one
     before = await rig.feed.get_readings()
-    require(before["spawned"] == 0 and before["active"] == 0, f"the spawner did not start empty: {dict(before)}")
+    require(before["active"] == 0, f"clear left parcels live: {dict(before)}")
     reply = await rig.feed.do_command({"command": "spawn"})
     require(reply.get("spawned"), f"spawn replied {dict(reply)}")
     after = await rig.feed.get_readings()
-    require(after["spawned"] == 1 and after["active"] == 1, f"readings did not change: {dict(after)}")
+    require(
+        after["spawned"] == before["spawned"] + 1 and after["active"] == 1,
+        f"readings did not change by one parcel: {dict(before)} -> {dict(after)}",
+    )
     parcels = (await rig.feed.do_command({"command": "get_parcels"}))["parcels"]
     require(len(parcels) >= 1, "get_parcels listed nothing")
     cleared = (await rig.feed.do_command({"command": "clear"}))["cleared"]
@@ -379,20 +384,20 @@ async def run_checks(rig: Rig) -> int:
 async def wait_for_boot(machine: RobotClient, timeout_s: float) -> None:
     """Wait for the world's status to say the sim booted and plays, and for
     every component the checks use to appear in the machine's resources."""
-    world = Generic.from_robot(machine, WORLD)
     needed = {WORLD, ARM, CUP, FT, SCALE, EYE, BASE, RANGE, FEED, CAMERA}
 
     async def ready() -> str | None:
-        status = await world.do_command({"command": "status"})
+        # the client does not refresh itself, and the world may not exist yet at connect
+        await machine.refresh()
+        status = await Generic.from_robot(machine, WORLD).do_command({"command": "status"})
         if status.get("error"):
-            raise CheckFailed(f"the world failed to boot: {status['error']}")
+            return f"error: {status['error']}"
         if not status.get("booted") or status.get("playing") is False:
             return None
-        have = {r.name for r in machine.resource_names}
-        missing = sorted(needed - have)
-        return "ok" if not missing else None
+        return "ok" if needed <= {r.name for r in machine.resource_names} else None
 
-    await wait_until(ready, "the world to boot and every component to appear", timeout_s, interval_s=2.0)
+    outcome = await wait_until(ready, "the world to boot and every component to appear", timeout_s, interval_s=2.0)
+    require(outcome == "ok", f"the world failed to boot: {outcome}")
 
 
 async def main_async(args: argparse.Namespace) -> int:

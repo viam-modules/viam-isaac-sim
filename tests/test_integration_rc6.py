@@ -32,6 +32,7 @@ from isaac_module.models.gripper import IsaacGripper
 from isaac_module.models.photo_eye import IsaacPhotoEye
 from isaac_module.models.range_sensor import IsaacRangeSensor
 from isaac_module.range_sensor import IsaacRangeSensorHandle
+from isaac_module.scale import MAX_MISSED_STEPS
 from isaac_module.sim_manager import (
     IsaacArmHandle,
     IsaacBaseHandle,
@@ -612,18 +613,21 @@ def test_failed_reset_clears_the_flag_skips_after_hooks_and_the_features_recover
     assert spawner.core._resetting  # still waiting for an after hook that is not coming
     assert scale.missed_steps == 5  # the stale view cost it five steps, nothing worse
 
-    # later steps: the beam samples again, the spawner resumes and restores its parcel, the scale reads
+    # later steps: the beam samples again and the spawner resumes and restores its parcel
     rig.query.hits = []
     rig.world.step()
     assert eye.readings()["blocked"] is False  # it was silenced while "resetting"; now sampling
     rig.query.hits = [hit(0.2)]
     rig.world.step()
     assert eye.readings()["count"] == 2  # a real new edge, counted
-    view.ready = True  # the physics view is valid again
+    # The scale does NOT heal by itself: with no after hook, nothing
+    # re-initializes its stale view. Its callback survives, misses accumulate
+    # and readings() starts to raise rather than serve the old weight...
     for _ in range(120):
         rig.world.step()
-    assert scale.missed_steps == 0
-    assert scale.readings()["weight_kg"] == pytest.approx(0.03, abs=1e-3)
+    assert scale.missed_steps >= MAX_MISSED_STEPS
+    with pytest.raises(RuntimeError, match="no contact reading"):
+        scale.readings()
     if user:  # the restart armed the timer at 0: the first parcel comes at once
         assert spawner.readings()["spawned"] > spawned
     else:  # the timer was frozen during the reset and ticks again
@@ -631,6 +635,16 @@ def test_failed_reset_clears_the_flag_skips_after_hooks_and_the_features_recover
     assert not spawner.core._resetting
     if not user:
         assert backend.poses[live[0]] == live_pose  # the parked parcel went back where it was
+
+    # ...until a reset completes: its after hook re-initializes the view
+    rig.world.on_reset = None
+    inits = view.inits
+    assert rig.m._reset_world(user=user) is True
+    assert view.inits == inits + 1
+    for _ in range(120):
+        rig.world.step()
+    assert scale.missed_steps == 0
+    assert scale.readings()["weight_kg"] == pytest.approx(0.03, abs=1e-3)
 
 
 def test_a_retry_after_a_failed_reset_runs_the_hooks_normally(rig):
