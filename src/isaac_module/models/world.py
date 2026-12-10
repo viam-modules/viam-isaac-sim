@@ -114,6 +114,8 @@ DoCommand:
   {"command": "get_prop_pose", "prop": "pick_block"} |
   {"command": "set_prop_pose", "prop": "pick_block", "position": [x, y, z],
    "orientation_wxyz": [w, x, y, z]} |
+  {"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper"} |
+  {"command": "detach_prop", "prop": "pick_block"} |
   {"command": "start_episode", "output_dir": "runs/demo/episodes",
    "cosmos_output_dir": "runs/demo/cosmos", "episode_id": "000042",
    "seed": 42, "task": "Pick up the block", "arm": "pick-arm",
@@ -436,6 +438,17 @@ class IsaacWorld(Generic, EasyResource):
             if not orientation:
                 raise ValueError("set_prop_pose requires orientation_wxyz")
             return sim.set_prop_pose(prop, position, orientation)
+        if cmd == "attach_prop":
+            prop = str(command.get("prop", ""))
+            gripper = str(command.get("gripper", ""))
+            if not prop or not gripper:
+                raise ValueError("attach_prop requires prop and gripper")
+            return await asyncio.to_thread(sim.attach_prop, prop, gripper)
+        if cmd == "detach_prop":
+            prop = str(command.get("prop", ""))
+            if not prop:
+                raise ValueError("detach_prop requires prop")
+            return await asyncio.to_thread(sim.detach_prop, prop)
         if cmd == "start_episode":
             target = command.get("target")
             if not isinstance(target, Mapping):

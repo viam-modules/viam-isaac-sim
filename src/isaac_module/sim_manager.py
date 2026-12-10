@@ -49,6 +49,7 @@ from .wheeled import (
     wants_closed_loop,
 )
 from .scale import GRAVITY, MockScaleHandle, ScaleHandle, ScaleSpec
+from .prop_attach import PropAttachments
 from .spatial import quat_rotate
 from .force_torque import ForceTorqueHandle
 from .world_state import (
@@ -1542,6 +1543,8 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        # sim thread only: props welded to a gripper's arm link
+        self._prop_attachments = PropAttachments(self, self._prop_world_pose)
         self._reset_epoch = 0  # bumped by every world reset
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
@@ -3081,6 +3084,11 @@ class SimManager:
                     handle._target = None
                     handle._commanded = None
             self._world_reset_ran = False
+            # a joint to a prop that the reset moves back would yank it;
+            # getattr: like _reset_epoch, absent on managers built without __init__
+            attachments = getattr(self, "_prop_attachments", None)
+            if attachments is not None:
+                attachments.release_all()
             self.world.reset()
             self._world_reset_ran = True
             # cached per-sensor state (a range sensor's own-robot links) is stale
@@ -3138,7 +3146,9 @@ class SimManager:
         has no world to reset but runs the same hooks on the sim loop."""
         self._require_booted()
         if self.mock:
-            self.run(lambda: self._guarded_reset(True, lambda: None))
+            self.run(
+                lambda: self._guarded_reset(True, self._prop_attachments.release_all)
+            )
         else:
             self.run(lambda: self._reset_world(user=True))
 
@@ -3175,6 +3185,7 @@ class SimManager:
             for name, (_, handle) in list(self._handles.items())
             if isinstance(handle, IsaacCameraHandle)
         }
+        out["attached_props"] = self._prop_attachments.snapshot()
         return out
 
     def _prop_spec(self, name: str) -> tuple[str, dict[str, Any]]:
@@ -3194,6 +3205,7 @@ class SimManager:
         for _, handle in list(self._handles.values()):
             if isinstance(handle, SuctionGripperHandle):
                 handle.release_prop(name)
+        self._prop_attachments.release(name)
         body = self._bodies.get(name)
         if self.mock:
             if body is not None:
@@ -3233,35 +3245,92 @@ class SimManager:
         self._require_booted()
         prim_name, _spec = self._prop_spec(name)
 
-        def read() -> dict[str, Any]:
-            if self.mock:
-                body = self._bodies.get(prim_name)
-                if body is not None:
-                    # a body under thrust has moved since it was spawned
-                    state = body.get_state()
-                    return {
-                        "position": state.position,
-                        "orientation_wxyz": state.orientation_wxyz,
-                    }
-                return dict(self._mock_prop_poses[prim_name])
-            scene_object = self.world.scene.get_object(prim_name)
-            target = (
-                scene_object
-                if scene_object is not None
-                # a read: don't let the wrapper rewrite the prop's xform ops while playing
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
-            )
-            position, orientation = target.get_world_pose()
+        position, orientation = self.run(lambda: self._prop_world_pose(prim_name))
+        return {"position": list(position), "orientation_wxyz": list(orientation)}
+
+    def _prop_world_pose(
+        self, prim_name: str
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        """Sim thread: a registered prop's world pose."""
+        if self.mock:
+            body = self._bodies.get(prim_name)
+            if body is not None:
+                # a body under thrust has moved since it was spawned
+                state = body.get_state()
+                return tuple(state.position), tuple(state.orientation_wxyz)
+            pose = self._mock_prop_poses[prim_name]
+            return tuple(pose["position"]), tuple(pose["orientation_wxyz"])
+        scene_object = self.world.scene.get_object(prim_name)
+        target = (
+            scene_object
+            if scene_object is not None
+            # a read: don't let the wrapper rewrite the prop's xform ops while playing
+            else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
+        )
+        position, orientation = target.get_world_pose()
+        return (
+            tuple(float(v) for v in position[:3]),
+            tuple(float(v) for v in orientation[:4]),
+        )
+
+    # ------------------------------------------------------------------
+    # props attached to a gripper (see prop_attach.py)
+    # ------------------------------------------------------------------
+
+    def attach_prop(self, prop: str, gripper: str) -> dict[str, Any]:
+        """Weld a prop to the link that carries a gripper, at its current
+        pose relative to that link, until detach_prop, the gripper's open, a
+        teleport of the prop, or a world reset."""
+        self._require_booted()
+        prim_name, spec = self._prop_spec(prop)
+        if spec.get("fixed"):
+            raise ValueError(f"prop {prop!r} is fixed and cannot be attached")
+        entry = self._handles.get(gripper)
+        if entry is None or not isinstance(entry[1], GripperHandle):
+            raise ValueError(f"gripper {gripper!r} is not attached to the sim")
+        arm_name = str(entry[0].get("arm", ""))
+        arm_entry = self._handles.get(arm_name)
+        if arm_entry is None or not isinstance(arm_entry[1], ArmHandle):
+            raise ValueError(f"gripper {gripper!r}: arm {arm_name!r} is not attached to the sim")
+        arm = arm_entry[1]
+
+        def apply() -> dict[str, Any]:
+            link_pose = arm.get_end_pose()
+            link_path = "" if self.mock else str(arm._ee.prim_path)
+            return self._prop_attachments.attach(
+                prim_name, gripper, link_pose, link_path
+            ).as_dict()
+
+        return self.run(apply)
+
+    def detach_prop(self, prop: str) -> dict[str, Any]:
+        """Release a prop where it is, at rest; a prop that is not attached
+        is left alone. Returns the prop's pose after the release."""
+        self._require_booted()
+        prim_name, _spec = self._prop_spec(prop)
+
+        def apply() -> dict[str, Any]:
+            ended = self._prop_attachments.release(prim_name)
+            position, orientation = self._prop_world_pose(prim_name)
             return {
-                "position": tuple(float(v) for v in position),
-                "orientation_wxyz": tuple(float(v) for v in orientation),
+                "prop": prim_name,
+                "detached": ended is not None,
+                "gripper": ended.gripper if ended is not None else "",
+                "pose": {
+                    "position": list(position),
+                    "orientation_wxyz": list(orientation),
+                },
             }
 
-        pose = self.run(read)
-        return {
-            "position": list(pose["position"]),
-            "orientation_wxyz": list(pose["orientation_wxyz"]),
-        }
+        return self.run(apply)
+
+    def detach_gripper_props(self, gripper: str) -> list[str]:
+        """Release every prop attached to gripper, as its open does."""
+        if not self._booted.is_set() or self._boot_error is not None:
+            return []
+        if gripper not in self._prop_attachments.snapshot().values():
+            return []  # most opens hold nothing: skip the sim-thread round trip
+        return self.run(lambda: self._prop_attachments.release_gripper(gripper))
 
     @staticmethod
     def _refuse_scale_platform(name: str, spec: dict[str, Any]) -> None:

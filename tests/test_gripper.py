@@ -1504,6 +1504,7 @@ def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
         world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: None)),
         _isaac=SimpleNamespace(SingleXFormPrim=_recording_xform(calls)),
     )
+    stub._prop_world_pose = lambda name: sim_manager.SimManager._prop_world_pose(stub, name)
     pose = sim_manager.SimManager.get_prop_pose(stub, "carton")
     assert pose["position"] == pytest.approx([0.0, 0.0, 0.5])
     assert calls == [("/World/carton", {"reset_xform_properties": False})]
@@ -1525,6 +1526,7 @@ def test_set_prop_pose_fallback_writes_without_rewriting_xform_ops():
         _bodies={},
         world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: None)),
         _isaac=SimpleNamespace(SingleXFormPrim=WritingXform),
+        _prop_attachments=SimpleNamespace(release=lambda name: None),
     )
     sim_manager.SimManager._set_prop_pose(stub, "carton", (0.1, 0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
     assert calls == [("/World/carton", {"reset_xform_properties": False})]
