@@ -6541,6 +6541,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         self._view = view
         self._pending: tuple[float, float] | None = None  # (sim s, wall s) at Close
         self._opening: tuple[float, float] | None = None  # (sim s, wall s) at Open
+        self._regrab = False  # a Grab arrived while an Open was still pending
         self._checked: str | None = None  # the held prop whose payload was checked
 
     def update_pick_limits(self, attrs: dict[str, Any]) -> None:
@@ -6571,9 +6572,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         back to the per-path interface calls both versions have."""
         iface = getattr(self, "_iface", None)
         if iface is None:
-            import isaacsim.robot.surface_gripper._surface_gripper as surface_gripper
-
-            iface = self._iface = surface_gripper.acquire_surface_gripper_interface()
+            iface = self._iface = _surface_gripper_binding().acquire_surface_gripper_interface()
         return iface
 
     def _status(self) -> str:
@@ -6613,6 +6612,13 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         if self._opening is not None:
             if status == "Open" or self._command_consumed(self._opening):
                 self._opening = None
+                if self._regrab:
+                    # the Close that arrived behind the Open: send it now that
+                    # the Open has landed (an action sent behind it is dropped)
+                    self._regrab = False
+                    if status == "Open" and self._pending is None:
+                        self._pending = self._now()
+                        self._action(1.0)
             else:
                 # an Open is applied on the next physics step; until then the
                 # extension still reads Closed with the part, which is not a hold
@@ -6668,6 +6674,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
     def _open_native(self) -> None:
         self._action(-1.0)
         self._pending = None
+        self._regrab = False
         self._opening = self._now()
         self._held = None
         self._checked = None
@@ -6679,7 +6686,10 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
 
     def _grab(self) -> None:
         self._refresh()  # _held may be stale: the extension breaks holds itself
-        if self._held is None and self._pending is None and self._status() == "Open":
+        if self._opening is not None:
+            # an Open is still pending; the Close goes out once it lands
+            self._regrab = True
+        elif self._held is None and self._pending is None and self._status() == "Open":
             self._pending = self._now()
             self._action(1.0)
 
@@ -6698,7 +6708,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
     def is_moving(self) -> bool:
         def moving() -> bool:
             self._refresh()
-            return self._pending is not None or self._status() == "Closing"
+            return self._pending is not None or self._regrab or self._status() == "Closing"
 
         return bool(self._exec(moving))
 
@@ -6733,10 +6743,25 @@ def _load_surface_gripper():
     from isaacsim.robot.surface_gripper import GripperView
     from usd.schema.isaac import robot_schema
 
+    _surface_gripper_binding()  # raises ImportError where the binding moved
+
     for needed in ("CreateSurfaceGripper", "ApplyAttachmentPointAPI"):
         if not hasattr(robot_schema, needed):
             raise ImportError(f"usd.schema.isaac.robot_schema has no {needed}")
     return GripperView, robot_schema
+
+
+def _surface_gripper_binding():
+    """The extension's C++ binding module. Isaac 6.1 moved it to
+    ``surface_gripper/bindings/`` and only re-exports it as a package
+    attribute, so ``import ...surface_gripper._surface_gripper`` fails there
+    while this form works on 5.x and 6.x."""
+    from isaacsim.robot.surface_gripper import _surface_gripper
+
+    for needed in ("GripperStatus", "acquire_surface_gripper_interface"):
+        if not hasattr(_surface_gripper, needed):
+            raise ImportError(f"isaacsim.robot.surface_gripper._surface_gripper has no {needed}")
+    return _surface_gripper
 
 
 def _new_gripper_view(view_class, path: str):
@@ -6755,9 +6780,7 @@ def _surface_gripper_status_name(raw: Any) -> str:
         return raw.capitalize()
     name = getattr(raw, "name", None)
     if name is None:
-        from isaacsim.robot.surface_gripper._surface_gripper import GripperStatus
-
-        name = GripperStatus(raw).name
+        name = _surface_gripper_binding().GripperStatus(raw).name
     return str(name).capitalize()
 
 

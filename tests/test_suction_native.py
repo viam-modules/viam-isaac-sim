@@ -350,17 +350,167 @@ def test_grab_again_after_a_force_limit_break_refreshes_a_stale_hold(manager):
     assert handle.is_holding() is True
 
 
-@pytest.mark.xfail(
-    reason="the extension applies Open on the next physics step, so the part is "
-    "still gripped when release_prop / on_world_reset return; whether a teleport "
-    "right after is safe is to be tested in Isaac",
-    strict=False,
-)
-def test_release_is_synchronous_before_a_teleport(manager):
+def test_release_before_a_teleport_sends_open_and_reads_released(manager):
+    """The extension applies Open on the next physics step, so a teleport right
+    after release_prop still races that step; that is only answerable in Isaac
+    (see the PR body). What the module owns: Open is sent, the part no longer
+    reads as held."""
     handle = _handle(manager, view=DeferredView())
     _close_onto(handle)
     handle.release_prop("box")
-    assert handle._view.gripped == []  # released before release_prop returns
+    assert handle._view.actions[-1] == -1.0
+    assert handle.is_holding() is False
+
+
+def test_a_grab_behind_a_pending_open_closes_once_the_open_lands(manager):
+    handle = _handle(manager, view=DeferredView())
+    _close_onto(handle)
+    handle.open()
+    handle.close()  # the Open has not landed: the Close must not be dropped
+    assert handle._view.actions == [1.0, -1.0]
+    assert handle.is_moving() is True
+    handle._view.step()  # the Open lands
+    assert handle.is_moving() is True  # the Close goes out, then it is closing
+    assert handle._view.actions == [1.0, -1.0, 1.0]
+    handle._view.step()
+    assert handle._view.status == "Closing"
+    handle._view.status, handle._view.gripped = "Closed", ["/World/box"]
+    assert handle.is_holding() is True
+
+
+def test_a_later_open_cancels_the_grab_behind_a_pending_open(manager):
+    handle = _handle(manager, view=DeferredView())
+    _close_onto(handle)
+    handle.open()
+    handle.close()
+    handle.open()
+    handle._view.step()
+    assert handle.is_moving() is False
+    assert handle._view.actions == [1.0, -1.0, -1.0]
+
+
+def test_native_creation_resets_the_world_once(manager, monkeypatch):
+    monkeypatch.setattr(
+        sim_manager, "_load_surface_gripper", lambda: (lambda paths: FakeView(paths), _fake_schema())
+    )
+    _create(manager)
+    assert manager.world.resets == 1
+
+
+# --- Isaac 5.0 / 6.x extension differences ---------------------------------------------
+
+
+class OldView:
+    """Isaac 5.0's GripperView: properties only, none of the newer methods."""
+
+    def set_surface_gripper_properties(self, **kwargs):
+        pass
+
+
+class FakeInterface:
+    """The extension's per-path interface; its statuses are ints."""
+
+    CLOSED, OPEN, CLOSING = 0, 1, 2
+
+    def __init__(self):
+        self.status = self.OPEN
+        self.gripped: list[str] = []
+        self.actions: list[tuple[str, float]] = []
+
+    def get_gripper_status(self, path):
+        return self.status
+
+    def get_gripped_objects(self, path):
+        return list(self.gripped)
+
+    def set_gripper_action(self, path, value):
+        self.actions.append((path, value))
+
+
+def _install_binding(monkeypatch, iface, with_attribute_only=True):
+    """A synthetic ``isaacsim.robot.surface_gripper`` whose binding is a package
+    attribute with no importable submodule, as on Isaac 6.1."""
+    import enum
+    import types
+
+    class GripperStatus(enum.IntEnum):
+        Closed = 0
+        Open = 1
+        Closing = 2
+
+    binding = types.SimpleNamespace(
+        GripperStatus=GripperStatus, acquire_surface_gripper_interface=lambda: iface
+    )
+    package = types.ModuleType("isaacsim.robot.surface_gripper")
+    package.__path__ = []
+    package._surface_gripper = binding
+    for name in ("isaacsim", "isaacsim.robot"):
+        module = types.ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, "isaacsim.robot.surface_gripper", package)
+    return package
+
+
+def test_isaac_5_0_view_falls_back_to_the_interface_with_int_statuses(manager, monkeypatch):
+    iface = FakeInterface()
+    _install_binding(monkeypatch, iface)
+    handle = _handle(manager, view=OldView())
+    gripper = f"{PARENT}/cup_cup/SurfaceGripper"
+    handle.close()
+    assert iface.actions == [(gripper, 1.0)]
+    iface.status, iface.gripped = FakeInterface.CLOSED, ["/World/box"]
+    assert handle.is_holding() is True
+    assert handle.holding_meta()["held_prop"] == "box"
+    iface.status = FakeInterface.CLOSING
+    assert handle.is_moving() is True
+    handle.open()
+    assert iface.actions[-1] == (gripper, -1.0)
+
+
+def test_status_ints_resolve_through_a_binding_that_is_only_a_package_attribute(monkeypatch):
+    _install_binding(monkeypatch, FakeInterface())
+    assert sim_manager._surface_gripper_status_name(1) == "Open"
+    assert sim_manager._surface_gripper_status_name(2) == "Closing"
+
+
+def _install_extension(monkeypatch, binding_present=True):
+    import types
+
+    package = _install_binding(monkeypatch, FakeInterface())
+    if not binding_present:
+        del package._surface_gripper
+    package.GripperView = object
+    extensions = types.ModuleType("isaacsim.core.utils.extensions")
+    extensions.enable_extension = lambda name: True
+    for name in ("isaacsim.core", "isaacsim.core.utils"):
+        module = types.ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, "isaacsim.core.utils.extensions", extensions)
+    usd = types.ModuleType("usd")
+    usd.__path__ = []
+    schema_pkg = types.ModuleType("usd.schema")
+    schema_pkg.__path__ = []
+    isaac = types.ModuleType("usd.schema.isaac")
+    isaac.__path__ = []
+    isaac.robot_schema = _fake_schema()
+    for name, module in (
+        ("usd", usd), ("usd.schema", schema_pkg), ("usd.schema.isaac", isaac),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_load_surface_gripper_accepts_the_6_1_layout(monkeypatch):
+    _install_extension(monkeypatch)
+    view_class, _ = sim_manager._load_surface_gripper()
+    assert view_class is object
+
+
+def test_load_surface_gripper_raises_where_the_binding_is_missing(monkeypatch):
+    _install_extension(monkeypatch, binding_present=False)
+    with pytest.raises(ImportError):
+        sim_manager._load_surface_gripper()
 
 
 def test_force_limits_are_runtime_keys():

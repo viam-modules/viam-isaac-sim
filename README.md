@@ -558,6 +558,14 @@ With no force limit set, a hold is effectively unbreakable (1e6 N).
 are authored into the stage once, so changing them logs a warning and needs a
 module restart; until then `GetGeometries` keeps serving the cup as authored.
 
+**Changed default:** a #58 suction config with no `suction_backend` now runs on
+the native backend. The first time such a cup is created the world is reset
+(see below), Isaac chooses the part instead of the weld backend's entry-surface
+search (no 2 mm penetration tolerance, no lower-name tie-break), and when the
+part Isaac chooses is over `max_payload_kg`, `Grab` returns `false` where the
+weld backend would have tried the next candidate. Set `suction_backend: "weld"`
+to keep the #58 behaviour.
+
 By default (`suction_backend: "native"`) the cup runs on Isaac's own
 `isaacsim.robot.surface_gripper` extension, which the module enables the first
 time a suction gripper is created. The module authors an Isaac `SurfaceGripper`
@@ -571,8 +579,8 @@ attaches to, so the entry-surface search below does not apply. The module then
 accepts the part only if it is a movable prop declared in the world's `props`
 (not `fixed`, not a kinematic body) and within `max_payload_kg`; otherwise it
 opens the gripper again and `Grab` returns `false`. `meta.held_prop` comes from
-the extension's gripped objects. If the extension or its schema cannot be
-imported, or the gripper cannot be created, the module logs a warning and uses
+the extension's gripped objects. If the extension, its Python binding or its schema cannot be
+imported (the binding moved in Isaac 6.1), or the gripper cannot be created, the module logs a warning and uses
 the `"weld"` backend instead. Creating the native gripper resets the world (the
 extension registers its SurfaceGripper prim when the simulation starts), so
 arms return to their default pose and held parts are released. The extension's hold breaks when a force limit is
