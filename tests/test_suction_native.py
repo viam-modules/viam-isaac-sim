@@ -254,7 +254,7 @@ def test_close_not_yet_consumed_reads_as_moving_until_the_sim_steps(manager):
 
 def test_open_stop_and_reset_release(manager):
     handle = _handle(manager)
-    for release in (handle.open, handle.stop, handle.on_world_reset):
+    for release in (handle.open, handle.stop, handle.before_world_reset):
         _close_onto(handle)
         assert handle.is_holding() is True
         release()
