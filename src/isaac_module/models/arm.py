@@ -260,6 +260,10 @@ def _warn_mount_frame_mismatch(
     arm from the mount attributes; the two have to describe the same pose."""
     if not attrs.get("mount_prim") or not config.HasField("frame"):
         return
+    if config.frame.parent in ("", "world"):
+        # a world pose (the mount robot came through depends_on), not a pose
+        # relative to the mount robot, so it is not comparable to mount_position
+        return
     position, quat = frame_pose(config)
     want_mm = tuple(float(v) * 1000.0 for v in (attrs.get("mount_position") or (0, 0, 0)))
     r, p, y = (float(v) for v in (attrs.get("mount_orientation_rpy_deg") or (0, 0, 0)))

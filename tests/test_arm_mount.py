@@ -546,3 +546,76 @@ def test_mount_on_a_wheeled_base_is_refused(monkeypatch):
         manager._create_mounted_arm_isaac(
             "ur", {"asset": "ur5e", "mount_prim": "/World/jackal/base_link"}
         )
+
+
+def test_frame_parent_world_on_the_depends_on_route_does_not_warn_about_position():
+    from isaac_module.models.arm import _warn_mount_frame_mismatch
+
+    warnings = []
+    logger = SimpleNamespace(warning=lambda *a: warnings.append(a))
+    attrs = {"asset": "ur5e", "mount_prim": CARRIAGE, "mount_position": [0, 0, 0.05]}
+    config = _config(attrs, parent="world", depends_on=["rail"])
+    config.frame.translation.z = 900.0  # a world pose, not the mount pose
+    _warn_mount_frame_mismatch(logger, config, attrs)
+    assert warnings == []
+
+
+def test_mounted_arm_with_mid_chain_joint_names_keeps_the_first_joints_parent_as_base(env, tmp_path):
+    urdf = tmp_path / "arm.urdf"
+    urdf.write_text("<robot/>")
+    # asset: base -j_lift- lift -j1- l1 -j2- l2; the arm drives j1, j2 only
+    def add_reference(usd_path, prim_path):
+        for link in ("base", "lift", "l1", "l2"):
+            UsdGeom.Xform.Define(env.stage, f"{prim_path}/{link}")
+        UsdPhysics.ArticulationRootAPI.Apply(env.stage.GetPrimAtPath(f"{prim_path}/base"))
+        for joint, parent, child in (
+            ("j_lift", "base", "lift"), ("j1", "lift", "l1"), ("j2", "l1", "l2"),
+        ):
+            _define_joint(
+                env.stage, UsdPhysics.RevoluteJoint, f"{prim_path}/joints/{joint}",
+                f"{prim_path}/{parent}", f"{prim_path}/{child}",
+            )
+
+    env.manager._isaac.add_reference_to_stage = lambda usd_path, prim_path: add_reference(
+        usd_path, prim_path
+    )
+    env.art.refresh = lambda: setattr(env.art, "dof_names", ["rail_joint", "j1", "j2"])
+    env.manager._resolve_usd = lambda attrs: ("/converted/arm.usd", {})  # the URDF import needs Isaac
+    handle = env.manager._create_arm_isaac(
+        "ur",
+        {"usd_path": str(urdf), "joint_names": ["j1", "j2"], "mount_prim": CARRIAGE},
+    )
+    # the mount joint still attaches the asset's root link ...
+    joint = UsdPhysics.FixedJoint(env.stage.GetPrimAtPath(f"{RAIL}/ur/MountFixedJoint"))
+    assert joint.GetBody1Rel().GetTargets() == [Sdf.Path(f"{RAIL}/ur/base")]
+    # ... but the kinematics base is the link j1 hangs off
+    assert handle._base_prim.prim_path == f"{RAIL}/ur/lift"
+
+
+def test_end_position_in_the_base_frame_of_a_mounted_arm_is_un_yawed(env):
+    handle = _mount(env)  # ur5e: base_yaw_offset_deg 180
+    # link pose = M * Rz(180) with M at (1, 2, 3); end 0.5 m along M's y, not turned in M
+    handle._base_prim = SimpleNamespace(
+        prim_path=handle._base_prim.prim_path,
+        get_world_pose=lambda: ((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0)),
+    )
+    handle._ee = SimpleNamespace(
+        get_world_pose=lambda: ((1.0, 2.5, 3.0), (1.0, 0.0, 0.0, 0.0))
+    )
+    handle._sim = SimpleNamespace(run=lambda fn: fn())
+
+    position, rotation = handle.get_end_pose_in_base()
+
+    assert position == pytest.approx((0.0, 0.5, 0.0), abs=1e-9)
+    assert abs(rotation[0]) == pytest.approx(1.0, abs=1e-9)  # identity: the offset cancelled the yaw
+
+
+def test_mount_robot_without_joint_names_warns_when_an_arm_mounts(env, monkeypatch):
+    from isaac_module import sim_manager
+
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    env.manager._arm_usd_owners[RAIL] = "rail"
+    env.manager._handles["rail"] = ({"usd_path": "/rail.urdf"}, object())
+    _mount(env)
+    assert len(warnings) == 1 and "joint_names" in warnings[0][0]

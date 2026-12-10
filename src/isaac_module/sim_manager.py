@@ -3538,6 +3538,15 @@ class SimManager:
             )
         art = self._arm_articulations[robot_path]
         prim_path = f"{robot_path}/{_prim_name(name)}"
+        owner_attrs = self._handles.get(self._arm_usd_owners.get(robot_path, ""), ({},))[0]
+        if owner_attrs and not owner_attrs.get("joint_names"):
+            LOGGER.warning(
+                "arm %r: the mount robot %r has no joint_names; once %r is mounted "
+                "its articulation also holds the mounted arm's joints, and the mount "
+                "robot would drive them when it is re-created. Set joint_names on the "
+                "mount robot",
+                name, self._arm_usd_owners[robot_path], name,
+            )
 
         local_position = to_vec3(attrs.get("mount_position"))
         r, p, y = to_vec3(attrs.get("mount_orientation_rpy_deg"))
@@ -3792,9 +3801,12 @@ class SimManager:
                 joint_order,
                 meta,
             )
-        if root_link is not None:
+        if root_link is not None and handle._base_prim is None:
             # GetEndPosition is reported in the arm's base frame: the mount
-            # link's live pose, un-yawed by the asset's base_yaw_offset_deg
+            # link's live pose, un-yawed by the asset's base_yaw_offset_deg.
+            # A usd_path arm already has its kinematics base (the link its
+            # first joint hangs off); joint_names starting mid-chain must keep
+            # that one, not the asset's root link.
             handle._base_prim = self._isaac.SingleXFormPrim(root_link)
             yaw = float(meta.get("base_yaw_offset_deg", 0.0))
             handle._base_prim_offset = (
