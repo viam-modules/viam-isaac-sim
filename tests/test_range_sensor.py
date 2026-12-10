@@ -98,7 +98,7 @@ def test_ray_count():
 
 
 def test_cone_zero_single_ray():
-    assert ray_directions(spec(cone_deg=0)) == [(1.0, 0.0, 0.0)]
+    assert ray_directions(spec(cone_deg=0)) == ((1.0, 0.0, 0.0),)
 
 
 def test_ring_angles_and_unit_length():
@@ -596,3 +596,10 @@ def test_compute_links_on_an_in_memory_stage():
         "/World/bot/wheel_l",
         "/World/bot/wheel_r",
     }
+
+
+def test_ray_directions_are_computed_once_per_cone_shape():
+    a = ray_directions(spec(cone_deg=30, rings=2, rays_per_ring=6))
+    b = ray_directions(spec(cone_deg=30, rings=2, rays_per_ring=6, range_max_m=2.0))
+    assert a is b
+    assert ray_directions(spec(cone_deg=30, rings=3, rays_per_ring=6)) is not a

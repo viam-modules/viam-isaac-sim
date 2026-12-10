@@ -2761,7 +2761,8 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(f"/World/{name}")
+            # _spawn_prop already normalized the ops; don't rewrite them while playing
+            else self._isaac.SingleXFormPrim(f"/World/{name}", reset_xform_properties=False)
         )
         target.set_world_pose(position=list(position), orientation=list(orientation))
         for setter_name in ("set_linear_velocity", "set_angular_velocity"):
@@ -2793,7 +2794,8 @@ class SimManager:
             target = (
                 scene_object
                 if scene_object is not None
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}")
+                # a read: don't let the wrapper rewrite the prop's xform ops while playing
+                else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
             )
             position, orientation = target.get_world_pose()
             return {
@@ -3093,7 +3095,9 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(prim_path)
+            else self._isaac.SingleXFormPrim(
+                prim_path, reset_xform_properties=False
+            )
         )
         position, orientation = target.get_world_pose()
         return _vector3(position, "position"), _quaternion(
@@ -6489,8 +6493,13 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
     def _tip_pose(self):
         from .spatial import quat_rotate
 
+        # reset_xform_properties=False: the default rewrites the prim's xform
+        # ops, a stage edit that makes PhysX drop the cup's collider while
+        # playing and invalidates every tensor view (the next prop read fails)
         position, rotation = _pose_floats(
-            self._sim._isaac.SingleXFormPrim(self._cup).get_world_pose()
+            self._sim._isaac.SingleXFormPrim(
+                self._cup, reset_xform_properties=False
+            ).get_world_pose()
         )
         shift = quat_rotate(rotation, (0.0, 0.0, self._params["cup_height_m"]))
         return tuple(position[i] + shift[i] for i in range(3)), tuple(rotation)
@@ -6536,13 +6545,17 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
 
         isaac = self._sim._isaac
         link_position, link_rotation = _pose_floats(
-            isaac.SingleXFormPrim(self._parent).get_world_pose()
+            isaac.SingleXFormPrim(
+                self._parent, reset_xform_properties=False
+            ).get_world_pose()
         )
         if body == f"/World/{prop}":
             body_position, body_rotation = self._sim._obstacle_pose(prop, body)
         else:
             body_position, body_rotation = _pose_floats(
-                isaac.SingleXFormPrim(body).get_world_pose()
+                isaac.SingleXFormPrim(
+                    body, reset_xform_properties=False
+                ).get_world_pose()
             )
         # the body's pose in the link frame, so nothing jumps when the joint appears
         local_position, local_rotation = pose_in_frame(

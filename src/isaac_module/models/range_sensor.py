@@ -22,11 +22,15 @@ Attributes:
   local_position ([x,y,z] m)     - overrides the frame: origin in the prim's frame
   local_orientation_rpy_deg      - overrides the frame: [roll, pitch, yaw] of the
                                    sensor in the prim's frame
-  local_orientation_wxyz         - same as a [w, x, y, z] quaternion (wins over
-                                   local_orientation_rpy_deg)
+  local_orientation_wxyz         - overrides the frame: the same rotation as a
+                                   [w, x, y, z] quaternion; wins over
+                                   local_orientation_rpy_deg
   cone_deg (float, default 20)   - full cone angle, 0 <= cone < 180; 0 = one ray
-  rings (int, default 2), rays_per_ring (int, default 8)
-  range_min_m (0.02, >= 0), range_max_m (4)
+  rings (int, default 2)         - rings of rays around the cone axis
+  rays_per_ring (int, default 8) - rays in each ring (rings * rays_per_ring
+                                   <= 10000)
+  range_min_m (float, 0.02)      - nearest reading, >= 0
+  range_max_m (float, 4)         - reading when nothing is hit
   mock_distance_m (float)        - mock mode only: the reading (default range_max_m)
 
 GetReadings: {"distance": meters}. DoCommand returns {}. All attributes apply
