@@ -799,7 +799,7 @@ a base or the world.
 | `local_orientation_wxyz` | [w, x, y, z] | No | from `frame`, else identity | Same as a quaternion; wins over `local_orientation_rpy_deg`. |
 | `cone_deg` | float | No | `20` | Full cone angle, at least 0 and under 180. `0` is a single ray along +X. |
 | `rings` | int | No | `2` | Rings of rays around the axis ray. Ring `i` sits at `i / rings * cone_deg / 2` off the axis. |
-| `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. |
+| `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. `rings * rays_per_ring` is at most 10000 (every ray is a raycast per reading). |
 | `range_min_m` | float | No | `0.02` | At least 0. Nearer hits read as `range_min_m`. |
 | `range_max_m` | float | No | `4` | The reading when nothing is hit within range. |
 | `mock_distance_m` | float | No | `range_max_m` | Mock mode only: the reading, clamped to the range. |

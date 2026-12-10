@@ -7,7 +7,7 @@ on the sim thread in Isaac mode.
 
 import math
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from .spatial import Quat, Vec3, quat_from_euler_deg, quat_mul, quat_rotate
 
@@ -15,6 +15,9 @@ WORLD_PRIM = "/World"
 
 # distance along one unit ray (sensor frame) to the nearest non-own hit, or None
 Cast = Callable[[Vec3], Optional[float]]
+
+
+MAX_RINGS_X_RAYS = 10000  # one read casts them all on the sim thread
 
 
 @dataclass(frozen=True)
@@ -47,6 +50,11 @@ class RangeSpec:
             raise ValueError("rings must be >= 1")
         if per_ring < 1:
             raise ValueError("rays_per_ring must be >= 1")
+        if rings * per_ring > MAX_RINGS_X_RAYS:
+            raise ValueError(
+                f"rings * rays_per_ring must be at most {MAX_RINGS_X_RAYS} "
+                f"(got {rings * per_ring}): every ray is a physics raycast per reading"
+            )
         r_min = _num(attrs, "range_min_m", 0.02)
         r_max = _num(attrs, "range_max_m", 4.0)
         if r_min < 0:
@@ -107,11 +115,9 @@ def _int(attrs: dict[str, Any], key: str, default: int) -> int:
 
 
 def _vec(value: Any, key: str, n: int) -> tuple[float, ...]:
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        try:
-            value = list(value)
-        except TypeError:
-            raise ValueError(f"{key} must be a list of {n} numbers") from None
+    if not isinstance(value, Iterable) or isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{key} must be a list of {n} numbers")
+    value = list(value)
     vals = [_finite(key, v) for v in value]
     if len(vals) != n:
         raise ValueError(f"{key} must have {n} values")

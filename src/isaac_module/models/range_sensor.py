@@ -9,8 +9,10 @@ Attributes:
                                    the world (then parent_prim defaults to /World),
                                    translation in mm, orientation in the mount
                                    prim's axes (a base's chassis link: +X forward,
-                                   +Y left, +Z up); the sensor's +X is the cone axis. parent_prim defaults to
-                                   the base's chassis_link (else its prim_path)
+                                   +Y left, +Z up); the sensor's +X is the cone axis.
+                                   For a base, parent_prim defaults to its chassis_link
+                                   (an asset's, else "chassis"); a base with neither
+                                   is an error
   parent_prim (string)           - prim the sensor is mounted on (a link of a
                                    base or arm, or a world-fixed Xform); required
                                    unless the frame's parent is a base
@@ -82,8 +84,12 @@ class IsaacRangeSensor(Sensor, EasyResource):
         offset = attrs.get("parent_prim_rpy_deg")
         if offset is not None:
             try:
-                rpy = [float(v) for v in offset]
-                ok = len(rpy) == 3 and all(math.isfinite(v) for v in rpy)
+                ok = (
+                    isinstance(offset, (list, tuple))
+                    and len(offset) == 3
+                    and not any(isinstance(v, (bool, str, bytes)) for v in offset)
+                    and all(math.isfinite(float(v)) for v in offset)
+                )
             except (TypeError, ValueError):
                 ok = False
             if not ok:
