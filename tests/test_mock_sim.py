@@ -544,7 +544,7 @@ def test_base_drives(world):
         assert not await base.is_moving()
 
         props = await base.get_properties()
-        assert props.wheel_circumference_meters == pytest.approx(2 * math.pi * 0.05)
+        assert props.wheel_circumference_meters == pytest.approx(2 * math.pi * 0.03)  # jetbot's own radius
 
     asyncio.run(scenario())
 
