@@ -48,6 +48,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
 LOGGER = getLogger("viam-isaac-sim")
@@ -1149,6 +1150,7 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._reset_epoch = 0  # bumped by every world reset
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -2675,6 +2677,8 @@ class SimManager:
             self._world_reset_ran = False
             self.world.reset()
             self._world_reset_ran = True
+            # cached per-sensor state (a range sensor's own-robot links) is stale
+            self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1
             self._restore_shared_base_gains()
             for _, handle in list(self._handles.values()):
                 if isinstance(handle, IsaacArmHandle):
@@ -2794,7 +2798,8 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(f"/World/{name}")
+            # _spawn_prop already normalized the ops; don't rewrite them while playing
+            else self._isaac.SingleXFormPrim(f"/World/{name}", reset_xform_properties=False)
         )
         target.set_world_pose(position=list(position), orientation=list(orientation))
         for setter_name in ("set_linear_velocity", "set_angular_velocity"):
@@ -2826,7 +2831,8 @@ class SimManager:
             target = (
                 scene_object
                 if scene_object is not None
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}")
+                # a read: don't let the wrapper rewrite the prop's xform ops while playing
+                else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
             )
             position, orientation = target.get_world_pose()
             return {
@@ -3126,7 +3132,9 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(prim_path)
+            else self._isaac.SingleXFormPrim(
+                prim_path, reset_xform_properties=False
+            )
         )
         position, orientation = target.get_world_pose()
         return _vector3(position, "position"), _quaternion(
@@ -4692,6 +4700,51 @@ class SimManager:
                 self._handles[name] = (dict(attrs), handle)
                 return handle
         handle = MovementSensorHandle(body, spec)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    def base_mount_prim(self, name: str) -> Optional[str]:
+        """Prim a sensor framed under base `name` rides on: its chassis_link
+        under its prim_path (an asset base defaults to the asset's, else
+        "chassis"; swerve bases to "base_link"). None when `name` is not a
+        configured base. Raises ValueError for a usd_path / prim_path base with
+        no chassis_link: its root Xform does not move, so there is no body to
+        mount on."""
+        entry = self._handles.get(name)
+        if entry is None or not isinstance(entry[1], BaseHandle):
+            return None
+        attrs = entry[0]
+        root = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+        if attrs.get("chassis_link"):
+            link = attrs["chassis_link"]
+        elif "swerve_modules" in attrs:
+            link = "base_link"
+        elif attrs.get("asset"):
+            # the chassis body the base drives (the root Xform does not move), as
+            # _create_base_isaac finds it for its markers
+            meta = KNOWN_ASSETS.get(str(attrs["asset"]), {})
+            link = meta.get("chassis_link", "chassis")
+        else:
+            raise ValueError(
+                f'base "{name}" has no asset or chassis_link, so there is no moving '
+                'body to mount on (its root prim does not move): set "chassis_link" '
+                'on the base, or set the sensor\'s "parent_prim"'
+            )
+        return f"{root}/{link}"
+
+    def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
+        from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec
+
+        self._require_booted()
+        spec = RangeSpec.from_attrs(attrs)
+        if self.mock:
+            handle: "RangeSensorHandle" = MockRangeSensorHandle(spec)
+        else:
+            def build() -> "RangeSensorHandle":
+                self._require_prim(spec.parent_prim)
+                return IsaacRangeSensorHandle(self, spec, name)
+
+            handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)
         return handle
 
@@ -6442,8 +6495,13 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
     def _tip_pose(self):
         from .spatial import quat_rotate
 
+        # reset_xform_properties=False: the default rewrites the prim's xform
+        # ops, a stage edit that makes PhysX drop the cup's collider while
+        # playing and invalidates every tensor view (the next prop read fails)
         position, rotation = _pose_floats(
-            self._sim._isaac.SingleXFormPrim(self._cup).get_world_pose()
+            self._sim._isaac.SingleXFormPrim(
+                self._cup, reset_xform_properties=False
+            ).get_world_pose()
         )
         shift = quat_rotate(rotation, (0.0, 0.0, self._params["cup_height_m"]))
         return tuple(position[i] + shift[i] for i in range(3)), tuple(rotation)
@@ -6489,13 +6547,17 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
 
         isaac = self._sim._isaac
         link_position, link_rotation = _pose_floats(
-            isaac.SingleXFormPrim(self._parent).get_world_pose()
+            isaac.SingleXFormPrim(
+                self._parent, reset_xform_properties=False
+            ).get_world_pose()
         )
         if body == f"/World/{prop}":
             body_position, body_rotation = self._sim._obstacle_pose(prop, body)
         else:
             body_position, body_rotation = _pose_floats(
-                isaac.SingleXFormPrim(body).get_world_pose()
+                isaac.SingleXFormPrim(
+                    body, reset_xform_properties=False
+                ).get_world_pose()
             )
         # the body's pose in the link frame, so nothing jumps when the joint appears
         local_position, local_rotation = pose_in_frame(
