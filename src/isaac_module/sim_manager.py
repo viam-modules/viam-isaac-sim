@@ -1092,6 +1092,18 @@ def _joint_parent_link(root_prim: Any, joint_name: str) -> str | None:
     return None
 
 
+def _arm_base_is_link(attrs: dict[str, Any]) -> bool:
+    """Whether an arm reports GetEndPosition against the link its first joint
+    hangs off instead of its spawn pose: when it drives a joint subset of an
+    articulation (joint_names), whether it loads the file, attaches to a shared
+    prim_path, or is the first arm on a robot already in the stage; and when it
+    loads a .urdf. One rule for every create path, so a closed and re-created
+    arm keeps its base. Known assets keep the spawn pose (_isaac_arm_handle)."""
+    if attrs.get("joint_names"):
+        return True
+    return str(attrs.get("usd_path") or "").lower().endswith(".urdf")
+
+
 def _walk_up_to_root_link(usd: Any, asset_prim: Any, link: str) -> str:
     """The link a mount should pin when `link` is the first configured joint's
     parent: if movable joints inside the asset lead down to `link` (a joint_names
@@ -3949,7 +3961,8 @@ class SimManager:
                 if pose is not None:  # seed the handle from the clamped values
                     attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
                 handle = self._isaac_arm_handle(
-                    name, attrs, meta, shared, prim_path, link_base=True
+                    name, attrs, meta, shared, prim_path,
+                    link_base=_arm_base_is_link(attrs),
                 )
                 self._apply_shared_initial_pose(
                     handle, prim_path, pose, live=False
@@ -3960,7 +3973,8 @@ class SimManager:
             if pose is not None:  # seed the handle from the clamped values
                 attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
             handle = self._isaac_arm_handle(
-                name, attrs, meta, shared, prim_path, link_base=True
+                name, attrs, meta, shared, prim_path,
+                link_base=_arm_base_is_link(attrs),
             )
             self._apply_shared_initial_pose(handle, prim_path, pose, live=True)
             return handle
@@ -4051,7 +4065,7 @@ class SimManager:
             meta,
             art,
             prim_path,
-            link_base=str(attrs.get("usd_path") or "").lower().endswith(".urdf"),
+            link_base=_arm_base_is_link(attrs),
         )
         self._arm_articulations[prim_path] = art
         if usd:
@@ -4512,8 +4526,9 @@ class SimManager:
         link_base: bool = False,
     ) -> "IsaacArmHandle":
         """link_base: report GetEndPosition against the link the first joint
-        hangs off (URDF robots, arms sharing an articulation) instead of the
-        spawn pose. Known assets always use the spawn pose."""
+        hangs off instead of the spawn pose; callers pass _arm_base_is_link
+        (joint_names set, or a .urdf usd_path) on every create path. Known
+        assets always use the spawn pose."""
         ee = None
         ee_path = attrs.get("end_effector_prim")
         if not ee_path and meta.get("end_effector_link"):
@@ -6683,6 +6698,11 @@ class ArmHandle:
         """Return positions, velocities, target, and EE pose on the sim thread."""
         raise NotImplementedError
 
+    def base_link_path(self) -> str | None:
+        """Prim path of the link GetEndPosition reports against, or None when
+        the arm reports against its spawn pose."""
+        return None if self._base_prim is None else str(self._base_prim.prim_path)
+
     def stage_chain(self, name: str, visual: bool) -> dict[str, Any]:
         """The arm's chain read from the stage, for stage_geometry.build_urdf."""
         raise NotImplementedError(
@@ -7188,7 +7208,9 @@ class IsaacArmHandle(ArmHandle):
 
     def stage_chain(self, name: str, visual: bool) -> dict[str, Any]:
         if self._base_prim is None or self._ee is None:
-            # a known asset or a lone custom USD: its base is the spawn pose, not a link
+            # a known asset, or a custom arm with no joint_names that does not
+            # load a .urdf: its base is the spawn pose, not a link (or there is
+            # no end_effector_prim to end the chain at)
             return super().stage_chain(name, visual)
         from .stage_geometry import stage_chain
 

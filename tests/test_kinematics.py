@@ -147,3 +147,64 @@ def test_kinematics_loaded_across_a_reconfigure_are_not_kept(sim, monkeypatch):
     monkeypatch.setattr(arm._handle, "stage_chain", reconfigured_mid_load, raising=False)
     asyncio.run(arm.get_kinematics())
     assert arm._kinematics is None
+
+
+# An arm whose base is a link reports GetEndPosition against that link, so a
+# kinematics_url file must be rooted at it. A URDF names its root link, so a
+# different name is caught when the file loads.
+_URDF_FROM_BASE_LINK = (
+    b"<robot name='g2'><link name='base_link'/><link name='torso_1'/>"
+    b"<joint name='j1' type='revolute'><parent link='base_link'/>"
+    b"<child link='torso_1'/></joint></robot>"
+)
+_URDF_KIND = KinematicsFileFormat.KINEMATICS_FILE_FORMAT_URDF
+_SVA_KIND = KinematicsFileFormat.KINEMATICS_FILE_FORMAT_SVA
+
+
+def _root_warnings(kinematics, base_link):
+    from isaac_module.models.arm import _warn_kinematics_root_mismatch
+
+    warnings = []
+    logger = type("L", (), {"warning": lambda self, *a: warnings.append(a)})()
+    _warn_kinematics_root_mismatch(logger, "torso", kinematics, base_link)
+    return warnings
+
+
+def test_urdf_rooted_elsewhere_than_the_base_link_is_warned():
+    warnings = _root_warnings((_URDF_KIND, _URDF_FROM_BASE_LINK), "/World/g2/chassis_link")
+    assert len(warnings) == 1
+    text = warnings[0][0] % warnings[0][1:]
+    assert "torso" in text and "chassis_link" in text and "base_link" in text
+
+
+@pytest.mark.parametrize(
+    "kinematics, base_link",
+    [
+        ((_URDF_KIND, _URDF_FROM_BASE_LINK), "/World/g2/base_link"),  # rooted at the base
+        ((_URDF_KIND, _URDF_FROM_BASE_LINK), None),  # spawn-pose base: any root
+        ((_SVA_KIND, b'{"links": []}'), "/World/g2/chassis_link"),  # SVA names no root link
+        ((_URDF_KIND, b"<robot"), "/World/g2/chassis_link"),  # unreadable: no guess
+    ],
+)
+def test_kinematics_root_check_is_quiet_unless_a_urdf_root_differs(kinematics, base_link):
+    assert _root_warnings(kinematics, base_link) == []
+
+
+def test_kinematics_url_root_is_checked_when_the_file_loads(sim, tmp_path, monkeypatch):
+    path = tmp_path / "g2-torso.urdf"
+    path.write_bytes(_URDF_FROM_BASE_LINK)
+    arm = _arm(
+        "kin-root-arm",
+        {"world": "sim-world", "joint_names": ["j1"], "kinematics_url": path.as_uri()},
+    )
+    monkeypatch.setattr(
+        arm._handle, "base_link_path", lambda: "/World/g2/chassis_link", raising=False
+    )
+    warnings = []
+    monkeypatch.setattr(
+        arm, "logger", type("L", (), {"warning": lambda s, *a: warnings.append(a),
+                                      "info": lambda s, *a: None})()
+    )
+    fmt, data = asyncio.run(arm.get_kinematics())
+    assert data == _URDF_FROM_BASE_LINK  # served as written
+    assert len(warnings) == 1

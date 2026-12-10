@@ -390,6 +390,12 @@ def _joints_by_child(root: Any) -> dict[str, Any]:
     return joints
 
 
+_SERIAL_CHAIN = (
+    "joint_names must be a serial chain ending at end_effector_prim, in order from "
+    "the base, for the module to derive kinematics (or set kinematics_url)"
+)
+
+
 def stage_chain(
     root: Any, name: str, joint_names: Sequence[str], base_path: str, ee_path: str,
     visual: bool,
@@ -414,7 +420,10 @@ def stage_chain(
     while path != base_path:
         prim = by_child.get(path)
         if prim is None:
-            raise ValueError(f"{name}: {ee_path} doesn't hang off the base link {base_path}")
+            raise ValueError(
+                f"{name}: {ee_path} doesn't hang off the base link {base_path} (the first "
+                f"joint's parent); {_SERIAL_CHAIN}"
+            )
         joint = UsdPhysics.Joint(prim)
         revolute, prismatic = prim.IsA(UsdPhysics.RevoluteJoint), prim.IsA(UsdPhysics.PrismaticJoint)
         step = {
@@ -445,7 +454,7 @@ def stage_chain(
     if movable != list(joint_names):
         raise ValueError(
             f"{name}: the joints from {base_path} to {ee_path} are {movable}, not "
-            f"joint_names {list(joint_names)}; derived kinematics need the chain's joints in order"
+            f"joint_names {list(joint_names)}; {_SERIAL_CHAIN}"
         )
     for step in steps:  # stage units to meters
         for key in ("parent_frame", "child_frame"):

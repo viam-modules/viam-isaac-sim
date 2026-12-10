@@ -58,8 +58,13 @@ Attributes:
                                      by GetKinematics (.json = SVA, .urdf =
                                      URDF; file:// URLs work). Known assets with
                                      official Viam kinematics fetch them automatically.
-                                     Without one, an arm whose base is a link (a .urdf
-                                     usd_path, or joint_names on a shared prim_path)
+                                     When the arm's base is a link (it sets
+                                     joint_names, or loads a .urdf usd_path), the
+                                     file's root frame must be that link, the first
+                                     joint's parent: GetEndPosition reports against
+                                     it. A URDF rooted at a link of another name
+                                     logs a warning.
+                                     Without a kinematics_url, an arm whose base is a link
                                      derives URDF kinematics from the live stage: its
                                      joints from the first joint's parent link to
                                      end_effector_prim, each link's collision prims'
@@ -300,6 +305,48 @@ def _warn_mount_frame_mismatch(
         tuple(round(v, 4) for v in have_quat),
         tuple(round(v, 3) for v in want_mm),
         (r, p, y),
+    )
+
+
+def _urdf_root_link(data: bytes) -> Optional[str]:
+    """The one link of a URDF that is no joint's child, or None if the file
+    cannot be read or has no single root."""
+    from xml.etree import ElementTree
+
+    try:
+        robot = ElementTree.fromstring(data)
+    except ElementTree.ParseError:
+        return None
+    children = {
+        child.get("link")
+        for child in robot.iterfind("joint/child")
+    }
+    roots = [link.get("name") for link in robot.iterfind("link") if link.get("name") not in children]
+    return roots[0] if len(roots) == 1 else None
+
+
+def _warn_kinematics_root_mismatch(
+    logger: Any, name: str, kinematics: Tuple[Any, ...], base_link: Optional[str]
+) -> None:
+    """Warn when an arm whose base is a link serves a URDF kinematics file
+    rooted at a link of another name. GetEndPosition reports against the base
+    link, so the file's root frame must be that link, or GetEndPosition and
+    forward kinematics from GetKinematics disagree. An SVA file names no root
+    link, so it is not checked."""
+    if base_link is None or kinematics[0] != KinematicsFileFormat.KINEMATICS_FILE_FORMAT_URDF:
+        return
+    root = _urdf_root_link(kinematics[1])
+    link = base_link.rsplit("/", 1)[-1]
+    if root is None or root == link:
+        return
+    logger.warning(
+        "%s: GetEndPosition reports against link %s (its first joint's parent), but "
+        "the kinematics_url file's root link is %s; the file's root frame must be %s, "
+        "or GetEndPosition and GetKinematics disagree",
+        name,
+        base_link,
+        root,
+        link,
     )
 
 
@@ -710,6 +757,14 @@ class IsaacArm(Arm, EasyResource):
         url = self._kinematics_url()
         if not url:
             return self._derive_kinematics()
+        kinematics = self._fetch_kinematics(url)
+        _warn_kinematics_root_mismatch(
+            self.logger, self.name, kinematics, self._h().base_link_path()
+        )
+        return kinematics, None
+
+    def _fetch_kinematics(self, url: str) -> Tuple[Any, ...]:
+        """A kinematics file from url (cached in the module data directory)."""
         ext = os.path.splitext(url)[1].lower()
         fmt = (
             KinematicsFileFormat.KINEMATICS_FILE_FORMAT_URDF
@@ -724,7 +779,7 @@ class IsaacArm(Arm, EasyResource):
         )
         if os.path.exists(cache):
             with open(cache, "rb") as f:
-                return (fmt, f.read()), None
+                return (fmt, f.read())
 
         self.logger.info("fetching kinematics for %s from %s", self.name, url)
         with urllib.request.urlopen(url, timeout=30) as resp:
@@ -737,7 +792,7 @@ class IsaacArm(Arm, EasyResource):
             os.replace(tmp, cache)
         except OSError:
             pass  # caching is best-effort
-        return (fmt, data), None
+        return (fmt, data)
 
     async def get_kinematics(self, **kwargs) -> Any:
         if self._kinematics is not None:

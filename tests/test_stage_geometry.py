@@ -243,11 +243,25 @@ def test_stage_chain_one_sided_limit_keeps_its_finite_side():
     )
 
 
+SERIAL_CHAIN = "joint_names must be a serial chain ending at end_effector_prim"
+
+
 def test_stage_chain_rejects_joint_names_out_of_chain_order():
     stage = _stage()
-    with pytest.raises(ValueError, match="joint_names"):
+    with pytest.raises(ValueError, match=SERIAL_CHAIN):
         stage_geometry.stage_chain(
             stage.GetPrimAtPath("/World/r"), "arm", ["j1", "f1"], "/World/r/base",
+            "/World/r/l2/ee", visual=False,
+        )
+
+
+def test_stage_chain_rejects_an_end_effector_off_the_first_joints_link():
+    # the base is the first joint's parent link; an end effector on another
+    # branch of the robot is not at the end of a chain from it
+    stage = _stage()
+    with pytest.raises(ValueError, match=SERIAL_CHAIN):
+        stage_geometry.stage_chain(
+            stage.GetPrimAtPath("/World/r"), "arm", ["f1"], "/World/r/finger",
             "/World/r/l2/ee", visual=False,
         )
 
