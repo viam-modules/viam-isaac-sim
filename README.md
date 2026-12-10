@@ -521,12 +521,21 @@ a robot already in the stage: an arm with `joint_names`, or one that loads a
 `.urdf`, reports against the live pose of the link its first joint hangs off,
 which moves with the robot. Any other arm reports against its spawn pose
 (`position` and `orientation`), and so does every known `asset` that is not
-mounted (a `mount_prim` arm reports against its own root link, fixed to the
-mount link; see below). An arm
+mounted (a `mount_prim` arm reports against the asset's root link, fixed to
+the mount link; see below). An arm
 that is closed and re-created gets the same base again. An arm that sets
 `joint_names` to leave gripper joints out of a single custom USD arm also
 gets the link base; on a fixed robot whose first link sits at the prim origin
 with no rotation, the pose it reports is the same.
+
+On a robot whose base drives (a wheeled humanoid), the arm that loads the file
+reports against a link that moves with the base. Parent that arm's `frame` to
+the base component, and set its spawn pose with the `position` attribute
+(meters, world). A `frame` parented to `world` becomes the spawn pose instead,
+so the frame system keeps the arm's base at the spawn point after the base
+drives away, and the end effector's world pose reads wrong. The module does
+not add the offset between the robot's root prim and the link the arm reports
+against: when that link is not at the root, put the offset in the frame.
 
 `MoveToJointPositions`, `MoveThroughJointPositions`, and
 `MoveThroughJointPositionsStreamed` work today. Streamed trajectories use their
