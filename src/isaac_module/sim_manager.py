@@ -3887,6 +3887,7 @@ class SimManager:
                 if stage.GetPrimAtPath(path).IsValid():
                     stage.RemovePrim(path)
             raise
+        return handle
 
     def create_force_torque(self, name: str, attrs: dict[str, Any]) -> "ForceTorqueHandle":
         """A wrist wrench sensor on an already-created arm. Not cached: a
