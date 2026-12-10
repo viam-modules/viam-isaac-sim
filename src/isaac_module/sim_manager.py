@@ -4526,8 +4526,9 @@ class SimManager:
         link_base: bool = False,
     ) -> "IsaacArmHandle":
         """link_base: report GetEndPosition against the link the first joint
-        hangs off (URDF robots, arms sharing an articulation) instead of the
-        spawn pose. Known assets always use the spawn pose."""
+        hangs off instead of the spawn pose; callers pass _arm_base_is_link
+        (joint_names set, or a .urdf usd_path) on every create path. Known
+        assets always use the spawn pose."""
         ee = None
         ee_path = attrs.get("end_effector_prim")
         if not ee_path and meta.get("end_effector_link"):
@@ -7207,7 +7208,9 @@ class IsaacArmHandle(ArmHandle):
 
     def stage_chain(self, name: str, visual: bool) -> dict[str, Any]:
         if self._base_prim is None or self._ee is None:
-            # a known asset or a lone custom USD: its base is the spawn pose, not a link
+            # a known asset, or a custom arm with no joint_names that does not
+            # load a .urdf: its base is the spawn pose, not a link (or there is
+            # no end_effector_prim to end the chain at)
             return super().stage_chain(name, visual)
         from .stage_geometry import stage_chain
 

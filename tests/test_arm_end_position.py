@@ -198,15 +198,10 @@ def test_usd_loader_with_joint_names_gets_link_base_like_its_siblings(monkeypatc
     assert calls == {"torso": [True], "left": [True]}
 
 
-@pytest.mark.parametrize("joint_names", [None, []])
-def test_usd_loader_without_joint_names_keeps_the_spawn_pose_base(
-    monkeypatch, joint_names
-):
+def test_usd_loader_without_joint_names_keeps_the_spawn_pose_base(monkeypatch):
+    # (an empty joint_names list never gets here: the arm's config validation rejects it)
     manager, calls = _spawn_recording_link_base(monkeypatch)
-    attrs = {"usd_path": "/r/arm.USD", "prim_path": "/World/a"}
-    if joint_names is not None:
-        attrs["joint_names"] = joint_names
-    manager._create_arm_isaac("single", attrs)
+    manager._create_arm_isaac("single", {"usd_path": "/r/arm.USD", "prim_path": "/World/a"})
     assert calls == {"single": [False]}
 
 
@@ -269,3 +264,59 @@ def test_base_link_path_names_the_link_base_or_none():
     spawned = manager._isaac_arm_handle("arm", attrs, {}, art, "/World/robot", link_base=False)
     assert linked.base_link_path() == "/World/robot/torso"
     assert spawned.base_link_path() is None
+
+
+def _g2_manager(monkeypatch, poses):
+    """A manager that spawns real arm handles on a stand-in stage: /World/g2 with
+    joint j1 hanging off chassis_link, and SingleXFormPrim world poses from poses."""
+    manager = object.__new__(SimManager)
+    manager._arm_articulations = {}
+    manager._arm_usd_owners = {}
+    manager._handles = {}
+    manager._shared_bases = []
+    manager._require_prim = lambda path: None
+    manager._restore_shared_base_gains = lambda: None
+    manager._resolve_usd = lambda a: (a.get("usd_path") and "/cache/g2.usda", {})
+    manager.run = lambda fn, timeout=None: fn()
+    root = _prim("g2", [_prim("joints", [_prim("j1", body0="/World/g2/chassis_link")])])
+    manager._isaac = SimpleNamespace(
+        add_reference_to_stage=lambda usd_path, prim_path: None,
+        get_prim_at_path=lambda path: root,
+        SingleXFormPrim=lambda path: SimpleNamespace(
+            prim_path=path,
+            set_world_pose=lambda **_: None,
+            get_world_pose=lambda: poses[path],
+        ),
+        SingleArticulation=lambda prim_path, name: SimpleNamespace(dof_names=["j1", "j2"]),
+    )
+    manager.world = SimpleNamespace(scene=SimpleNamespace(add=lambda art: None))
+    monkeypatch.setattr(sim_manager, "_reset_articulation_at_pose", lambda *a: None)
+    return manager
+
+
+@pytest.mark.parametrize("recreated", [False, True])
+def test_usd_loader_with_joint_names_reports_against_the_moving_chassis_link(
+    monkeypatch, recreated
+):
+    # the base drove 0.5 m and turned 90 degrees; the torso's end effector is
+    # still (0.101, 0, 1.033) m from the chassis link, and that is what the
+    # loader arm reports, whether it is the first create or a re-create
+    yaw = quat_from_euler_deg(0.0, 0.0, 90.0)
+    poses = {
+        "/World/g2/chassis_link": ((0.5, 0.1, 0.0), yaw),
+        "/World/g2/torso_ee": ((0.5, 0.201, 1.033), yaw),
+    }
+    manager = _g2_manager(monkeypatch, poses)
+    attrs = {
+        "usd_path": "/r/g2.usda",
+        "prim_path": "/World/g2",
+        "joint_names": ["j1"],
+        "end_effector_prim": "/World/g2/torso_ee",
+    }
+    handle = manager._create_arm_isaac("torso", attrs)
+    if recreated:
+        manager.remove_arm("torso")
+        handle = manager._create_arm_isaac("torso", attrs)
+    position, rotation = handle.get_end_pose_in_base()
+    assert position == pytest.approx((0.101, 0.0, 1.033), abs=1e-9)
+    assert rotation == pytest.approx(IDENTITY, abs=1e-9)
