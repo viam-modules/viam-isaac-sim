@@ -208,7 +208,7 @@ origin), since the module can't resolve the parent's pose.
 | `kit_log_level` | `warning` | kit console verbosity |
 | `render_quality` | `"default"` | `"performance"` applies the rendering settings from Isaac Lab v2.2.0's performance.kit: reflections, translucency, ambient occlusion and DLSS frame generation off; indirect diffuse on; non-sampled direct lighting; DLSS in performance mode. It mainly speeds up the viewport: about 10% faster with `livestream` on, and no measurable gain headless without a livestream, where the viewport is already off. Camera images change slightly, so don't switch it mid-dataset |
 | `kit_settings` | `{}` | carb settings applied at boot, e.g. `{"/rtx/reflections/enabled": false}`. Keys are carb paths starting with `/` whose segments use letters, digits, `_`, `.` or `-`; values are bools, numbers or strings (strings can't contain spaces or `=`), and override `render_quality`. Each is logged with its value before and after, and unknown paths are warned about |
-| `camera_idle_sec` | `0` (off) | `0` or at least `0.5`. Stop rendering a camera nobody has read for this many seconds. Each unread camera otherwise renders every step (about 11-17 ms each on a cloud GPU). The next read waits three rendered frames for a fresh image. World `status` lists each camera's `paused` and `last_read_s_ago`. Cameras recording an episode never pause, and paused cameras are resumed before an episode starts |
+| `camera_idle_sec` | `0` (off) | `0` or at least `0.5`. Stop rendering a camera nobody has read for this many seconds. Each unread camera otherwise renders every step (about 11-17 ms each on a cloud GPU). The next read waits three rendered frames for a fresh image. World `status` lists each camera's `paused`, `last_read_s_ago` and `differs_from_config`. Cameras recording an episode never pause, and paused cameras are resumed before an episode starts |
 | `water` | _none_ | `{"level_m": 0, "size_m": 400, "depth_m": 10, "color": [r,g,b], "roughness": 0.6}`: a flat water surface for floating props (`roughness` 0 is a mirror that reflects the sun into overhead cameras, 1 is matte). Replaces the default ground plane with a visual surface (no collision) at `level_m` and a seabed collider `depth_m` below it |
 | `world_state_store` | `"world_state_store"` | name of a world state store service to publish props to; see [World state store](#world-state-store). Nothing is published unless that service is in the machine config; `""` turns publishing off |
 | `world_state_sync_hz` | `5` | how often prop poses are sent to the store. The world logs a warning when syncs keep taking more than half of that period |
@@ -871,6 +871,27 @@ Frame pose, `target`, `fov_deg`, and `near_clip_m` updates apply live when no
 episode is being captured. Changing `prim_path`, `parent_prim`, `width`, or
 `height` requires restarting the module. Camera changes are rejected during
 native or CosmosWriter episode capture.
+
+A camera's `DoCommand` moves, aims and re-lenses it without a config write, for
+example while an operator positions a camera by hand. Each command returns the
+view in effect: `{"frame", "target", "fov_deg", "near_clip_m",
+"differs_from_config"}`, with the frame in the config's JSON form and `null`
+for a field that is not set.
+
+| `DoCommand` | Effect |
+|---|---|
+| `{"command": "set_view", "frame": {...}, "target": [x, y, z], "fov_deg": 60, "near_clip_m": 0.05}` | Applies a live view. Every field is optional, and a field left out keeps its current value. `frame` replaces the whole frame and takes the config's form: `parent`, `translation` in mm, and `orientation` of type `ov_degrees`, `ov_radians`, `quaternion`, `euler_angles` or `axis_angles`. A missing `parent` is the configured one, and another parent is refused. `target` is in meters, and `null` removes it. The camera attributes' rules hold: `target` conflicts with a frame orientation, so send a frame without one to aim with `target`. |
+| `{"command": "get_view"}` | Returns the view in effect. |
+| `{"command": "reset_view"}` | Applies the config's view again. |
+
+`set_view` returns once the simulator thread has applied the view, which is
+the start of the next loop iteration, so the next rendered frame shows it. When
+calls arrive faster than the loop runs, the calls that wait behind an apply
+are combined, and the newest view is applied once. The next reconfigure
+applies the config's view and ends the live view. While a live view differs
+from the config, Viam's frame system still places the camera at its
+configured frame, so its point clouds and transforms through its frame are
+off; world `status` reports `differs_from_config` for each camera.
 
 `depth: true` (restart to change) also serves a depth image and point clouds.
 `get_images` returns sources named `color` and `depth` (`image/vnd.viam.dep`),

@@ -39,11 +39,15 @@ Attributes:
 Frame-derived pose, target, fov_deg, and near_clip_m changes apply live between
 episodes. prim_path, parent_prim, width, and height changes require a module
 restart.
+
+DoCommand set_view / get_view / reset_view move, aim and re-lens the camera
+without a config write; the next reconfigure applies the config's view again.
 """
 
 import asyncio
+import threading
 from io import BytesIO
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from typing_extensions import Self
 from viam.components.camera import Camera
@@ -54,6 +58,8 @@ from viam.proto.component.camera import GetPropertiesResponse, IntrinsicParamete
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
+from viam.logging import getLogger
+from viam.utils import ValueTypes, dict_to_struct
 
 from .. import FAMILY, NAMESPACE
 from ..pointcloud import encode_depth, optical_to_axes, to_pcd, unproject
@@ -61,9 +67,16 @@ from ..sim_manager import CameraHandle, SimManager, camera_axes
 from .utils import (
     apply_camera_frame_to_attrs,
     camera_frame_orientation,
+    finite_number,
+    frame_from_json,
+    frame_to_json,
     get_attrs,
     validate_sim_component,
 )
+
+LOGGER = getLogger("viam-isaac-sim.camera")
+
+_VIEW_FIELDS = ("frame", "target", "fov_deg", "near_clip_m")
 
 
 class IsaacCamera(Camera, EasyResource):
@@ -76,6 +89,20 @@ class IsaacCamera(Camera, EasyResource):
         self._depth = False
         self._max_depth_m: Optional[float] = None
         self._depth_first = False
+        # The last config from reconfigure, its sim attributes, and the config
+        # (possibly a set_view override) whose view is applied.
+        self._config: Optional[ComponentConfig] = None
+        self._config_attrs: Dict[str, Any] = {}
+        self._view: Optional[ComponentConfig] = None
+        # View requests are numbered; _requested is the newest one, which the
+        # next apply sends to the sim, so queued requests collapse into it.
+        self._state_lock = threading.Lock()
+        self._apply_lock = threading.Lock()
+        self._seq = 0
+        self._requested: Optional[ComponentConfig] = None
+        self._requested_seq = 0
+        self._applied_seq = 0
+        self._failure: Optional[Tuple[int, Exception]] = None
 
     @classmethod
     def new(
@@ -138,6 +165,22 @@ class IsaacCamera(Camera, EasyResource):
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
+        with self._apply_lock:
+            had_override = self._view is not None and self._differs_from_config()
+            self._apply(config)
+            with self._state_lock:
+                self._config = config
+                self._config_attrs = self._attrs
+                # a set_view still waiting for the sim is dropped: the
+                # config's view replaces it
+                self._requested = config
+                self._requested_seq = self._applied_seq = self._seq
+                self._failure = None
+            self._report_override(False)
+            if had_override:
+                LOGGER.info("%s: the config's view replaced the live view", self.name)
+
+    def _apply(self, config: ComponentConfig) -> None:
         attrs = apply_camera_frame_to_attrs(config, get_attrs(config))
         # viam-side only: never sent to the sim, so it changes even mid-episode
         max_depth = attrs.pop("max_depth_m", None)
@@ -148,6 +191,151 @@ class IsaacCamera(Camera, EasyResource):
         self._depth = bool(attrs.get("depth", False))
         self._depth_first = depth_first
         self._attrs = attrs
+        self._view = config
+
+    def _differs_from_config(self) -> bool:
+        return self._attrs != self._config_attrs
+
+    def _report_override(self, differs: bool) -> None:
+        SimManager.get().note_camera_view(self.name, differs)
+
+    def _view_result(self) -> Dict[str, ValueTypes]:
+        view = self._view
+        assert view is not None
+        attrs = get_attrs(view)
+        return {
+            "frame": frame_to_json(view.frame) if view.HasField("frame") else None,
+            "target": attrs.get("target"),
+            "fov_deg": attrs.get("fov_deg"),
+            "near_clip_m": attrs.get("near_clip_m"),
+            "differs_from_config": self._differs_from_config(),
+        }
+
+    def _merged_view(
+        self, base: ComponentConfig, request: Mapping[str, Any]
+    ) -> ComponentConfig:
+        """base with the fields of a set_view request laid over it."""
+        assert self._config is not None
+        merged = ComponentConfig()
+        merged.CopyFrom(base)
+        if "frame" in request:
+            parent = (
+                self._config.frame.parent if self._config.HasField("frame") else "world"
+            )
+            frame = frame_from_json(request["frame"], default_parent=parent)
+            if frame.parent != parent:
+                raise ValueError(
+                    f"{self.name}: set_view frame.parent {frame.parent!r} differs from "
+                    f"the configured {parent!r}; the parent changes only with the config"
+                )
+            merged.frame.CopyFrom(frame)
+        attrs = get_attrs(merged)
+        if "target" in request:
+            target = request["target"]
+            if target is None:
+                attrs.pop("target", None)
+            else:
+                if not isinstance(target, (list, tuple)) or len(target) != 3:
+                    raise ValueError(f"{self.name}: target must be [x, y, z] in meters")
+                attrs["target"] = [finite_number(v, "target") for v in target]
+        if "fov_deg" in request:
+            fov = finite_number(request["fov_deg"], "fov_deg")
+            if not 0.0 < fov < 180.0:
+                raise ValueError(f"{self.name}: fov_deg must be between 0 and 180")
+            attrs["fov_deg"] = fov
+        if "near_clip_m" in request:
+            near = finite_number(request["near_clip_m"], "near_clip_m")
+            if near <= 0.0:
+                raise ValueError(f"{self.name}: near_clip_m must be positive")
+            attrs["near_clip_m"] = near
+        merged.attributes.CopyFrom(dict_to_struct(attrs))
+        return merged
+
+    def _request_view(
+        self, build: Callable[[ComponentConfig], ComponentConfig]
+    ) -> Dict[str, ValueTypes]:
+        """Off the event loop: apply the view that build makes from the newest
+        requested one. Requests that arrive while an apply waits for the sim
+        thread collapse into one apply of the newest, so the sim never works
+        through a backlog of stale views."""
+        with self._state_lock:
+            assert self._requested is not None
+            view = build(self._requested)
+            self._seq += 1
+            seq = self._seq
+            self._requested, self._requested_seq = view, seq
+        with self._apply_lock:
+            with self._state_lock:
+                due = self._requested_seq > self._applied_seq
+                newest_seq, newest = self._requested_seq, self._requested
+            if due:
+                had_override = self._differs_from_config()
+                try:
+                    self._apply(newest)
+                except Exception as e:
+                    with self._state_lock:
+                        self._applied_seq = newest_seq
+                        self._failure = (newest_seq, e)
+                        if self._requested_seq == newest_seq:
+                            self._requested = self._view
+                    raise
+                with self._state_lock:
+                    self._applied_seq = newest_seq
+                    self._failure = None
+                differs = self._differs_from_config()
+                if differs != had_override:
+                    self._report_override(differs)
+                    LOGGER.info(
+                        "%s: %s",
+                        self.name,
+                        "a live view that differs from the config is in effect"
+                        if differs
+                        else "the config's view is in effect again",
+                    )
+            elif self._failure is not None and self._failure[0] >= seq:
+                # a newer request that included this one failed
+                raise RuntimeError(f"{self.name}: {self._failure[1]}")
+            return self._view_result()
+
+    def _set_view(self, command: Mapping[str, Any]) -> Dict[str, ValueTypes]:
+        request = {key: value for key, value in command.items() if key != "command"}
+        unknown = set(request) - set(_VIEW_FIELDS)
+        if unknown:
+            raise ValueError(
+                f"{self.name}: set_view has unknown fields {sorted(unknown)}; "
+                f"it takes {list(_VIEW_FIELDS)}"
+            )
+
+        def build(base: ComponentConfig) -> ComponentConfig:
+            merged = self._merged_view(base, request)
+            IsaacCamera.validate_config(merged)
+            return merged
+
+        return self._request_view(build)
+
+    def _reset_view(self) -> Dict[str, ValueTypes]:
+        assert self._config is not None
+        config = self._config
+        return self._request_view(lambda _: config)
+
+    async def do_command(
+        self,
+        command: Mapping[str, ValueTypes],
+        *,
+        timeout: Optional[float] = None,
+        **kwargs,
+    ) -> Mapping[str, ValueTypes]:
+        cmd = str(command.get("command", ""))
+        if cmd == "get_view":
+            return self._view_result()
+        # the apply waits for the sim thread, so keep it off the event loop
+        if cmd == "set_view":
+            return await asyncio.to_thread(self._set_view, command)
+        if cmd == "reset_view":
+            return await asyncio.to_thread(self._reset_view)
+        raise ValueError(
+            f"{self.name}: unknown command {cmd!r}; have set_view, get_view, reset_view"
+        )
 
     def _h(self) -> CameraHandle:
         if self._handle is None:
