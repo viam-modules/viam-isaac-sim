@@ -337,7 +337,10 @@ def test_creation_passes_every_wheel_joint_and_the_side_counts(monkeypatch):
     assert (made["controller"]["wheel_radius"], made["controller"]["wheel_base"]) == (0.1, 0.4)
     assert handle._sides == (2, 2)
     assert handle.footprint == ((0.5, 0.6, 0.2), (0.0, 0.0, 0.1))
-    assert manager._shared_bases[0][2] == ("extra",)
+    assert manager._shared_bases[0][2] == (  # #66 records the wheel joints, not the rest
+        "front_left_wheel_joint", "rear_left_wheel_joint",
+        "front_right_wheel_joint", "rear_right_wheel_joint",
+    )
     assert handle.closed_loop and handle._chassis.path == "/World/j/base_link"
     assert handle._chassis.kw == {"reset_xform_properties": False}  # a physics link
     jetbot, _made = _fake_sim({"/World/b": object()}, ["left_wheel_joint", "right_wheel_joint"])
@@ -823,6 +826,17 @@ def test_world_reset_fails_a_running_move_and_zeroes_the_command():
     handle.on_world_reset(user=True)  # idempotent
 
 
+def _reset_sim(handle, world_reset):
+    """A SimManager with only what _reset_world touches, so the real hook
+    dispatch (_guarded_reset / _notify_world_reset) runs."""
+    sim = SimManager.__new__(SimManager)
+    sim._handles = {"b": ({}, handle)}
+    sim.world = SimpleNamespace(reset=world_reset)
+    sim._restore_shared_base_gains = lambda: None
+    sim._reinitialize_contact_views = lambda: None
+    return sim
+
+
 def test_reset_world_notifies_the_wheeled_base_around_the_reset():
     calls = []
 
@@ -834,13 +848,8 @@ def test_reset_world_notifies_the_wheeled_base_around_the_reset():
             calls.append("after")
 
     handle = H(None, None, FakeController(), 0.1, 0.4)
-    sim = SimpleNamespace(
-        _handles={"b": ({}, handle)},
-        world=SimpleNamespace(reset=lambda: calls.append("reset")),
-        _restore_shared_base_gains=lambda: None,
-        _reinitialize_contact_views=lambda: None,
-    )
-    SimManager._reset_world(sim)
+    sim = _reset_sim(handle, lambda: calls.append("reset"))
+    sim._reset_world()
     assert calls == ["before", "reset", "after"]
 
 
@@ -1080,13 +1089,8 @@ def _jetbot_handle():
 def test_a_world_reset_leaves_a_jetbots_command_alone():
     handle = _jetbot_handle()
     handle.set_velocity(0.2, 0.5)
-    sim = SimpleNamespace(
-        _handles={"b": ({}, handle)},
-        world=SimpleNamespace(reset=lambda: None),
-        _restore_shared_base_gains=lambda: None,
-        _reinitialize_contact_views=lambda: None,
-    )
-    SimManager._reset_world(sim)
+    sim = _reset_sim(handle, lambda: None)
+    sim._reset_world()
     assert handle._cmd == (0.2, 0.5) and handle.is_moving()
 
 
