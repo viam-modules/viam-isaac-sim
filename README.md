@@ -1698,7 +1698,8 @@ chunk before the episode ends.
 Simulator physics pauses while plans are computed, so planning latency does not
 produce idle capture frames. The included pick fragment caps the arm at 30
 degrees per second and 60 degrees per second squared; changing
-`max_joint_deg_s` or `max_joint_deg_s2` requires restarting the module.
+`max_joint_deg_s` or `max_joint_deg_s2` applies live, without restarting the
+module.
 
 The firm-grasp signal is reported in `IsHoldingSomething` metadata independently
 of sensorless binary `IsHolding` semantics. It exits nonzero when the verified

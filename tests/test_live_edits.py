@@ -1,0 +1,271 @@
+"""Attributes documented as live apply on a reconfigure without a restart
+error, in every order the app can save them; a failed props update leaves
+nothing behind; a stage rebuild forgets obstacles that did not re-attach."""
+
+import threading
+
+import pytest
+from viam.proto.app.robot import ComponentConfig
+from viam.utils import dict_to_struct
+
+from isaac_module.models.arm import IsaacArm
+from isaac_module.models.base import IsaacBase
+from isaac_module.models.camera import IsaacCamera
+from isaac_module.models.gripper import IsaacGripper
+from isaac_module.models.obstacle import IsaacObstacle
+from isaac_module.sim_manager import SimConfig, SimManager
+
+TRAY = {"name": "tray", "fixed": True, "position": [0.3, 0.0, 0.0]}
+PEG = {"name": "peg", "mass": 0.03, "position": [0.1, 0.2, 0.02]}
+NUT = {"name": "nut", "mass": 0.03, "position": [0.2, 0.2, 0.02]}
+
+
+@pytest.fixture
+def sim(monkeypatch):
+    manager = SimManager()
+    monkeypatch.setattr(SimManager, "_instance", manager)
+    thread = threading.Thread(target=manager.main_loop, daemon=True)
+    thread.start()
+    manager.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
+    yield manager
+    manager.request_stop()
+    thread.join(timeout=5)
+
+
+def _cfg(name, attrs):
+    return ComponentConfig(name=name, attributes=dict_to_struct(attrs))
+
+
+def _make(cls, name, attrs):
+    model = cls(name)
+    model.reconfigure(_cfg(name, attrs), {})
+    return model
+
+
+ARM = {"asset": "ur5e"}
+
+
+# --- arm ---
+
+
+def test_arm_gain_edit_then_speed_edit(sim):
+    arm = _make(IsaacArm, "arm", ARM)
+    arm.reconfigure(_cfg("arm", {**ARM, "drive_stiffness": 500}), {})
+    assert sim._handles["arm"][0]["drive_stiffness"] == 500  # cache follows
+    arm.reconfigure(
+        _cfg("arm", {**ARM, "drive_stiffness": 500, "max_joint_deg_s": 30}), {}
+    )
+    assert arm._handle._max_joint_rad_s == pytest.approx(0.5235987755982988)
+
+
+def test_arm_gains_and_speed_in_one_save(sim):
+    arm = _make(IsaacArm, "arm", ARM)
+    arm.reconfigure(
+        _cfg(
+            "arm",
+            {**ARM, "drive_stiffness": 500, "drive_damping": 20, "max_joint_deg_s": 30},
+        ),
+        {},
+    )
+    assert arm._handle._max_joint_rad_s == pytest.approx(0.5235987755982988)
+    stiffness, damping = arm._handle.drive_gains()
+    assert set(stiffness) == {500.0} and set(damping) == {20.0}
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("move_timeout_sec", 5),
+        ("max_joint_deg_s", 30),
+        ("max_joint_deg_s2", 60),
+        ("is_moving_velocity_threshold_rad_s", 0.01),
+        ("drive_stiffness", 500),
+        ("drive_damping", 20),
+        ("path_tolerance_delta_deg", 0.5),
+        ("path_max_step_deg", 2),
+        ("robot_control_freq_hz", 50),
+        ("planning_geometry", "box"),
+    ],
+)
+def test_arm_live_attribute(sim, key, value):
+    arm = _make(IsaacArm, "arm", ARM)
+    arm.reconfigure(_cfg("arm", {**ARM, key: value}), {})
+    assert arm._handle is sim._handles["arm"][1]
+    assert sim._handles["arm"][0][key] == value
+
+
+def test_arm_speed_with_every_runtime_key_at_once(sim):
+    arm = _make(IsaacArm, "arm", ARM)
+    arm.reconfigure(
+        _cfg(
+            "arm",
+            {
+                **ARM,
+                "move_timeout_sec": 5,
+                "max_joint_deg_s": 30,
+                "max_joint_deg_s2": 60,
+                "drive_damping": 20,
+            },
+        ),
+        {},
+    )
+    assert arm._move_timeout == 5
+
+
+# --- gripper ---
+
+
+def test_gripper_grab_timeout_applies_live(sim):
+    _make(IsaacArm, "arm", ARM)
+    gripper = _make(IsaacGripper, "g", {"arm": "arm"})
+    handle = gripper._handle
+    gripper.reconfigure(_cfg("g", {"arm": "arm", "grab_timeout_sec": 9.0}), {})
+    assert gripper._timeout == 9.0
+    assert gripper._handle is handle
+
+
+def test_gripper_sensorless_applies_live(sim):
+    _make(IsaacArm, "arm", ARM)
+    gripper = _make(IsaacGripper, "g", {"arm": "arm"})
+    gripper.reconfigure(_cfg("g", {"arm": "arm", "sensorless": True}), {})
+    assert gripper._sensorless
+
+
+def test_suction_pick_limits_apply_live(sim):
+    _make(IsaacArm, "arm", ARM)
+    gripper = _make(IsaacGripper, "g", {"arm": "arm", "asset": "suction"})
+    gripper.reconfigure(
+        _cfg(
+            "g",
+            {
+                "arm": "arm",
+                "asset": "suction",
+                "reach_m": 0.05,
+                "max_payload_kg": 2.0,
+                "grab_timeout_sec": 3.0,
+            },
+        ),
+        {},
+    )
+    assert gripper._timeout == 3.0
+
+
+# --- base ---
+
+
+def test_base_live_attributes(sim):
+    base = _make(IsaacBase, "base", {"asset": "jetbot"})
+    for key, value in [
+        ("move_timeout_sec", 5),
+        ("max_linear_mps", 0.3),
+        ("max_angular_rps", 1.0),
+        ("kinematics", "differential"),
+    ]:
+        attrs = {"asset": "jetbot", key: value}
+        base.reconfigure(_cfg("base", attrs), {})
+        assert base._handle is sim._handles["base"][1]
+
+
+def test_base_speed_limits_take_the_new_values(sim):
+    base = _make(IsaacBase, "base", {"asset": "jetbot"})
+    base.reconfigure(
+        _cfg("base", {"asset": "jetbot", "max_linear_mps": 0.3, "max_angular_rps": 1.0}),
+        {},
+    )
+    assert base._max_linear == 0.3 and base._max_angular == 1.0
+
+
+# --- camera ---
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("fov_deg", 60),
+        ("near_clip_m", 0.05),
+        ("position", [1, 1, 1]),
+        ("target", [0, 0, 0]),
+        ("max_depth_m", 2.0),
+        ("depth_first", True),
+    ],
+)
+def test_camera_live_attribute(sim, key, value):
+    base_attrs = {"position": [0, 0, 1], "depth": True}
+    camera = _make(IsaacCamera, "cam", base_attrs)
+    camera.reconfigure(_cfg("cam", {**base_attrs, key: value}), {})
+    if key == "max_depth_m":
+        assert camera._max_depth_m == 2.0
+    if key == "depth_first":
+        assert camera._depth_first
+
+
+# --- props ---
+
+
+def _fail_nut(sim, monkeypatch):
+    real = sim._mock_body_for_prop
+
+    def boom(spec):
+        if spec["name"] == "nut":
+            raise RuntimeError("bad usd")
+        return real(spec)
+
+    monkeypatch.setattr(sim, "_mock_body_for_prop", boom)
+    return real
+
+
+def test_a_failed_prop_spawn_can_be_retried(sim, monkeypatch):
+    real = _fail_nut(sim, monkeypatch)
+    config = SimConfig(mock=True, props=[TRAY, PEG, NUT])
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(config)
+    assert "nut" not in sim._prop_specs
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    sim.ensure_booted(config)
+    assert "nut" in sim._bodies and "nut" in sim._prop_specs
+
+
+def test_a_failed_prop_spawn_takes_a_corrected_config(sim, monkeypatch):
+    real = _fail_nut(sim, monkeypatch)
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, {**NUT, "mass": 0.05}]))
+    assert sim._prop_specs["nut"]["mass"] == 0.05
+    assert "nut" in sim._bodies
+
+
+def test_a_failed_respawn_of_a_changed_prop_can_be_retried(sim, monkeypatch):
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+    real = _fail_nut(sim, monkeypatch)
+    moved = {**NUT, "position": [0.5, 0.5, 0.02]}
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, moved]))
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, moved]))
+    assert sim._prop_specs["nut"]["position"] == [0.5, 0.5, 0.02]
+    assert "nut" in sim._bodies
+
+
+# --- obstacles ---
+
+
+def _obstacle(name):
+    config = _cfg(name, {"world": "sim-world"})
+    config.frame.parent = "world"
+    config.frame.geometry.box.dims_mm.x = 600
+    config.frame.geometry.box.dims_mm.y = 800
+    config.frame.geometry.box.dims_mm.z = 20
+    return IsaacObstacle.new(config, {})
+
+
+def test_a_rebuild_forgets_an_obstacle_that_did_not_reattach(sim):
+    kept = _obstacle("kept")
+    gone = _obstacle("gone")
+    assert set(sim._obstacles) == {"kept", "gone"}
+    sim.detached(gone)  # viam-server removed it without closing it
+
+    sim.ensure_booted(SimConfig(mock=True, usd_stage="/room.usda", props=[TRAY, PEG]))
+
+    assert set(sim._obstacles) == {"kept"}
+    assert kept._token is sim._obstacles["kept"][0]

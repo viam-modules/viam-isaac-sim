@@ -1909,11 +1909,24 @@ class SimManager:
                 self._mock_prop_poses.pop(name, None)
             for name in added | changed:
                 self._prop_specs[name], self._mock_prop_poses[name] = specs[name], poses[name]
-            for name in sorted(added | changed):
-                if self.mock:
-                    self._mock_body_for_prop(specs[name])
-                else:
-                    self._spawn_prop(specs[name])
+            try:
+                for name in sorted(added | changed):
+                    if self.mock:
+                        self._mock_body_for_prop(specs[name])
+                    else:
+                        self._spawn_prop(specs[name])
+            except BaseException:
+                # cfg keeps the old props, so leave no spec behind for a name
+                # that is not (fully) spawned: a retry or a corrected config
+                # then sees it as new instead of "already in use"
+                for name in added | changed:
+                    try:
+                        self._remove_prop(name)
+                    except Exception:
+                        LOGGER.exception("could not clean up prop %r", name)
+                    self._prop_specs.pop(name, None)
+                    self._mock_prop_poses.pop(name, None)
+                raise
             if not self.mock:
                 self._reset_world()
 
@@ -4103,6 +4116,9 @@ class SimManager:
             "max_payload_kg",
             "coaxial_force_limit_n",
             "shear_force_limit_n",
+            # the gripper model re-reads these on reconfigure
+            "grab_timeout_sec",
+            "sensorless",
             # an arm's planning and path settings live on the viam side
             "kinematics_url",
             "planning_geometry",
@@ -4231,9 +4247,12 @@ class SimManager:
         entry = self._handles.get(name)
         if entry is not None:
             old_attrs, handle = entry
-            changed = self._spawn_changes(old_attrs, attrs)
+            changed = self._spawn_changes(old_attrs, attrs) - self._ARM_RUNTIME_KEYS
             if changed and changed <= self._ARM_LIVE_KEYS:
                 self.run(lambda: handle.apply_live_attrs(attrs))
+                # gains edited in the same save apply too (before the cache
+                # moves on: they judge usd_path by the spawn attributes)
+                self._update_arm_gains(name, attrs, handle)
                 self._handles[name] = (dict(attrs), handle)
                 return handle
         if self.mock:
@@ -4246,6 +4265,9 @@ class SimManager:
         handle = self._cached_handle("arm", name, attrs, factory)
         if cached:
             self._update_arm_gains(name, attrs, handle)
+            # keep the cached attrs current so a later edit diffs against
+            # this one, not the spawn config
+            self._handles[name] = (dict(attrs), handle)
         return handle
 
     def _update_arm_gains(self, name: str, attrs: dict[str, Any], handle: Any) -> None:
