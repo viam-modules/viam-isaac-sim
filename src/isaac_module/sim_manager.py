@@ -2742,7 +2742,8 @@ class SimManager:
             target = (
                 scene_object
                 if scene_object is not None
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}")
+                # a read: don't let the wrapper rewrite the prop's xform ops while playing
+                else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
             )
             position, orientation = target.get_world_pose()
             return {

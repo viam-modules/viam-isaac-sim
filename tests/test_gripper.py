@@ -1488,3 +1488,20 @@ def test_obstacle_pose_fallback_reads_without_rewriting_xform_ops():
     )
     assert position == pytest.approx((0.0, 0.0, 0.5))
     assert calls == [("/World/carton", {"reset_xform_properties": False})]
+
+
+def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
+    """get_prop_pose on a usd prop (not a scene object) must not reset its
+    xform ops either: it is called while playing, e.g. to check a suction target."""
+    calls = []
+    stub = SimpleNamespace(
+        mock=False,
+        _require_booted=lambda: None,
+        _prop_spec=lambda name: ("carton", {}),
+        run=lambda fn: fn(),
+        world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: None)),
+        _isaac=SimpleNamespace(SingleXFormPrim=_recording_xform(calls)),
+    )
+    pose = sim_manager.SimManager.get_prop_pose(stub, "carton")
+    assert pose["position"] == pytest.approx([0.0, 0.0, 0.5])
+    assert calls == [("/World/carton", {"reset_xform_properties": False})]
