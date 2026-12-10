@@ -405,7 +405,42 @@ targets move (`MoveToJointPositions`, `MoveThroughJointPositions`,
 joint-space segment, with the fastest joint running at the limit. It is also
 the velocity limit reported to trajectory parameterizers. Streamed trajectories
 follow their own timestamps. Gripper joints on an integrated articulation are
-unchanged. `max_joint_deg_s2` sets the
+unchanged. `drive_stiffness` (N m/rad) and `drive_damping` (N m s/rad) set the
+joint drives: one positive number for every joint of this arm (damping may be
+0; stiffness must be above 0), or a list in `joint_names` order. The values are
+torque gains for force drives and are scaled by joint inertia for acceleration
+drives; `dynamics_metadata` reports each joint's `drive_type` (`force` or
+`acceleration`). Both can be changed by reconfiguring the arm: the new values
+are written to USD and applied live (removing an attribute, or setting it to
+`null`, does not restore the authored value until the module restarts; a reconfigure
+that changes a gain to `null` logs a warning and keeps that gain in effect. The one
+exception is the `ur5e` default: removing `drive_damping` applies that default
+again live and logs it, while `null` still keeps the gain in effect). They apply to this arm's joints only (arms can share an
+articulation; on an arm with no `joint_names` from config or from a known
+asset (`franka`, for one, has none, so its arm is every DOF of the articulation,
+fingers included), a gain reaches every DOF of the articulation, which may
+include gripper joints, and the module logs a warning once: set `joint_names`
+(for `franka`, `panda_joint1` to `panda_joint7`) to restrict it; that also makes
+the arm 7 joints, so a 9-value target is then rejected, and on a running arm it
+needs a module restart. A list must
+have one value per joint the arm drives, else the config is
+rejected (at validation when the joint order is known, otherwise at spawn). A
+`franka` arm without `joint_names` has 9 joints on a real articulation but 6 in
+mock unless `mock_dof` is set, so a list for it can match only one of the two:
+use a scalar, or set `joint_names` (or `mock_dof: 9`) so both agree. Gains of a
+gripper asset such as `lite6_gripper` or `g2` are never an arm's default), are written to USD so a world reset keeps them, and are
+reapplied to the live controller after every reset; `dynamics_metadata`
+reports the values in effect. **UR5e default changed:** `ur5e` now defaults to
+`drive_damping` `[2000, 2000, 2000, 800, 800, 200]` (keyed by joint name, so a
+`joint_names` subset or reorder still gets each joint's own value) and keeps its
+authored stiffness. Set `"drive_damping": null` to disable that default. The default applies only to the asset's own USD: with a `usd_path` (a URDF or a custom USD) it is not applied. Changing `usd_path` on a running arm needs a module restart, so removing it live does not start applying the default to the file already loaded. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
+0.25]` against stiffness up to 5e5, so joints ring and moves report "did not
+converge ... stuck joints" even at 30 deg/s. Measured with a Robotiq 2F-85 in the
+simulation sandbox, this damping passed a rail + UR5e machine-tending cell twice (4 of
+4 parts each time; the authored drives stalled every run) and a 12-carton depalletize; a
+softer stiffness (20000) sagged 0.9 degrees on the wrist and failed. To get the
+old behaviour, set `drive_damping` to the authored values above. Other assets keep their authored
+drives unless you set the attributes. `max_joint_deg_s2` sets the
 positive finite per-joint acceleration limit reported to trajectory
 parameterizers. `is_moving_velocity_threshold_rad_s` sets the per-joint velocity
 noise floor used by `IsMoving`; it defaults to `0.01` rad/s and must be finite

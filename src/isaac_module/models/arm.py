@@ -72,6 +72,17 @@ Attributes:
   visual_models (bool)             - derived kinematics: serve each link's visible
                                      prims as a GLB through Get3DModels, for the 3D
                                      viewer (default false)
+  drive_stiffness (float | [float]) - optional joint drive stiffness (N m/rad, N/m
+                                     for prismatic): one positive number for every
+                                     joint of this arm, or a list in joint_names
+                                     order. Applied to this arm's joints only, in
+                                     USD (survives world resets) and live;
+                                     changeable on reconfigure. Damping may be 0,
+                                     stiffness must be > 0. ur5e keeps its
+                                     authored stiffness (see README).
+  drive_damping (float | [float])  - same shape, N m s/rad; ur5e defaults to
+                                     {pan,lift,elbow: 2000, wrist_1,2: 800,
+                                     wrist_3: 200} by joint name; null disables
   initial_joint_positions_deg ([float]) - joint positions the arm spawns at
                                      and returns to on world reset, in the
                                      asset's or joint_names order (default all
@@ -120,6 +131,7 @@ from ..sim_manager import (
     ArmHandle,
     JointTrajectoryPoint,
     SimManager,
+    parse_drive_gain,
 )
 from ..spatial import quat_from_euler_deg, quat_to_ov
 from ..stage_geometry import build_urdf, visual_glbs
@@ -372,7 +384,17 @@ class IsaacArm(Arm, EasyResource):
         _max_joint_deg_s(attrs, config.name)
         _max_joint_deg_s2(attrs, config.name)
         _initial_joint_positions_deg(attrs, config.name)
-        _joint_names(attrs, config.name)
+        names = _joint_names(attrs, config.name) or KNOWN_ASSETS.get(
+            str(attrs.get("asset", "")), {}
+        ).get("joint_names")
+        for key in ("drive_stiffness", "drive_damping"):
+            try:
+                parse_drive_gain(
+                    attrs.get(key), key, len(names) if names else None,
+                    allow_zero=key == "drive_damping",
+                )
+            except ValueError as exc:
+                raise ValueError(f"{config.name}: {exc}") from exc
         mount = _mount_dependency(config, attrs)
         if mount is not None and mount not in result[0]:
             result = [*result[0], mount], result[1]

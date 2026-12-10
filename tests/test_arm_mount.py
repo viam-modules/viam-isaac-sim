@@ -51,6 +51,21 @@ class _Art:
             _is_initialized=True, _physics_view=object(), _default_joints_state=object()
         )
 
+    def get_articulation_controller(self):
+        """#68's ur5e default damping is pushed onto the controller of the
+        shared articulation when the handle is built."""
+        art = self
+
+        class Controller:
+            def get_gains(self):
+                n = len(art.dof_names)
+                return [0.0] * n, [0.0] * n
+
+            def set_gains(self, kps=None, kds=None):
+                pass
+
+        return Controller()
+
     def refresh(self):
         if self._stage.GetPrimAtPath(f"{RAIL}/ur/MountFixedJoint").IsValid():
             self.dof_names = ["rail_joint", *UR_JOINT_NAMES]
