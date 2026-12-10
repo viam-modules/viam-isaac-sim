@@ -937,24 +937,101 @@ def test_cached_lookup_failure_does_not_grow_the_traceback():
     assert max(caught) <= caught[0] + 1
 
 
-def test_other_lookup_errors_are_retried():
-    art = _FakeArticulation((0,) * 6)
-    sim = _isaac_sim(art)
-    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
-    calls = []
-
+def _failing_resolver(state, calls):
     def resolve(arm, joint, paths):
         calls.append(1)
-        if len(calls) < 3:
+        if state["broken"]:
             raise RuntimeError("pose read failed")
         return JointFrame(paths[-1])
 
-    read = isaac_source(sim, spec, resolve)
-    for _ in range(2):
-        with pytest.raises(RuntimeError, match="pose read"):
+    return resolve
+
+
+def test_other_lookup_errors_are_retried_with_a_backoff():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    state, calls = {"broken": True}, []
+    read = isaac_source(sim, spec, _failing_resolver(state, calls))
+    errors = []
+    for _ in range(1000):
+        with pytest.raises(RuntimeError, match="pose read") as info:
             read()
+        errors.append(info.value)
+    # tries at reads 1, 3, 7, ... then every 61st: O(log N) until the cap
+    assert len(calls) < 30
+    # reads during a backoff raise a fresh, shallow exception
+    assert len({id(e) for e in errors}) == 1000
+    assert max(_tb_depth(e) for e in errors) <= 3
+
+
+def test_lookup_recovers_within_the_backoff_cap():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    state, calls = {"broken": True}, []
+    read = isaac_source(sim, spec, _failing_resolver(state, calls))
+    for _ in range(500):
+        with pytest.raises(RuntimeError):
+            read()
+    state["broken"] = False
+    failed = 0
+    while True:
+        try:
+            read()
+            break
+        except RuntimeError:
+            failed += 1
+    assert failed <= ft._MAX_BACKOFF
+    # success resets the backoff: a later failure starts again at one read
+    read.reset_cache()
+    state["broken"] = True
+    with pytest.raises(RuntimeError):
+        read()
+    state["broken"] = False
+    with pytest.raises(RuntimeError):
+        read()
     read()
-    assert len(calls) == 3
+
+
+def test_world_reset_clears_the_backoff():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    state, calls = {"broken": True}, []
+    handle = ForceTorqueHandle(sim, spec, isaac_source(sim, spec, _failing_resolver(state, calls)))
+    for _ in range(200):
+        with pytest.raises(RuntimeError):
+            handle.readings()
+    state["broken"] = False
+    handle.on_world_reset()
+    handle.readings()
+
+
+def test_a_failed_lookup_names_the_chosen_joint(fake_pxr):
+    a, b = "/World/x/a", "/World/x/b"
+    arm = _mount_world(fake_pxr, [("CamMount", WRIST, a), ("ToolMount", WRIST, b)])
+
+    def broken():
+        raise RuntimeError("pose not ready")
+
+    arm._ee = SimpleNamespace(get_world_pose=broken)
+    with pytest.raises(RuntimeError, match=r"measuring joint CamMount: pose not ready"):
+        ft.usd_joint_frame(arm, None, [*PATHS, a, b])
+
+
+def test_re_resolving_the_same_joint_logs_at_debug(fake_pxr, monkeypatch):
+    a, b = "/World/x/a", "/World/x/b"
+    arm = _mount_world(fake_pxr, [("CamMount", WRIST, a), ("ToolMount", WRIST, b)])
+    lines = []
+    for level in ("warning", "info"):
+        monkeypatch.setattr(ft.LOGGER, level, lambda m, *x, l=level: lines.append((l, m % x)))
+    monkeypatch.setattr(ft.LOGGER, "debug", lambda m, *x: lines.append(("debug", m % x)))
+    announced = set()
+    for _ in range(3):
+        ft.usd_joint_frame(arm, None, [*PATHS, a, b], announced=announced)
+    levels = [l for l, _ in lines]
+    assert levels == ["warning", "info", "debug", "debug", "debug", "debug"]
 
 
 def test_world_reset_clears_the_cached_lookup_failure():

@@ -340,6 +340,9 @@ def link_row(paths: Sequence[str], body_path: str) -> int:
 FrameResolver = Callable[[Any, Optional[str], Sequence[str]], JointFrame]
 
 
+_MAX_BACKOFF = 60  # physics steps, about one second
+
+
 def isaac_source(
     sim: "SimManager",
     spec: ForceTorqueSpec,
@@ -352,6 +355,9 @@ def isaac_source(
     view, so the joint frame is re-resolved whenever the link paths change."""
     resolve = resolve_frame or usd_joint_frame
     cached: dict[str, Any] = {}
+    # joints whose lookup lines were already logged: kept across world resets,
+    # so a re-resolve of the same joint logs at debug
+    announced: set[str] = set()
 
     def read() -> tuple[Wrench, float]:
         entry = sim._handles.get(spec.arm)
@@ -368,17 +374,39 @@ def isaac_source(
         key = tuple(paths)
         if cached.get("key") != key:
             cached.clear()
+        if "frame" not in cached and "error" not in cached:
+            wait = cached.get("wait", 0)
+            if wait > 0:
+                # backing off after a failed lookup: no stage walk this step
+                cached["wait"] = wait - 1
+                raise RuntimeError(cached["last_error"])
             try:
-                cached["frame"] = resolve(arm, spec.joint, paths)
+                if resolve_frame is None:
+                    cached["frame"] = usd_joint_frame(
+                        arm, spec.joint, paths, announced=announced
+                    )
+                else:
+                    cached["frame"] = resolve(arm, spec.joint, paths)
                 cached["key"] = key
+                cached.pop("backoff", None)
             except JointLookupError as exc:
                 # cache the message, not the exception: re-raising one stored
                 # object grows its __traceback__ on every step. Retrying walks
                 # the stage on every physics step. It clears when the link
-                # paths change, on world reset, or on reconfigure. Other
-                # errors are not cached and retry on the next read.
+                # paths change, on world reset, or on reconfigure.
                 cached["error"] = str(exc)
                 cached["key"] = key
+            except Exception as exc:
+                # any other error (a pose read failing) retries, but each try
+                # walks the stage: back off 1, 2, 4 ... 60 reads between
+                # tries. The backoff resets on success, world reset, link-path
+                # change or reconfigure (all clear the cache).
+                backoff = min(cached.get("backoff", 0) * 2 or 1, _MAX_BACKOFF)
+                cached["key"] = key
+                cached["backoff"] = backoff
+                cached["wait"] = backoff
+                cached["last_error"] = str(exc)
+                raise
         if "error" in cached:
             raise JointLookupError(cached["error"])
         frame = cached["frame"]
@@ -403,7 +431,10 @@ def _joint_body_path(usd_joint: Any, rel: str) -> Optional[str]:
 
 
 def usd_joint_frame(
-    arm: Any, joint_name: Optional[str], paths: Sequence[str] = ()
+    arm: Any,
+    joint_name: Optional[str],
+    paths: Sequence[str] = (),
+    announced: Optional[set] = None,
 ) -> JointFrame:
     """Find the measured joint and place the end-effector frame in its
     child-side frame. Sim thread only.
@@ -411,7 +442,10 @@ def usd_joint_frame(
     With joint_name unset, the tool's mount: a fixed joint (the Robotiq's
     WristFixedJoint) whose parent body is the last arm joint's child and whose
     child body is a link of the articulation, so the wrench excludes the last
-    arm link's own weight. With no such mount, the last arm joint."""
+    arm link's own weight. With no such mount, the last arm joint.
+
+    `announced` holds the joints already logged: a joint in it (re-resolved
+    after a world reset) logs its lookup lines at debug instead of info."""
     from pxr import Usd, UsdPhysics
 
     # log only once the frame resolves: a lookup that keeps failing (and is
@@ -501,31 +535,39 @@ def usd_joint_frame(
     body_path = _joint_body_path(usd_joint, "Body1")
     if body_path is None:
         raise JointLookupError(f"joint {prim.GetName()!r} has no child body")
-    quat = usd_joint.GetLocalRot1Attr().Get()
-    local_rotation = (
-        float(quat.GetReal()),
-        *(float(v) for v in quat.GetImaginary()),
-    )
-    local_position = tuple(float(v) for v in usd_joint.GetLocalPos1Attr().Get())
-    # reset_xform_properties=False: the default rewrites xform ops, which
-    # invalidates PhysX tensor views on a physics body while playing.
-    body_position, body_rotation = sim._isaac.SingleXFormPrim(
-        body_path, reset_xform_properties=False
-    ).get_world_pose()
-    body_rotation = tuple(float(v) for v in body_rotation)
-    joint_position = _add(
-        tuple(float(v) for v in body_position),
-        quat_rotate(body_rotation, local_position),
-    )
-    joint_rotation = quat_mul(body_rotation, local_rotation)
-    ee_position, ee_rotation = arm._ee.get_world_pose()
-    frame = frame_between(
-        joint_position,
-        joint_rotation,
-        tuple(float(v) for v in ee_position),
-        tuple(float(v) for v in ee_rotation),
-        body_path,
-    )
+    joint_label = str(prim.GetPath()) if hasattr(prim, "GetPath") else prim.GetName()
+    try:
+        quat = usd_joint.GetLocalRot1Attr().Get()
+        local_rotation = (
+            float(quat.GetReal()),
+            *(float(v) for v in quat.GetImaginary()),
+        )
+        local_position = tuple(float(v) for v in usd_joint.GetLocalPos1Attr().Get())
+        # reset_xform_properties=False: the default rewrites xform ops, which
+        # invalidates PhysX tensor views on a physics body while playing.
+        body_position, body_rotation = sim._isaac.SingleXFormPrim(
+            body_path, reset_xform_properties=False
+        ).get_world_pose()
+        body_rotation = tuple(float(v) for v in body_rotation)
+        joint_position = _add(
+            tuple(float(v) for v in body_position),
+            quat_rotate(body_rotation, local_position),
+        )
+        joint_rotation = quat_mul(body_rotation, local_rotation)
+        ee_position, ee_rotation = arm._ee.get_world_pose()
+        frame = frame_between(
+            joint_position,
+            joint_rotation,
+            tuple(float(v) for v in ee_position),
+            tuple(float(v) for v in ee_rotation),
+            body_path,
+        )
+    except Exception as exc:
+        # the notes are dropped on failure, so name the joint here
+        raise RuntimeError(f"measuring joint {joint_label}: {exc}") from exc
+    repeat = announced is not None and joint_label in announced
+    if announced is not None:
+        announced.add(joint_label)
     for log, *args in notes:
-        log(*args)
+        (LOGGER.debug if repeat else log)(*args)
     return frame
