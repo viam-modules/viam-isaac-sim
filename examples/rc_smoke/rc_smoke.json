@@ -1,0 +1,208 @@
+{
+  "modules": [
+    {
+      "type": "registry",
+      "name": "viam-labs_isaac-sim",
+      "module_id": "viam-labs:isaac-sim",
+      "version": "0.0.7-rc6"
+    }
+  ],
+  "components": [
+    {
+      "name": "sim-world",
+      "api": "rdk:component:generic",
+      "model": "viam-labs:isaac-sim:world",
+      "attributes": {
+        "headless": true,
+        "livestream": false,
+        "props": [
+          {
+            "name": "payload",
+            "type": "cube",
+            "position": [0.0, 0.55, 0.326],
+            "size": 0.05,
+            "mass": 0.2,
+            "color": [0.85, 0.15, 0.15],
+            "static_friction": 1.5,
+            "dynamic_friction": 1.5
+          }
+        ]
+      }
+    },
+    {
+      "name": "arm",
+      "api": "rdk:component:arm",
+      "model": "viam-labs:isaac-sim:arm",
+      "frame": { "parent": "world" },
+      "attributes": {
+        "world": "sim-world",
+        "asset": "ur5e",
+        "initial_joint_positions_deg": [0, -90, 90, -90, -90, 0],
+        "drive_damping": [2000, 2000, 2000, 800, 800, 200],
+        "max_joint_deg_s": 60,
+        "move_timeout_sec": 60
+      }
+    },
+    {
+      "name": "cup",
+      "api": "rdk:component:gripper",
+      "model": "viam-labs:isaac-sim:gripper",
+      "frame": {
+        "parent": "arm",
+        "translation": { "x": 0, "y": 0, "z": 70 }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "arm": "arm",
+        "asset": "suction",
+        "suction_backend": "native",
+        "local_position": [0, 0, 0.05],
+        "local_orientation_rpy_deg": [0, 0, 0],
+        "cup_radius_m": 0.025,
+        "cup_height_m": 0.02,
+        "reach_m": 0.02,
+        "max_payload_kg": 2.0
+      }
+    },
+    {
+      "name": "wrist-ft",
+      "api": "rdk:component:sensor",
+      "model": "viam-labs:isaac-sim:force_torque",
+      "frame": { "parent": "arm" },
+      "attributes": {
+        "world": "sim-world",
+        "arm": "arm"
+      }
+    },
+    {
+      "name": "table",
+      "api": "rdk:component:generic",
+      "model": "viam-labs:isaac-sim:obstacle",
+      "frame": {
+        "parent": "world",
+        "translation": { "x": 0, "y": -600, "z": 400 },
+        "geometry": {
+          "type": "box", "x": 600, "y": 500, "z": 20,
+          "translation": { "x": 0, "y": 0, "z": -10 }
+        }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "color": [0.6, 0.5, 0.4]
+      }
+    },
+    {
+      "name": "wall",
+      "api": "rdk:component:generic",
+      "model": "viam-labs:isaac-sim:obstacle",
+      "frame": {
+        "parent": "world",
+        "translation": { "x": 2225, "y": -1000, "z": 300 },
+        "geometry": { "type": "box", "x": 50, "y": 1000, "z": 600 }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "color": [0.8, 0.8, 0.85]
+      }
+    },
+    {
+      "name": "feed",
+      "api": "rdk:component:sensor",
+      "model": "viam-labs:isaac-sim:spawner",
+      "attributes": {
+        "world": "sim-world",
+        "spawn_pose": { "position": [-0.9, -0.9, 0.0], "yaw_deg": 0 },
+        "classes": [
+          { "name": "box", "size_m": [0.08, 0.12], "mass_kg": [0.3, 0.5] }
+        ],
+        "interval_s": 5,
+        "pool_size": 3,
+        "seed": 7,
+        "start_paused": true
+      }
+    },
+    {
+      "name": "scale",
+      "api": "rdk:component:sensor",
+      "model": "viam-labs:isaac-sim:scale",
+      "depends_on": ["feed"],
+      "frame": {
+        "parent": "world",
+        "translation": { "x": 0, "y": 550, "z": 300 },
+        "geometry": {
+          "type": "box", "x": 300, "y": 300, "z": 300,
+          "translation": { "x": 0, "y": 0, "z": -150 }
+        }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "size_m": [0.3, 0.3, 0.3]
+      }
+    },
+    {
+      "name": "eye",
+      "api": "rdk:component:sensor",
+      "model": "viam-labs:isaac-sim:photo_eye",
+      "frame": {
+        "parent": "world",
+        "translation": { "x": -250, "y": 550, "z": 330 }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "range_m": 0.5
+      }
+    },
+    {
+      "name": "jetbot",
+      "api": "rdk:component:base",
+      "model": "viam-labs:isaac-sim:base",
+      "frame": {
+        "parent": "world",
+        "translation": { "x": 1000, "y": -1000, "z": 100 }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "asset": "jetbot",
+        "closed_loop": true,
+        "max_linear_mps": 0.5,
+        "max_angular_rps": 1.0
+      }
+    },
+    {
+      "name": "range",
+      "api": "rdk:component:sensor",
+      "model": "viam-labs:isaac-sim:range_sensor",
+      "frame": {
+        "parent": "jetbot",
+        "translation": { "x": 60, "y": 0, "z": 20 }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "cone_deg": 0,
+        "range_max_m": 4
+      }
+    },
+    {
+      "name": "overview-cam",
+      "api": "rdk:component:camera",
+      "model": "viam-labs:isaac-sim:camera",
+      "frame": {
+        "parent": "world",
+        "translation": { "x": 1800, "y": 1800, "z": 1500 }
+      },
+      "attributes": {
+        "world": "sim-world",
+        "target": [0.0, 0.0, 0.3],
+        "width": 640,
+        "height": 360
+      }
+    }
+  ],
+  "services": [
+    {
+      "name": "world_state_store",
+      "api": "rdk:service:world_state_store",
+      "model": "rdk:builtin:builtin"
+    }
+  ]
+}
