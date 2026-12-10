@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Optional
 from viam.logging import getLogger
 
 from .belt import DEFAULT_BELT, Belt
+from .prop_attach import PropAttachments
 from .bodies import (
     BodyHandle,
     BuoyancySpec,
@@ -975,6 +976,8 @@ class SimManager:
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
         # cameras whose set_view override differs from their config
         self._camera_view_overrides: set[str] = set()
+        # sim thread only: props welded to a gripper's arm link
+        self._prop_attachments = PropAttachments(self, self._prop_world_pose)
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -2407,6 +2410,11 @@ class SimManager:
             if isinstance(handle, IsaacArmHandle):
                 handle._target = None
                 handle._commanded = None
+        # a joint to a prop that the reset moves back would yank it;
+        # getattr: absent on managers built without __init__
+        attachments = getattr(self, "_prop_attachments", None)
+        if attachments is not None:
+            attachments.release_all()
         self.world.reset()
         self._restore_shared_base_gains()
         for _, handle in list(self._handles.values()):
@@ -2415,7 +2423,9 @@ class SimManager:
 
     def reset(self) -> None:
         self._require_booted()
-        if not self.mock:
+        if self.mock:
+            self.run(self._prop_attachments.release_all)
+        else:
             self.run(self._reset_world)
 
     def sim_time_s(self) -> float:
@@ -2447,6 +2457,7 @@ class SimManager:
             for name, (_, handle) in list(self._handles.items())
             if isinstance(handle, IsaacCameraHandle)
         }
+        out["attached_props"] = self._prop_attachments.snapshot()
         return out
 
     def note_camera_view(self, name: str, differs_from_config: bool) -> None:
@@ -2470,6 +2481,8 @@ class SimManager:
         position: tuple[float, float, float],
         orientation: tuple[float, float, float, float],
     ) -> dict[str, Any]:
+        # a teleport would fight a weld to the arm: let go of the prop first
+        self._prop_attachments.release(name)
         body = self._bodies.get(name)
         if self.mock:
             if body is not None:
@@ -2508,34 +2521,95 @@ class SimManager:
         self._require_booted()
         prim_name, _spec = self._prop_spec(name)
 
-        def read() -> dict[str, Any]:
-            if self.mock:
-                body = self._bodies.get(prim_name)
-                if body is not None:
-                    # a body under thrust has moved since it was spawned
-                    state = body.get_state()
-                    return {
-                        "position": state.position,
-                        "orientation_wxyz": state.orientation_wxyz,
-                    }
-                return dict(self._mock_prop_poses[prim_name])
-            scene_object = self.world.scene.get_object(prim_name)
-            target = (
-                scene_object
-                if scene_object is not None
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}")
-            )
-            position, orientation = target.get_world_pose()
+        position, orientation = self.run(lambda: self._prop_world_pose(prim_name))
+        return {"position": list(position), "orientation_wxyz": list(orientation)}
+
+    def _prop_world_pose(
+        self, prim_name: str
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float, float]]:
+        """Sim thread: a registered prop's world pose."""
+        if self.mock:
+            body = self._bodies.get(prim_name)
+            if body is not None:
+                # a body under thrust has moved since it was spawned
+                state = body.get_state()
+                return tuple(state.position), tuple(state.orientation_wxyz)
+            pose = self._mock_prop_poses[prim_name]
+            return tuple(pose["position"]), tuple(pose["orientation_wxyz"])
+        scene_object = self.world.scene.get_object(prim_name)
+        target = (
+            scene_object
+            if scene_object is not None
+            # a read: don't let the wrapper rewrite the prop's xform ops while playing
+            else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
+        )
+        position, orientation = target.get_world_pose()
+        return (
+            tuple(float(v) for v in position[:3]),
+            tuple(float(v) for v in orientation[:4]),
+        )
+
+    # ------------------------------------------------------------------
+    # props attached to a gripper (see prop_attach.py)
+    # ------------------------------------------------------------------
+
+    def attach_prop(self, prop: str, gripper: str) -> dict[str, Any]:
+        """Weld a prop to the link that carries a gripper, at its current
+        pose relative to that link, until detach_prop, the gripper's open, a
+        teleport of the prop, or a world reset."""
+        self._require_booted()
+        prim_name, spec = self._prop_spec(prop)
+        if spec.get("fixed"):
+            raise ValueError(f"prop {prop!r} is fixed and cannot be attached")
+        entry = self._handles.get(gripper)
+        if entry is None or not isinstance(entry[1], GripperHandle):
+            raise ValueError(f"gripper {gripper!r} is not attached to the sim")
+        arm_name = str(entry[0].get("arm", ""))
+        arm_entry = self._handles.get(arm_name)
+        if arm_entry is None or not isinstance(arm_entry[1], ArmHandle):
+            raise ValueError(f"gripper {gripper!r}: arm {arm_name!r} is not attached to the sim")
+        arm = arm_entry[1]
+
+        def apply() -> dict[str, Any]:
+            # a belt would teleport the prop out of the jaws every step
+            for belt in self._belts.values():
+                belt.remove(prim_name)
+            link_pose = arm.get_end_pose()
+            link_path = "" if self.mock else str(arm._ee.prim_path)
+            return self._prop_attachments.attach(
+                prim_name, gripper, link_pose, link_path
+            ).as_dict()
+
+        return self.run(apply)
+
+    def detach_prop(self, prop: str) -> dict[str, Any]:
+        """Release a prop where it is, at rest; a prop that is not attached
+        is left alone. Returns the prop's pose after the release."""
+        self._require_booted()
+        prim_name, _spec = self._prop_spec(prop)
+
+        def apply() -> dict[str, Any]:
+            ended = self._prop_attachments.release(prim_name)
+            position, orientation = self._prop_world_pose(prim_name)
             return {
-                "position": tuple(float(v) for v in position),
-                "orientation_wxyz": tuple(float(v) for v in orientation),
+                "prop": prim_name,
+                "detached": ended is not None,
+                "gripper": ended.gripper if ended is not None else "",
+                "pose": {
+                    "position": list(position),
+                    "orientation_wxyz": list(orientation),
+                },
             }
 
-        pose = self.run(read)
-        return {
-            "position": list(pose["position"]),
-            "orientation_wxyz": list(pose["orientation_wxyz"]),
-        }
+        return self.run(apply)
+
+    def detach_gripper_props(self, gripper: str) -> list[str]:
+        """Release every prop attached to gripper, as its open does."""
+        if not self._booted.is_set() or self._boot_error is not None:
+            return []
+        if gripper not in self._prop_attachments.snapshot().values():
+            return []  # most opens hold nothing: skip the sim-thread round trip
+        return self.run(lambda: self._prop_attachments.release_gripper(gripper))
 
     def set_prop_pose(
         self,
@@ -2627,6 +2701,9 @@ class SimManager:
         placed: Mapping[str, tuple[float, float, float]],
         orientation: tuple[float, float, float, float],
     ) -> None:
+        for name in placed:
+            # the batched write below bypasses _set_prop_pose's release
+            self._prop_attachments.release(name)
         cubes = None if self.mock or not placed else self._belt_cube_view()
         batched = []
         if cubes is not None:

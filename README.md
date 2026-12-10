@@ -225,6 +225,24 @@ Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
 
+A parallel gripper's physics grip does not always hold a prop while the arm
+moves. `attach_prop` welds a prop to the link that carries a gripper, the
+gripper's arm's end-effector link, with a PhysX fixed joint at the prop's
+current pose relative to that link, so the prop moves with the jaws on every
+physics step:
+
+| `DoCommand` | Returns |
+|---|---|
+| `{"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper"}` | `{"prop", "gripper", "link", "offset": {"position", "orientation_wxyz"}}`: the link's prim path and the prop's pose in the link's frame, in meters. |
+| `{"command": "detach_prop", "prop": "pick_block"}` | `{"prop", "detached", "gripper", "pose": {"position", "orientation_wxyz"}}`. `detached` is false when the prop was not attached. |
+
+The prop stays attached until `detach_prop`, the gripper's `open`, a
+`set_prop_pose`, `park_props` or belt placement of the prop, or a world reset.
+Each of these removes the joint and zeroes the prop's velocity, so the prop is
+released where it is, at rest, and physics moves it from there. A prop must
+have one dynamic rigid body, and a fixed prop is refused. `status` lists the
+attached props and their grippers in `attached_props`.
+
 
 ### arm attributes
 

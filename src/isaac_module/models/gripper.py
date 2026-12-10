@@ -216,6 +216,9 @@ class IsaacGripper(Gripper, EasyResource):
             await asyncio.sleep(POLL_INTERVAL_S)
 
     async def open(self, **kwargs) -> None:
+        # a prop attached to this gripper is released where it is, before
+        # the jaws move
+        await asyncio.to_thread(SimManager.get().detach_gripper_props, self.name)
         await asyncio.to_thread(self._h().open)
         self._active_grip = False
         if self._asset != "lite6_gripper":
