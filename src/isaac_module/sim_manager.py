@@ -1100,6 +1100,17 @@ def _apply_camera_configuration(camera: Any, attrs: dict[str, Any]) -> None:
             raise RuntimeError("camera field-of-view update did not apply")
 
 
+def _accepts_user(hook: Callable[..., Any]) -> bool:
+    """Whether a reset hook takes ``user`` (older hooks take only self)."""
+    import inspect
+
+    try:
+        params = inspect.signature(hook).parameters
+    except (TypeError, ValueError):
+        return True
+    return "user" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
 class SimManager:
     """Owns the sim thread. Get the process-wide instance via SimManager.get()."""
 
@@ -2588,31 +2599,104 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
-    def _reset_world(self) -> None:
+    _world_reset_ran = True  # False while world.reset() is running or if it raised
+    _in_reset = False  # True while a world reset is running (re-entrancy guard)
+
+    def _notify_world_reset(self, user: bool, phase: str = "after") -> None:
+        """Run the world-reset hooks on every handle that defines them.
+
+        ``phase="before"`` calls ``before_world_reset(user=...)`` ahead of
+        ``world.reset()``; ``phase="after"`` calls ``on_world_reset(user=...)``
+        once the reset and the shared-articulation fix-ups are done. Both take
+        ``user`` (True for the user-facing ``reset`` DoCommand, False for
+        internal resets). One failing hook must not abort the reset or starve
+        the other hooks."""
+        name = "before_world_reset" if phase == "before" else "on_world_reset"
+        for _, handle in list(self._handles.values()):
+            hook = getattr(handle, name, None)
+            if hook is None:
+                continue
+            try:
+                if _accepts_user(hook):
+                    hook(user=user)
+                else:  # an older hook, ``def on_world_reset(self)``
+                    hook()
+            except Exception:
+                LOGGER.exception("%s hook failed for %r", name, handle)
+
+    def _guarded_reset(self, user: bool, body: Callable[[], None]) -> bool:
+        """Run before hooks, ``body`` (the reset itself), then after hooks.
+
+        The after hooks run if the reset itself completed, even when a later
+        fix-up in ``body`` raises; the error still propagates. If
+        ``world.reset()`` itself raised, no reset happened and the after hooks
+        are skipped (``body`` reports this through ``_world_reset_ran``), so a
+        before hook is not guaranteed an after hook. A reset requested while
+        one is running (a hook that spawns a component, say) is logged and skipped rather than recursed into.
+        Returns True if the reset ran, False if it was skipped as nested."""
+        if self._in_reset:
+            LOGGER.warning("world reset requested during a world reset; skipping the nested reset")
+            return False
+        self._in_reset = True
+        self._world_reset_ran = True
+        try:
+            self._notify_world_reset(user, "before")
+            try:
+                body()
+            finally:
+                if self._world_reset_ran:
+                    self._notify_world_reset(user, "after")
+                else:
+                    LOGGER.warning("world.reset() failed; skipping the on_world_reset hooks")
+        finally:
+            self._in_reset = False
+        return True
+
+    def _reset_world(self, user: bool = False) -> bool:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
         arm gains, and every arm's DOF indices (a gripper can add DOFs ahead of
-        a sibling arm's joints)."""
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, IsaacArmHandle):
-                handle._target = None
-                handle._commanded = None
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, SuctionGripperHandle):
-                handle.on_world_reset()  # a joint to a respawned prop would yank it
-        swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
-        for handle in swerve:  # before: no physics step during the reset drives a stale goal
-            handle.on_world_reset()
-        self.world.reset()
-        self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1  # cached per-sensor state (own-robot links) is stale
-        for handle in swerve:  # after: brake where the reset put the wheels
-            handle.on_world_reset()
-        self._restore_shared_base_gains()
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, IsaacArmHandle):
-                handle.refresh_dofs()
-        self._reinitialize_contact_views()
+        a sibling arm's joints).
+
+        Handles may define ``before_world_reset(self, user=False)`` (called
+        before world.reset()) and ``on_world_reset(self, user=False)`` (called
+        after the fix-ups, even if they raise). The after hook is NOT called
+        when ``world.reset()`` itself raises, so a hook must not rely on
+        before/after pairing: state set in ``before_world_reset`` must also be
+        recoverable without ``on_world_reset``. ``self._in_reset`` is False
+        again once the reset is over (including after a failure), which is
+        how a hook can detect that. Hooks are isolated from each other; a nested _reset_world from a hook is skipped with a warning and
+        returns False (True if the reset ran)."""
+
+        def body() -> None:
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, IsaacArmHandle):
+                    handle._target = None
+                    handle._commanded = None
+            self._world_reset_ran = False
+            self.world.reset()
+            self._world_reset_ran = True
+            # cached per-sensor state (a range sensor's own-robot links) is stale
+            self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1
+            self._restore_shared_base_gains()
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, IsaacArmHandle):
+                    handle.refresh_dofs()
+            self._reinitialize_contact_views()
+
+        return self._guarded_reset(user, body)
+
+    def _reset_world_for_spawn(self, what: str) -> None:
+        """Internal reset a spawn needs to rebuild PhysX state. If it is
+        skipped because a reset is already running, say so: the component is
+        about to be used without the rebuild."""
+        if not self._reset_world():
+            LOGGER.warning(
+                "%s: the world reset it needs was skipped (nested in another reset); "
+                "the component may be used without its PhysX rebuild",
+                what,
+            )
 
     def _reinitialize_contact_views(self) -> None:
         """world.reset() leaves a gripper's RigidContactView (not in
@@ -2632,13 +2716,14 @@ class SimManager:
             LOGGER.info("re-initialized %d gripper contact view(s) after reset", rebuilt)
 
     def reset(self) -> None:
+        """The user-facing reset (world ``reset`` DoCommand). Internal resets
+        (component spawns) call ``_reset_world()`` with user=False. Mock mode
+        has no world to reset but runs the same hooks on the sim loop."""
         self._require_booted()
-        if not self.mock:
-            self.run(self._reset_world)
+        if self.mock:
+            self.run(lambda: self._guarded_reset(True, lambda: None))
         else:
-            for _, handle in list(self._handles.values()):
-                if isinstance(handle, SuctionGripperHandle):
-                    handle.on_world_reset()
+            self.run(lambda: self._reset_world(user=True))
 
     def sim_time_s(self) -> float:
         """Simulator seconds since boot; safe to call from any thread."""
@@ -3407,7 +3492,12 @@ class SimManager:
 
         art = self._isaac.SingleArticulation(prim_path=prim_path, name=name)
         self.world.scene.add(art)
-        _reset_articulation_at_pose(self._reset_world, art, position, orientation)
+        _reset_articulation_at_pose(
+            lambda: self._reset_world_for_spawn("URDF arm spawn"),
+            art,
+            position,
+            orientation,
+        )
         if attrs.get("fixed_base_link"):
             view = getattr(getattr(art, "_articulation_view", None), "_physics_view", None)
             LOGGER.info(
@@ -3809,7 +3899,7 @@ class SimManager:
             )
         # Editing collision prims invalidates Isaac's live tensor view. Rebuild
         # it before reading DOF names or limits from the articulation wrapper.
-        self._reset_world()
+        self._reset_world_for_spawn("gripper contact-prim edit")
         if contact_view is not None:
             contact_view.initialize()
         articulation = arm._art
@@ -3938,7 +4028,7 @@ class SimManager:
         articulation_view._is_initialized = False
         articulation_view._physics_view = None
         articulation_view._default_joints_state = None
-        self._reset_world()
+        self._reset_world_for_spawn("gripper DOF attach")
         articulation = arm._art
 
         drive_joint = str(meta.get("drive_joint", "finger_joint"))
@@ -4312,7 +4402,7 @@ class SimManager:
         # an arm attaching later reuses this wrapper instead of re-spawning
         # (which would move the base to the arm's position)
         self._arm_articulations.setdefault(prim_path, robot)
-        self._reset_world()
+        self._reset_world_for_spawn("wheeled base spawn")
         non_wheel = tuple(n for n in robot.dof_names if n not in wheel_joints)
         if non_wheel:
             self._shared_bases.append((robot, prim_path, non_wheel))
@@ -4404,7 +4494,9 @@ class SimManager:
         damping = float(attrs.get("wheel_drive_damping", SWERVE_WHEEL_DAMPING))
         # ponytail: the reset returns the robot to its spawn pose; fine at boot,
         # a jump if the base is reconfigured mid-session
-        _velocity_drives(root, art, wheels, damping, self._reset_world)
+        _velocity_drives(
+            root, art, wheels, damping, lambda: self._reset_world_for_spawn("swerve drive setup")
+        )
         drive = SwerveDrive(
             modules,
             max_linear_mps=float(attrs.get("max_linear_mps", 0.5)),
@@ -6239,8 +6331,9 @@ class SuctionGripperHandle(GripperHandle):
             "payload_unknown": bool(self._held) and self._payload_unknown,
         }
 
-    def on_world_reset(self) -> None:
-        """Sim thread (or the mock): drop any attachment before a reset."""
+    def before_world_reset(self, user: bool = False) -> None:
+        """Sim thread (or the mock): drop any attachment before a reset; a
+        joint to a respawned prop would yank it."""
         self._release()
 
     def release_prop(self, prop: str) -> None:
@@ -6868,7 +6961,16 @@ class SwerveBaseHandle(BaseHandle):
         with self._lock:
             self._drive.set_velocity(-float(left_mps), float(linear_mps), float(angular_rps))
 
-    def on_world_reset(self) -> None:
+    def before_world_reset(self, user: bool = False) -> None:
+        """Clear motion state before world.reset() so no physics step during
+        the reset drives a stale goal."""
+        self._clear_motion_state()
+
+    def on_world_reset(self, user: bool = False) -> None:
+        """Brake where the reset put the wheels."""
+        self._clear_motion_state()
+
+    def _clear_motion_state(self) -> None:
         with self._lock:
             self._drive.reset()
             self._brake = None

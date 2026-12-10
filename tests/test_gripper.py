@@ -31,6 +31,8 @@ def manager(monkeypatch):
     value = SimManager()
     value.mock = True
     value._booted.set()
+    # mock reset hooks run on the sim loop (feat/world-reset-hook); no loop here
+    value.run = lambda fn, timeout=30.0: fn()
     monkeypatch.setattr(SimManager, "_instance", value)
     return value
 
