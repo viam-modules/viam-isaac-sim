@@ -785,3 +785,22 @@ def test_add_usd_marks_the_scale_view_stale(isaac):
     assert view.inits == inits  # marked stale, rebuilt on the next read
     handle.on_step(DT)
     assert view.inits == inits + 1
+
+
+def test_a_failed_world_reset_leaves_the_view_to_be_rebuilt_on_the_next_read(isaac):
+    """world.reset() raising skips on_world_reset (#63); the before hook has
+    already marked the view stale, so the next physics step rebuilds it."""
+    handle, view = _stale_scale(isaac)
+    handle.on_step(DT)  # recover from the stale start
+    inits = view.inits
+
+    def boom():
+        raise RuntimeError("reset failed")
+
+    isaac.world.reset = boom
+    with pytest.raises(RuntimeError):
+        isaac._reset_world(user=True)
+    assert view.inits == inits  # the after hook did not run
+    handle.on_step(DT)
+    assert view.inits == inits + 1
+    assert handle.missed_steps == 0

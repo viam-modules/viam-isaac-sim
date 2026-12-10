@@ -184,6 +184,12 @@ class ScaleHandle:
 
     _last_error: Optional[BaseException] = None
 
+    def before_world_reset(self, user: bool = False) -> None:
+        """Mark the view stale before the reset: on_world_reset re-initializes
+        it, but that hook is skipped when world.reset() raises, and the next
+        read must then rebuild the view itself."""
+        self.invalidate()
+
     def on_world_reset(self, user: bool = False) -> None:
         """Any world.reset() (the user's or an internal one) restarts the
         filter, keeps the tare, and leaves the contact view stale."""
