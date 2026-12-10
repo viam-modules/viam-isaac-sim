@@ -911,6 +911,7 @@ def _validate_initial_joint_state(
     }
     found = []
     values = []
+    warnings = []
     for name, value in zip(joint_names, positions_deg):
         joint = joints.get(name)
         if joint is None:
@@ -923,15 +924,23 @@ def _validate_initial_joint_state(
                 f"initial_joint_positions_deg: joint {name!r} is neither revolute "
                 "nor prismatic"
             )
-        values.append(_check_initial_value_in_limits(joint, name, float(value)))
+        clamped, warning = _check_initial_value_in_limits(joint, name, float(value))
+        values.append(clamped)
+        warnings.append(warning)
         found.append(joint)
+    for warning in warnings:  # only once every joint passed, so a raise logs nothing
+        if warning is not None:
+            LOGGER.warning(*warning)
     return found, values
 
 
-def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> float:
-    """Return value (degrees, or mm for a prismatic joint) if it lies within
-    the joint's USD limits. A value past a limit by no more than
-    INITIAL_POSE_LIMIT_TOLERANCE_* is clamped to the limit with a warning;
+def _check_initial_value_in_limits(
+    joint: Any, name: str, value: float
+) -> tuple[float, tuple | None]:
+    """Return (value, None) (degrees, or mm for a prismatic joint) if it lies
+    within the joint's USD limits. A value past a limit by no more than
+    INITIAL_POSE_LIMIT_TOLERANCE_* is clamped to the limit and returned with
+    the LOGGER.warning arguments for the caller to log;
     anything further raises. A joint with no finite limits, or with
     lower >= upper (which USD reads as unlimited), accepts any value."""
     from pxr import UsdPhysics
@@ -941,25 +950,26 @@ def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> float
     lower = schema.GetLowerLimitAttr().Get()
     upper = schema.GetUpperLimitAttr().Get()
     if lower is None or upper is None:
-        return value
+        return value, None
     lower, upper = float(lower), float(upper)
     if not (math.isfinite(lower) and math.isfinite(upper)) or lower >= upper:
-        return value
+        return value, None
     scale = _stage_meters_per_unit(joint) * 1000.0 if slide else 1.0  # to mm / degrees
     low, high = lower * scale, upper * scale
     margin = 1e-6 * max(1.0, abs(low), abs(high))
     if low - margin <= value <= high + margin:
-        return value
+        return value, None
     unit = "mm" if slide else "deg"
     tolerance = INITIAL_POSE_LIMIT_TOLERANCE_MM if slide else INITIAL_POSE_LIMIT_TOLERANCE_DEG
     if low - tolerance <= value <= high + tolerance:
         clamped = min(max(value, low), high)
-        LOGGER.warning(
-            "initial_joint_positions_deg: joint %r value %g %s is past its limit "
-            "[%g, %g] %s; clamped to %g",
+        return clamped, (
+            (
+                "initial_joint_positions_deg: joint %r value %g %s is past its "
+                "limit [%g, %g] %s; clamped to %g"
+            ),
             name, value, unit, low, high, unit, clamped,
         )
-        return clamped
     raise ValueError(
         f"initial_joint_positions_deg: joint {name!r} value {value:g} {unit} "
         f"is outside its limits [{low:g}, {high:g}] {unit} "
@@ -969,7 +979,7 @@ def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> float
 
 def _author_initial_joint_state(
     asset_prim: Any, joint_names: Sequence[str], positions_deg: Sequence[float]
-) -> None:
+) -> list[float]:
     """Write each joint's start position and drive target to USD (degrees for
     a revolute joint, stage units for a prismatic one, from Viam's mm).
     PhysX starts the arm there, and Isaac derives the post-reset joint state

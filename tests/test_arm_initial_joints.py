@@ -499,3 +499,70 @@ def test_shared_initial_pose_converts_a_prismatic_joint_to_stage_units(monkeypat
     assert written["live"] == pytest.approx([50.0, math.pi / 2])
     assert list(written["default"]) == pytest.approx([50.0, 0.0, math.pi / 2])
     assert written["action"] == pytest.approx([50.0, math.pi / 2])
+
+
+def test_tolerance_constants_apply_to_their_own_unit(authored, monkeypatch):
+    monkeypatch.setattr(sim_manager, "INITIAL_POSE_LIMIT_TOLERANCE_DEG", 0.0)
+    monkeypatch.setattr(sim_manager, "INITIAL_POSE_LIMIT_TOLERANCE_MM", 5.0)
+    assert _author_initial_joint_state(_rail((0.0, 2.6)), ["rail_joint"], [2603.0]) == [2600.0]
+    with pytest.raises(ValueError, match="180 deg"):
+        _author_initial_joint_state(
+            _rail(ROUNDED_PI_DEG, _RevoluteJoint), ["rail_joint"], [180.0]
+        )
+    monkeypatch.setattr(sim_manager, "INITIAL_POSE_LIMIT_TOLERANCE_DEG", 5.0)
+    monkeypatch.setattr(sim_manager, "INITIAL_POSE_LIMIT_TOLERANCE_MM", 0.0)
+    assert _author_initial_joint_state(
+        _rail(ROUNDED_PI_DEG, _RevoluteJoint), ["rail_joint"], [183.0]
+    ) == pytest.approx([math.degrees(3.14)])
+    with pytest.raises(ValueError, match="2600.5 mm"):
+        _author_initial_joint_state(_rail((0.0, 2.6)), ["rail_joint"], [2600.5])
+
+
+def _two_joint_root():
+    return _Prim("/World/arm", children=[
+        _Prim("/World/arm/elbow", _RevoluteJoint, limits=ROUNDED_PI_DEG),
+        _Prim("/World/arm/shoulder", _PrismaticJoint, limits=(0.0, 2.6)),
+    ])
+
+
+def test_no_clamp_warning_is_logged_when_a_later_joint_raises(authored, caplog):
+    root = _two_joint_root()
+    with caplog.at_level("WARNING"), pytest.raises(ValueError, match="shoulder"):
+        _author_initial_joint_state(root, ["elbow", "shoulder"], [180.0, 5000.0])
+    assert not caplog.records
+    assert authored == {}
+
+
+def test_shared_pose_check_returns_the_clamped_values(authored):
+    manager = object.__new__(SimManager)
+    manager._isaac = SimpleNamespace(get_prim_at_path=lambda path: _rail((0.0, 2.6)))
+    pose = manager._check_shared_initial_pose(
+        "arm", {"initial_joint_positions_deg": [2600.5], "joint_names": ["rail_joint"]},
+        {}, "/World/arm",
+    )
+    assert pose == (["rail_joint"], [2600.0])
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_shared_spawn_seeds_the_handle_and_applies_the_clamped_pose(monkeypatch, takeover):
+    clamped = (["rail_joint"], [2600.0])
+    manager = object.__new__(SimManager)
+    manager._arm_articulations = {"/World/arm": object()}
+    manager._arm_usd_owners = {}
+    manager._resolve_usd = lambda a: ("/fake/arm.usd" if takeover else None, {})
+    manager._check_shared_initial_pose = lambda name, attrs, meta, path: clamped
+    seen = {}
+    manager._isaac_arm_handle = lambda name, attrs, *args, **kwargs: (
+        seen.update(attrs=attrs), "handle"
+    )[1]
+    manager._apply_shared_initial_pose = lambda handle, path, pose, live: seen.update(
+        pose=pose, live=live
+    )
+    handle = manager._create_arm_isaac(
+        "arm",
+        {"prim_path": "/World/arm", "joint_names": ["rail_joint"],
+         "initial_joint_positions_deg": [2600.5]},
+    )
+    assert handle == "handle"
+    assert seen["attrs"]["initial_joint_positions_deg"] == [2600.0]
+    assert seen["pose"] == clamped and seen["live"] is (not takeover)

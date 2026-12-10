@@ -399,7 +399,7 @@ NVIDIA's integrated gripper variant and defaults to its gripper body.
 rather than the Isaac content server (`src/isaac_module/assets/uf850_g2`, with
 its source and license in `NOTICE.md`); it defaults to `link6`, the flange.
 `initial_joint_positions_deg` (known assets or arms with `joint_names`, in that
-joint order; degrees for a revolute joint, mm for a prismatic one such as a rail; a value outside the joint's limits is rejected) spawns the arm at that pose instead of zero joints, and a world
+joint order; degrees for a revolute joint, mm for a prismatic one such as a rail; a value outside the joint's limits is rejected, except that one within 1 degree or 1 mm past a limit is clamped to it with a warning) spawns the arm at that pose instead of zero joints, and a world
 `reset` returns it there. An arm attached to another arm's articulation applies
 it to its own joints only, leaving the sibling's joints where they are.
 
