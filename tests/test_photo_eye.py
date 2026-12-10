@@ -545,3 +545,18 @@ def test_local_pose_attributes_cannot_override_the_frame(monkeypatch):
     assert "local_orientation_rpy_deg" not in attrs
     world = IsaacPhotoEye.beam_attrs(config(local_position=[9, 9, 9]), m)
     assert "local_position" not in world
+
+
+def test_get_readings_runs_off_the_event_loop_thread(manager):
+    """readings() waits on the sim thread, so GetReadings must not block the module's event loop."""
+    e = eye(manager)
+    loop_thread = threading.get_ident()
+    seen = {}
+
+    def readings_on_other_thread():
+        seen["thread"] = threading.get_ident()
+        return {"blocked": False}
+
+    e._handle = SimpleNamespace(readings=readings_on_other_thread)
+    assert asyncio.run(e.get_readings()) == {"blocked": False}
+    assert seen["thread"] != loop_thread

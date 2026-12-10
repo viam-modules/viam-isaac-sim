@@ -144,7 +144,8 @@ class IsaacPhotoEye(Sensor, EasyResource):
     async def get_readings(
         self, *, extra: Optional[Mapping[str, Any]] = None, timeout: Optional[float] = None, **kwargs
     ) -> Mapping[str, SensorReading]:
-        return self._h().readings()
+        # readings() waits on the sim thread; keep the module's event loop free meanwhile
+        return await asyncio.to_thread(self._h().readings)
 
     async def do_command(
         self, command: Mapping[str, ValueTypes], *, timeout: Optional[float] = None, **kwargs
