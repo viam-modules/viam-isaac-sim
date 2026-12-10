@@ -208,8 +208,16 @@ def test_usd_loader_without_joint_names_keeps_the_spawn_pose_base(
     assert calls == {"single": False}
 
 
-def test_prim_path_arm_without_usd_keeps_the_spawn_pose_base(monkeypatch):
-    # joint_names on an articulation already in the stage (no usd_path): unchanged
+def test_first_arm_on_a_staged_articulation_with_joint_names_gets_link_base(monkeypatch):
+    # the robot is already in the stage (no usd_path) and this is the first arm
+    # to attach: it drives a joint subset, so its base is a link like its siblings'
     manager, calls = _spawn_recording_link_base(monkeypatch)
-    manager._create_arm_isaac("staged", {"prim_path": "/World/a", "joint_names": ["j1"]})
+    manager._create_arm_isaac("staged", {"prim_path": "/World/g2", "joint_names": ["j1"]})
+    manager._create_arm_isaac("left", {"prim_path": "/World/g2", "joint_names": ["j2"]})
+    assert calls == {"staged": True, "left": True}
+
+
+def test_staged_arm_without_joint_names_keeps_the_spawn_pose_base(monkeypatch):
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    manager._create_arm_isaac("staged", {"prim_path": "/World/a"})
     assert calls == {"staged": False}

@@ -1092,14 +1092,16 @@ def _joint_parent_link(root_prim: Any, joint_name: str) -> str | None:
     return None
 
 
-def _loader_base_is_link(attrs: dict[str, Any]) -> bool:
-    """Whether the arm that loads a robot file reports against a link instead of
-    its spawn pose: a .urdf robot, or a USD robot of which this arm drives a
-    joint subset (joint_names), as its sibling arms on the same prim_path do."""
-    usd_path = str(attrs.get("usd_path") or "")
-    if not usd_path:
-        return False
-    return usd_path.lower().endswith(".urdf") or bool(attrs.get("joint_names"))
+def _arm_base_is_link(attrs: dict[str, Any]) -> bool:
+    """Whether an arm reports GetEndPosition against the link its first joint
+    hangs off instead of its spawn pose: when it drives a joint subset of an
+    articulation (joint_names), whether it loads the file, attaches to a shared
+    prim_path, or is the first arm on a robot already in the stage; and when it
+    loads a .urdf. One rule for every create path, so a closed and re-created
+    arm keeps its base. Known assets keep the spawn pose (_isaac_arm_handle)."""
+    if attrs.get("joint_names"):
+        return True
+    return str(attrs.get("usd_path") or "").lower().endswith(".urdf")
 
 
 def _walk_up_to_root_link(usd: Any, asset_prim: Any, link: str) -> str:
@@ -4061,7 +4063,7 @@ class SimManager:
             meta,
             art,
             prim_path,
-            link_base=_loader_base_is_link(attrs),
+            link_base=_arm_base_is_link(attrs),
         )
         self._arm_articulations[prim_path] = art
         if usd:
