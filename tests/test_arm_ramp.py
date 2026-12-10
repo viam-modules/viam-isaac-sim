@@ -185,3 +185,26 @@ def test_a_limit_removed_live_mid_move_applies_the_target(caplog):
     assert "ramp step failed" not in caplog.text
     h.set_joint_targets([0.0, 0.0])  # and later moves apply directly
     assert art.actions[-1].joint_positions.tolist() == pytest.approx([0.0, 0.0])
+
+
+def test_a_limit_added_twice_or_edited_attaches_the_ramp_once():
+    sim, art, h = _handle()
+    added = []
+    register = sim.world.add_physics_callback
+    # the fake world's dict would hide a second registration of one name
+    sim.world.add_physics_callback = lambda name, cb: (added.append(name), register(name, cb))
+    h.apply_live_attrs({"max_joint_deg_s": 60.0})
+    h.apply_live_attrs({"max_joint_deg_s": 60.0})
+    h.apply_live_attrs({"max_joint_deg_s": 20.0})
+    assert added == [f"arm_ramp_{id(h)}"]
+    assert list(sim.world.callbacks) == [f"arm_ramp_{id(h)}"]
+    assert h._max_joint_rad_s == pytest.approx(math.radians(20.0))
+
+
+def test_a_limit_removed_twice_is_safe_and_can_be_added_again():
+    sim, art, h = _handle(max_joint_deg_s=60.0)
+    h.apply_live_attrs({})
+    h.apply_live_attrs({})  # a second remove must not detach again
+    assert sim.world.callbacks == {}
+    h.apply_live_attrs({"max_joint_deg_s": 60.0})
+    assert list(sim.world.callbacks) == [f"arm_ramp_{id(h)}"]

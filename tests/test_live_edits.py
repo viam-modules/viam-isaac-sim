@@ -141,7 +141,9 @@ def test_arm_speed_with_every_runtime_key_at_once(sim):
 def test_arm_gain_failure_leaves_the_speed_alone(sim, monkeypatch):
     arm = _make(IsaacArm, "arm", ARM)
     handle = arm._handle
-    with pytest.raises(ValueError):
+    # a negative stiffness is what parse_drive_gain rejects (zero is only
+    # allowed for damping), so the failure is the gain's, not something else
+    with pytest.raises(ValueError, match="arm 'arm': drive_stiffness must be finite and positive"):
         arm.reconfigure(
             _cfg("arm", {**ARM, "max_joint_deg_s": 30, "drive_stiffness": -1}), {}
         )
@@ -322,6 +324,24 @@ def test_reverting_after_a_failed_update_restores_a_changed_prop(sim, monkeypatc
     assert sim._prop_specs["peg"]["position"] == [0.1, 0.2, 0.02]
     sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))  # settled again
     assert not sim._props_dirty
+
+
+def test_a_failed_update_then_a_matching_config_clears_the_dirty_mark(sim, monkeypatch):
+    real = _fail_nut(sim, monkeypatch)
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+    assert sim._props_dirty
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    # back to the recorded props: nothing to apply, so nothing left to retry
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
+    assert not sim._props_dirty
+    calls = []
+    original = sim._reconfigure_world
+    monkeypatch.setattr(
+        sim, "_reconfigure_world", lambda old, new: (calls.append(1), original(old, new))
+    )
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
+    assert calls == []  # an unrelated reconfigure does not re-apply props
 
 
 def test_reverting_after_a_failed_update_restores_a_removed_prop(sim, monkeypatch):

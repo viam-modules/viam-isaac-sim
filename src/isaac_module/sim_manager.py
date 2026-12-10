@@ -1726,6 +1726,7 @@ class SimManager:
         self._rebuild_failed = True  # until the new stage is built
         self.run(lambda: self._replace_stage(new), timeout=300.0)
         self._rebuild_failed = False
+        self._props_dirty = False  # the new stage spawned its props from scratch
         self.cfg = new
         if not self.mock:
             new_kit = kit_settings_for(new.render_quality, new.kit_settings)
@@ -1892,6 +1893,8 @@ class SimManager:
         added = set(specs) - set(old)
         changed = {name for name in set(old) & set(specs) if old[name] != specs[name]}
         if not (removed or added or changed):
+            # the stage already matches: a failed update's leftover mark is moot
+            self._props_dirty = False
             return
         taken = sorted(added & set(self._prop_specs))
         if taken:
@@ -7314,8 +7317,6 @@ class IsaacArmHandle(ArmHandle):
         super().apply_live_attrs(attrs)
         limited = self._max_joint_rad_s is not None
         if limited and not self._ramp_attached:
-            if self._target is not None and self._commanded is None:
-                self._commanded = self._positions_on_sim_thread()
             self._attach_ramp()
         elif not limited and self._ramp_attached:
             self._sim.world.remove_physics_callback(self._ramp_callback_name)
