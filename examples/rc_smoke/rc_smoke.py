@@ -368,6 +368,11 @@ CHECKS: list[tuple[str, Callable[[Rig], Awaitable[str]]]] = [
 
 
 async def run_checks(rig: Rig) -> int:
+    # Start every run from the spawn poses: an idle Jetbot creeps (about
+    # 0.5 mm/s and 0.2 deg/s at real time, the same on 0.0.7-rc5), so a cell
+    # left running drifts away from where the checks expect it.
+    await rig.world.do_command({"command": "reset"})
+    await asyncio.sleep(1.0)
     failures = 0
     for number, (name, check) in enumerate(CHECKS, start=1):
         started = time.monotonic()
