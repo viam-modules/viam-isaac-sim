@@ -53,6 +53,12 @@ def _add(a: Vec3, b: Vec3) -> Vec3:
     return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
 
+class JointLookupError(ValueError):
+    """The measured joint (or its bodies) could not be found. Deterministic
+    for a given set of link paths, so the failure is cached; other errors are
+    retried."""
+
+
 @dataclass(frozen=True)
 class JointFrame:
     """Where the end-effector frame sits in a joint's child-side frame."""
@@ -221,6 +227,9 @@ class ForceTorqueHandle:
         `user` says whether the reset was requested by the user; it makes no
         difference here, and is accepted so the hook works with callers that
         pass it."""
+        reset_cache = getattr(self._source, "reset_cache", None)
+        if reset_cache is not None:
+            reset_cache()
         with self._lock:
             self._filtered = None
             self._error = None
@@ -244,24 +253,24 @@ class ForceTorqueHandle:
         self._filtered_t = t
 
     def _latest(self) -> list[float]:
-        while True:
-            with self._lock:
-                ready = self._attached and self._filtered is not None
-                if ready and self._error is not None:
-                    raise RuntimeError(f"force_torque sampling failed: {self._error}")
-                if ready:
-                    # copy under the lock: a reset between the check and the
-                    # copy must not yield an empty wrench
-                    return list(self._filtered)  # type: ignore[arg-type]
-            # mock mode has no sim thread to hop to
-            if getattr(self._sim, "mock", False):
-                raw, t = self._source()
-            else:
-                raw, t = self._sim.run(self._source)
-            with self._lock:
-                self._error = None
-                self._ingest_locked(raw, t)
+        with self._lock:
+            ready = self._attached and self._filtered is not None
+            if ready and self._error is not None:
+                raise RuntimeError(f"force_torque sampling failed: {self._error}")
+            if ready:
+                # copy under the lock: a reset between the check and the
+                # copy must not yield an empty wrench
                 return list(self._filtered)  # type: ignore[arg-type]
+        # not sampled yet (or just reset): sample once now
+        # mock mode has no sim thread to hop to
+        if getattr(self._sim, "mock", False):
+            raw, t = self._source()
+        else:
+            raw, t = self._sim.run(self._source)
+        with self._lock:
+            self._error = None
+            self._ingest_locked(raw, t)
+            return list(self._filtered)  # type: ignore[arg-type]
 
     # -- readings ---------------------------------------------------------
 
@@ -358,17 +367,20 @@ def isaac_source(
         paths = link_paths(art._articulation_view)
         key = tuple(paths)
         if cached.get("key") != key:
-            cached["key"] = key
-            cached.pop("frame", None)
-            cached.pop("error", None)
+            cached.clear()
             try:
                 cached["frame"] = resolve(arm, spec.joint, paths)
-            except Exception as exc:
-                # cache the failure: retrying walks the stage on every physics
-                # step. It clears when the link paths change or on reconfigure.
-                cached["error"] = exc
+                cached["key"] = key
+            except JointLookupError as exc:
+                # cache the message, not the exception: re-raising one stored
+                # object grows its __traceback__ on every step. Retrying walks
+                # the stage on every physics step. It clears when the link
+                # paths change, on world reset, or on reconfigure. Other
+                # errors are not cached and retry on the next read.
+                cached["error"] = str(exc)
+                cached["key"] = key
         if "error" in cached:
-            raise cached["error"]
+            raise JointLookupError(cached["error"])
         frame = cached["frame"]
         row = link_row(paths, frame.link)
         forces = art.get_measured_joint_forces()
@@ -381,6 +393,7 @@ def isaac_source(
         wrench = wrench_in_ee_frame(raw, frame.rotation, frame.origin)
         return wrench, float(sim.world.current_time)
 
+    read.reset_cache = cached.clear  # type: ignore[attr-defined]
     return read
 
 
@@ -403,7 +416,7 @@ def usd_joint_frame(
 
     sim = arm._sim
     if arm._ee is None:
-        raise ValueError(
+        raise JointLookupError(
             "set end_effector_prim in the arm config to place the sensor frame"
         )
     root = sim._isaac.get_prim_at_path(arm._prim_path)
@@ -418,7 +431,7 @@ def usd_joint_frame(
             found = [p for p in joints(scope) if p.GetName() == name]
             if found:
                 return found[0]
-        raise ValueError(f"joint {name!r} not found under {arm._prim_path}")
+        raise JointLookupError(f"joint {name!r} not found under {arm._prim_path}")
 
     if joint_name:
         prim = find(joint_name)
@@ -474,7 +487,7 @@ def usd_joint_frame(
     usd_joint = UsdPhysics.Joint(prim)
     body_path = _joint_body_path(usd_joint, "Body1")
     if body_path is None:
-        raise ValueError(f"joint {prim.GetName()!r} has no child body")
+        raise JointLookupError(f"joint {prim.GetName()!r} has no child body")
     quat = usd_joint.GetLocalRot1Attr().Get()
     local_rotation = (
         float(quat.GetReal()),

@@ -899,7 +899,7 @@ def test_a_failed_joint_lookup_is_resolved_once_until_the_links_change():
 
     def resolve(arm, joint, paths):
         calls.append(len(paths))
-        raise ValueError("joint 'nope' not found")
+        raise ft.JointLookupError("joint 'nope' not found")
 
     read = isaac_source(sim, spec, resolve)
     for _ in range(5):
@@ -910,6 +910,75 @@ def test_a_failed_joint_lookup_is_resolved_once_until_the_links_change():
     with pytest.raises(ValueError, match="not found"):
         read()
     assert calls == [7, 8]
+
+
+def _tb_depth(exc):
+    depth, tb = 0, exc.__traceback__
+    while tb is not None:
+        depth, tb = depth + 1, tb.tb_next
+    return depth
+
+
+def test_cached_lookup_failure_does_not_grow_the_traceback():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+
+    def resolve(arm, joint, paths):
+        raise ft.JointLookupError("joint 'nope' not found")
+
+    read = isaac_source(sim, spec, resolve)
+    caught = []
+    for _ in range(300):
+        with pytest.raises(ValueError, match="not found") as info:
+            read()
+        caught.append(_tb_depth(info.value))
+    # a re-raised stored exception would reach depth ~600 here
+    assert max(caught) <= caught[0] + 1
+
+
+def test_other_lookup_errors_are_retried():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    calls = []
+
+    def resolve(arm, joint, paths):
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("pose read failed")
+        return JointFrame(paths[-1])
+
+    read = isaac_source(sim, spec, resolve)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="pose read"):
+            read()
+    read()
+    assert len(calls) == 3
+
+
+def test_world_reset_clears_the_cached_lookup_failure():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    state = {"missing": True}
+    calls = []
+
+    def resolve(arm, joint, paths):
+        calls.append(1)
+        if state["missing"]:
+            raise ft.JointLookupError("joint 'late' not found")
+        return JointFrame(paths[-1])
+
+    handle = ForceTorqueHandle(sim, spec, isaac_source(sim, spec, resolve))
+    for _ in range(3):
+        with pytest.raises(ValueError, match="not found"):
+            handle.readings()
+    assert len(calls) == 1
+    state["missing"] = False
+    handle.on_world_reset()
+    handle.readings()
+    assert len(calls) == 2
 
 
 def test_get_geometries_is_empty(manager):
