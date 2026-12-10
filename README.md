@@ -1393,8 +1393,8 @@ when first installed, viam-server runs `first_run.sh`, which installs the
 system libraries kit needs (vulkan/GL), the right python (via deadsnakes on
 24.04), an NVIDIA driver if none is present (the validated 580 branch - newer
 is not better here, see below), and Isaac Sim itself
-(pip-installed into a venv under the module's data directory - 4.5.0 on
-22.04, 5.0.0 on 24.04). `run.sh` finds that install automatically; the EULA
+(pip-installed into a venv under the module's data directory; the version
+is pinned in `pyproject.toml`, currently 5.0.0). `run.sh` finds that install automatically; the EULA
 is accepted via environment variable.
 
 Isaac Sim is isolated in the `full` project extra. Module setup and launch use
