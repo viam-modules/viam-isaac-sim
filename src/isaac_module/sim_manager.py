@@ -6567,9 +6567,9 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         return f"{self._cup}/SurfaceGripper"
 
     def _interface(self) -> Any:
-        """The extension's C++ interface. Isaac 5.0's GripperView lacks some of
-        5.1's view methods (get_gripped_objects), so reads and commands fall
-        back to the per-path interface calls both versions have."""
+        """The extension's C++ interface. Isaac 5.0's GripperView has the status
+        and action methods but lacks 5.1's get_gripped_objects, so only that
+        read falls back to the per-path interface call."""
         iface = getattr(self, "_iface", None)
         if iface is None:
             iface = self._iface = _surface_gripper_binding("acquire_surface_gripper_interface").acquire_surface_gripper_interface()
@@ -6694,9 +6694,18 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         if self._opening is not None:
             # an Open is still pending; the Close goes out once it lands
             self._regrab = True
-        elif self._held is None and self._pending is None and self._status() == "Open":
-            self._pending = self._now()
-            self._action(1.0)
+        elif self._held is None and self._pending is None:
+            status = self._status()
+            if status == "Open":
+                self._pending = self._now()
+                self._action(1.0)
+            elif status == "" and not getattr(self, "_warned_unregistered", False):
+                # Isaac 5.0 reports "" for a gripper it has not found
+                self._warned_unregistered = True
+                LOGGER.warning(
+                    "gripper %r: the extension reports no status for %s (not registered "
+                    "yet?); Grab ignored", self.name, self._gripper_path,
+                )
 
     def release_prop(self, prop: str) -> None:
         self._exec(lambda: self._release_prop(prop))

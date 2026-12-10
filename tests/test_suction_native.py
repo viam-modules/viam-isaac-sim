@@ -400,50 +400,86 @@ def test_native_creation_resets_the_world_once(manager, monkeypatch):
 # --- Isaac 5.0 / 6.x extension differences ---------------------------------------------
 
 
-class OldView:
-    """Isaac 5.0's GripperView: properties only, none of the newer methods."""
-
-    def set_surface_gripper_properties(self, **kwargs):
-        pass
-
-
-class FakeInterface:
-    """The extension's per-path interface; its statuses are ints."""
-
-    CLOSED, OPEN, CLOSING = 0, 1, 2
+class Interface:
+    """The extension's per-path interface. Only 5.0's get_gripped_objects is
+    reached through it, since 5.0's view lacks that one method."""
 
     def __init__(self):
-        self.status = self.OPEN
         self.gripped: list[str] = []
-        self.actions: list[tuple[str, float]] = []
-
-    def get_gripper_status(self, path):
-        return self.status
 
     def get_gripped_objects(self, path):
         return list(self.gripped)
 
-    def set_gripper_action(self, path, value):
-        self.actions.append((path, value))
+
+class View50:
+    """Isaac 5.0's GripperView: status (strings) and action methods, no
+    get_gripped_objects."""
+
+    def __init__(self, iface):
+        self._iface = iface
+        self.status = "Open"
+        self.actions: list[float] = []
+
+    @property
+    def gripped(self):
+        return self._iface.gripped
+
+    @gripped.setter
+    def gripped(self, value):
+        self._iface.gripped = value
+
+    def set_surface_gripper_properties(self, **kwargs):
+        pass
+
+    def apply_gripper_action(self, values):
+        self.actions.append(values[0])
+        if values[0] > 0:
+            self.status = "Closing"
+        else:
+            self.status, self.gripped = "Open", []
+
+    def get_surface_gripper_status(self):
+        return [self.status]
 
 
-def _install_binding(monkeypatch, iface, with_status_enum=True):
-    """A synthetic ``isaacsim.robot.surface_gripper`` whose binding is a package
-    attribute with no importable submodule, as on Isaac 6.1."""
+class IntStatusView(FakeView):
+    """Isaac 5.1/6.1's GripperView: every method; the batch status call returns
+    ints in the binding's GripperStatus order."""
+
+    OPEN, CLOSING, CLOSED = 0, 1, 2
+
+    def __init__(self, path=""):
+        super().__init__(path)
+        self.status = self.OPEN
+
+    def apply_gripper_action(self, values):
+        self.actions.append(values[0])
+        if values[0] > 0:
+            self.status = self.CLOSING
+        else:
+            self.status, self.gripped = self.OPEN, []
+
+
+def _install_binding(monkeypatch, iface, with_status_enum=True, as_submodule=False):
+    """A synthetic ``isaacsim.robot.surface_gripper`` binding: a package
+    attribute only (Isaac 6.1), or also an importable submodule (5.x)."""
     import enum
     import types
 
     class GripperStatus(enum.IntEnum):
-        Closed = 0
-        Open = 1
-        Closing = 2
+        Open = 0
+        Closing = 1
+        Closed = 2
 
-    binding = types.SimpleNamespace(acquire_surface_gripper_interface=lambda: iface)
+    binding = types.ModuleType("isaacsim.robot.surface_gripper._surface_gripper")
+    binding.acquire_surface_gripper_interface = lambda: iface
     if with_status_enum:
         binding.GripperStatus = GripperStatus
     package = types.ModuleType("isaacsim.robot.surface_gripper")
     package.__path__ = []
     package._surface_gripper = binding
+    if as_submodule:
+        monkeypatch.setitem(sys.modules, binding.__name__, binding)
     for name in ("isaacsim", "isaacsim.robot"):
         module = types.ModuleType(name)
         module.__path__ = []
@@ -452,32 +488,19 @@ def _install_binding(monkeypatch, iface, with_status_enum=True):
     return package
 
 
-def test_isaac_5_1_view_falls_back_to_the_interface_with_int_statuses(manager, monkeypatch):
-    iface = FakeInterface()
-    _install_binding(monkeypatch, iface)
-    handle = _handle(manager, view=OldView())
-    gripper = f"{PARENT}/cup_cup/SurfaceGripper"
-    handle.close()
-    assert iface.actions == [(gripper, 1.0)]
-    iface.status, iface.gripped = FakeInterface.CLOSED, ["/World/box"]
-    assert handle.is_holding() is True
-    assert handle.holding_meta()["held_prop"] == "box"
-    iface.status = FakeInterface.CLOSING
-    assert handle.is_moving() is True
-    handle.open()
-    assert iface.actions[-1] == (gripper, -1.0)
-
-
 def test_status_ints_resolve_through_a_binding_that_is_only_a_package_attribute(monkeypatch):
-    _install_binding(monkeypatch, FakeInterface())
-    assert sim_manager._surface_gripper_status_name(1) == "Open"
-    assert sim_manager._surface_gripper_status_name(2) == "Closing"
+    _install_binding(monkeypatch, Interface())
+    assert sim_manager._surface_gripper_status_name(0) == "Open"
+    assert sim_manager._surface_gripper_status_name(1) == "Closing"
+    assert sim_manager._surface_gripper_status_name(2) == "Closed"
 
 
-def _install_extension(monkeypatch, binding_present=True, iface=None, with_status_enum=True):
+def _install_extension(
+    monkeypatch, binding_present=True, iface=None, with_status_enum=True, as_submodule=False
+):
     import types
 
-    package = _install_binding(monkeypatch, iface or FakeInterface(), with_status_enum)
+    package = _install_binding(monkeypatch, iface or Interface(), with_status_enum, as_submodule)
     if not binding_present:
         del package._surface_gripper
     package.GripperView = object
@@ -507,20 +530,12 @@ def test_load_surface_gripper_accepts_the_6_1_layout(monkeypatch):
     assert view_class is object
 
 
-class StringInterface(FakeInterface):
-    """Isaac 5.0.0's interface: statuses are strings, not an enum."""
-
-    CLOSED, OPEN, CLOSING = "Closed", "Open", "Closing"
-
-
-def test_isaac_5_0_loads_natively_with_string_statuses_and_no_status_enum(manager, monkeypatch):
-    """5.0.0: the binding has the interface but no GripperStatus, statuses are
-    strings and the view lacks get_gripped_objects."""
-    iface = StringInterface()
-    _install_extension(monkeypatch, iface=iface, with_status_enum=False)
-    sim_manager_view = []
-    package = sys.modules["isaacsim.robot.surface_gripper"]
-    package.GripperView = lambda paths: sim_manager_view.append(OldView()) or sim_manager_view[-1]
+def _native_handle(manager, monkeypatch, view, **install):
+    """A handle built by _create_suction_isaac through _load_surface_gripper
+    against a release-shaped extension; a fall back to the weld would not be
+    a native handle."""
+    _install_extension(monkeypatch, **install)
+    sys.modules["isaacsim.robot.surface_gripper"].GripperView = lambda paths: view
     monkeypatch.setattr(
         IsaacNativeSuctionGripperHandle, "_body_mass", lambda self, body, spec: spec.get("mass")
     )
@@ -529,12 +544,60 @@ def test_isaac_5_0_loads_natively_with_string_statuses_and_no_status_enum(manage
     )
     handle = _create(manager)
     assert isinstance(handle, IsaacNativeSuctionGripperHandle)
-    gripper = f"{PARENT}/cup_cup/SurfaceGripper"
+    return handle
+
+
+def _grab_hold_release(handle, view, closing, closed, open_):
     handle.close()
-    assert iface.actions == [(gripper, 1.0)]
-    iface.status, iface.gripped = iface.CLOSED, ["/World/box"]
+    assert view.actions == [1.0]
+    view.status = closing
+    assert handle.is_moving() is True
+    view.status, view.gripped = closed, ["/World/box"]
     assert handle.is_holding() is True
     assert handle.holding_meta()["held_prop"] == "box"
+    handle.open()
+    assert view.actions[-1] == -1.0
+    assert view.status == open_
+    assert handle.is_holding() is False
+
+
+def test_isaac_5_0_loads_natively_with_string_statuses_and_no_status_enum(
+    manager, monkeypatch, caplog
+):
+    """5.0.0: no GripperStatus in the binding, string statuses from the view,
+    and a view without get_gripped_objects (read through the interface)."""
+    iface = Interface()
+    view = View50(iface)
+    with caplog.at_level(logging.WARNING):
+        handle = _native_handle(manager, monkeypatch, view, iface=iface, with_status_enum=False)
+    assert "falling back" not in caplog.text.lower()
+    _grab_hold_release(handle, view, "Closing", "Closed", "Open")
+
+
+@pytest.mark.parametrize("as_submodule", [True, False], ids=["isaac_5_1", "isaac_6_1"])
+def test_isaac_5_1_and_6_1_read_int_statuses_from_the_view(
+    manager, monkeypatch, caplog, as_submodule
+):
+    """5.1/6.1: the view has every method and returns ints that the binding's
+    GripperStatus names; 6.1 exposes the binding only as a package attribute."""
+    view = IntStatusView()
+    with caplog.at_level(logging.WARNING):
+        handle = _native_handle(manager, monkeypatch, view, as_submodule=as_submodule)
+    assert "falling back" not in caplog.text.lower()
+    _grab_hold_release(
+        handle, view, IntStatusView.CLOSING, IntStatusView.CLOSED, IntStatusView.OPEN
+    )
+
+
+def test_a_grab_on_an_unregistered_gripper_warns_once(manager, caplog):
+    """Isaac 5.0 reports "" for a gripper it has not found; Grab sends nothing."""
+    handle = _handle(manager)
+    handle._view.status = ""
+    with caplog.at_level(logging.WARNING):
+        handle.close()
+        handle.close()
+    assert handle._view.actions == []
+    assert caplog.text.count("Grab ignored") == 1
 
 
 def test_a_queued_grab_dropped_by_an_open_that_never_lands_is_logged(manager, caplog):
