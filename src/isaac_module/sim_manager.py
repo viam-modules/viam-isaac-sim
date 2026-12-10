@@ -15,6 +15,7 @@ import hashlib
 import math
 import os
 import queue
+import random
 import re
 import shutil
 import sys
@@ -38,6 +39,9 @@ from .bodies import (
     MovementSensorHandle,
     MovementSensorSpec,
 )
+from .scale import GRAVITY, MockScaleHandle, ScaleHandle, ScaleSpec
+from .spatial import quat_rotate
+from .force_torque import ForceTorqueHandle
 from .world_state import (
     MAX_MESH_BYTES,
     Collider,
@@ -48,6 +52,9 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .spawner import SpawnerHandle
+    from .photo_eye import PhotoEyeHandle
+    from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
 LOGGER = getLogger("viam-isaac-sim")
@@ -1117,6 +1124,17 @@ def _apply_camera_configuration(camera: Any, attrs: dict[str, Any]) -> None:
             raise RuntimeError("camera field-of-view update did not apply")
 
 
+def _accepts_user(hook: Callable[..., Any]) -> bool:
+    """Whether a reset hook takes ``user`` (older hooks take only self)."""
+    import inspect
+
+    try:
+        params = inspect.signature(hook).parameters
+    except (TypeError, ValueError):
+        return True
+    return "user" in params or any(p.kind is p.VAR_KEYWORD for p in params.values())
+
+
 class SimManager:
     """Owns the sim thread. Get the process-wide instance via SimManager.get()."""
 
@@ -1156,6 +1174,7 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._reset_epoch = 0  # bumped by every world reset
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -1167,6 +1186,16 @@ class SimManager:
         # turns every non-wheel joint into a damper; re-apply their USD gains after resets.
         self._shared_bases: list[tuple[Any, str, tuple[str, ...]]] = []
         self._prop_specs: dict[str, dict[str, Any]] = {}
+        # spawner name -> how many pool cube props are authored for it
+        self._spawner_pools: dict[str, int] = {}
+        # spawner name -> its park lane, and the seed drawn once for an
+        # unseeded spawner so a reconfigure doesn't redraw its slots
+        self._spawner_lanes: dict[str, int] = {}
+        self._spawner_seeds: dict[str, int] = {}
+        # scale platforms by prim name: ((size, position, orientation), contact view)
+        self._scale_platforms: dict[str, tuple[Any, Any, list[str]]] = {}
+        # path -> [sleep threshold authored before the scale (None: none), scales weighing it]
+        self._sleep_saved: dict[str, list[Any]] = {}
         self._mock_prop_poses: dict[str, dict[str, Any]] = {}
         # prims added with add_usd, by obstacle name: {"prim_path", "position",
         # "world_state", "collider"}
@@ -2604,30 +2633,105 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
-    def _reset_world(self) -> None:
+    _reset_epoch = 0  # bumped by every world reset (class default: tests build managers without __init__)
+    _world_reset_ran = True  # False while world.reset() is running or if it raised
+    _in_reset = False  # True while a world reset is running (re-entrancy guard)
+
+    def _notify_world_reset(self, user: bool, phase: str = "after") -> None:
+        """Run the world-reset hooks on every handle that defines them.
+
+        ``phase="before"`` calls ``before_world_reset(user=...)`` ahead of
+        ``world.reset()``; ``phase="after"`` calls ``on_world_reset(user=...)``
+        once the reset and the shared-articulation fix-ups are done. Both take
+        ``user`` (True for the user-facing ``reset`` DoCommand, False for
+        internal resets). One failing hook must not abort the reset or starve
+        the other hooks."""
+        name = "before_world_reset" if phase == "before" else "on_world_reset"
+        for _, handle in list(self._handles.values()):
+            hook = getattr(handle, name, None)
+            if hook is None:
+                continue
+            try:
+                if _accepts_user(hook):
+                    hook(user=user)
+                else:  # an older hook, ``def on_world_reset(self)``
+                    hook()
+            except Exception:
+                LOGGER.exception("%s hook failed for %r", name, handle)
+
+    def _guarded_reset(self, user: bool, body: Callable[[], None]) -> bool:
+        """Run before hooks, ``body`` (the reset itself), then after hooks.
+
+        The after hooks run if the reset itself completed, even when a later
+        fix-up in ``body`` raises; the error still propagates. If
+        ``world.reset()`` itself raised, no reset happened and the after hooks
+        are skipped (``body`` reports this through ``_world_reset_ran``), so a
+        before hook is not guaranteed an after hook. A reset requested while
+        one is running (a hook that spawns a component, say) is logged and skipped rather than recursed into.
+        Returns True if the reset ran, False if it was skipped as nested."""
+        if self._in_reset:
+            LOGGER.warning("world reset requested during a world reset; skipping the nested reset")
+            return False
+        self._in_reset = True
+        self._world_reset_ran = True
+        try:
+            self._notify_world_reset(user, "before")
+            try:
+                body()
+            finally:
+                if self._world_reset_ran:
+                    self._notify_world_reset(user, "after")
+                else:
+                    LOGGER.warning("world.reset() failed; skipping the on_world_reset hooks")
+        finally:
+            self._in_reset = False
+        return True
+
+    def _reset_world(self, user: bool = False) -> bool:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
         arm gains, and every arm's DOF indices (a gripper can add DOFs ahead of
-        a sibling arm's joints)."""
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, IsaacArmHandle):
-                handle._target = None
-                handle._commanded = None
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, SuctionGripperHandle):
-                handle.on_world_reset()  # a joint to a respawned prop would yank it
-        swerve = [h for _, h in list(self._handles.values()) if isinstance(h, SwerveBaseHandle)]
-        for handle in swerve:  # before: no physics step during the reset drives a stale goal
-            handle.on_world_reset()
-        self.world.reset()
-        for handle in swerve:  # after: brake where the reset put the wheels
-            handle.on_world_reset()
-        self._restore_shared_base_gains()
-        for _, handle in list(self._handles.values()):
-            if isinstance(handle, IsaacArmHandle):
-                handle.refresh_dofs()
-        self._reinitialize_contact_views()
+        a sibling arm's joints).
+
+        Handles may define ``before_world_reset(self, user=False)`` (called
+        before world.reset()) and ``on_world_reset(self, user=False)`` (called
+        after the fix-ups, even if they raise). The after hook is NOT called
+        when ``world.reset()`` itself raises, so a hook must not rely on
+        before/after pairing: state set in ``before_world_reset`` must also be
+        recoverable without ``on_world_reset``. ``self._in_reset`` is False
+        again once the reset is over (including after a failure), which is
+        how a hook can detect that. Hooks are isolated from each other; a nested _reset_world from a hook is skipped with a warning and
+        returns False (True if the reset ran)."""
+
+        def body() -> None:
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, IsaacArmHandle):
+                    handle._target = None
+                    handle._commanded = None
+            self._world_reset_ran = False
+            self.world.reset()
+            self._world_reset_ran = True
+            # cached per-sensor state (a range sensor's own-robot links) is stale
+            self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1
+            self._restore_shared_base_gains()
+            for _, handle in list(self._handles.values()):
+                if isinstance(handle, IsaacArmHandle):
+                    handle.refresh_dofs()
+            self._reinitialize_contact_views()
+
+        return self._guarded_reset(user, body)
+
+    def _reset_world_for_spawn(self, what: str) -> None:
+        """Internal reset a spawn needs to rebuild PhysX state. If it is
+        skipped because a reset is already running, say so: the component is
+        about to be used without the rebuild."""
+        if not self._reset_world():
+            LOGGER.warning(
+                "%s: the world reset it needs was skipped (nested in another reset); "
+                "the component may be used without its PhysX rebuild",
+                what,
+            )
 
     def _reinitialize_contact_views(self) -> None:
         """world.reset() leaves a gripper's RigidContactView (not in
@@ -2647,13 +2751,14 @@ class SimManager:
             LOGGER.info("re-initialized %d gripper contact view(s) after reset", rebuilt)
 
     def reset(self) -> None:
+        """The user-facing reset (world ``reset`` DoCommand). Internal resets
+        (component spawns) call ``_reset_world()`` with user=False. Mock mode
+        has no world to reset but runs the same hooks on the sim loop."""
         self._require_booted()
-        if not self.mock:
-            self.run(self._reset_world)
+        if self.mock:
+            self.run(lambda: self._guarded_reset(True, lambda: None))
         else:
-            for _, handle in list(self._handles.values()):
-                if isinstance(handle, SuctionGripperHandle):
-                    handle.on_world_reset()
+            self.run(lambda: self._reset_world(user=True))
 
     def sim_time_s(self) -> float:
         """Simulator seconds since boot; safe to call from any thread."""
@@ -2728,7 +2833,8 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(f"/World/{name}")
+            # _spawn_prop already normalized the ops; don't rewrite them while playing
+            else self._isaac.SingleXFormPrim(f"/World/{name}", reset_xform_properties=False)
         )
         target.set_world_pose(position=list(position), orientation=list(orientation))
         for setter_name in ("set_linear_velocity", "set_angular_velocity"):
@@ -2760,7 +2866,8 @@ class SimManager:
             target = (
                 scene_object
                 if scene_object is not None
-                else self._isaac.SingleXFormPrim(f"/World/{prim_name}")
+                # a read: don't let the wrapper rewrite the prop's xform ops while playing
+                else self._isaac.SingleXFormPrim(f"/World/{prim_name}", reset_xform_properties=False)
             )
             position, orientation = target.get_world_pose()
             return {
@@ -2774,6 +2881,13 @@ class SimManager:
             "orientation_wxyz": list(pose["orientation_wxyz"]),
         }
 
+    @staticmethod
+    def _refuse_scale_platform(name: str, spec: dict[str, Any]) -> None:
+        if spec.get("scale_platform"):
+            raise ValueError(
+                f"{name!r} is a scale's platform: move it by changing the scale's frame"
+            )
+
     def set_prop_pose(
         self,
         name: str,
@@ -2781,7 +2895,8 @@ class SimManager:
         orientation: Sequence[float],
     ) -> dict[str, Any]:
         self._require_booted()
-        prim_name, _spec = self._prop_spec(name)
+        prim_name, spec = self._prop_spec(name)
+        self._refuse_scale_platform(name, spec)
         pos = _vector3(position, "position")
         ori = _quaternion(orientation, "orientation_wxyz")
 
@@ -2797,6 +2912,8 @@ class SimManager:
     def park_props(self, names: Sequence[str]) -> dict[str, Any]:
         self._require_booted()
         registered = [self._prop_spec(str(name)) for name in names]
+        for name, spec in zip(names, [r[1] for r in registered]):
+            self._refuse_scale_platform(str(name), spec)
 
         def park() -> dict[str, Any]:
             poses: dict[str, Any] = {}
@@ -2849,6 +2966,8 @@ class SimManager:
             self._added_usd[name] = entry
             self._obstacle_colliders.pop(name, None)
             self._obstacle_meshes.pop(name, None)
+            # a referenced asset may bring colliders: a scale's view is stale
+            self._reset_for_collider_edit()
 
         self.run(_add, timeout=60.0)
 
@@ -2868,6 +2987,7 @@ class SimManager:
                     self._remove_obstacle_prim(spec.name)
                 self._author_obstacle(spec)
             self._obstacles[spec.name] = (token, spec)
+            self._reset_for_collider_edit()
 
         self.run(_add, timeout=60.0)
         return token
@@ -2885,8 +3005,21 @@ class SimManager:
             del self._obstacles[name]
             if not self.mock:
                 self._remove_obstacle_prim(name)
+                self._reset_for_collider_edit()
 
         self.run(_remove, timeout=60.0)
+
+    def _reset_for_collider_edit(self) -> None:
+        """Sim thread. A collider added or removed while playing leaves tensor
+        views stale; a scale's contact view is one. Mark each scale's view
+        stale: the scale re-initializes it on its next read (the view builds
+        its own simulation view, so no world reset). Arms, props and suction
+        are untouched, and configs without a scale are unchanged."""
+        if self.mock:
+            return
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, ScaleHandle):
+                handle.invalidate()
 
     def obstacle_specs(self) -> dict[str, Any]:
         """The obstacle components in the stage, by name."""
@@ -3060,7 +3193,9 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(prim_path)
+            else self._isaac.SingleXFormPrim(
+                prim_path, reset_xform_properties=False
+            )
         )
         position, orientation = target.get_world_pose()
         return _vector3(position, "position"), _quaternion(
@@ -3420,7 +3555,12 @@ class SimManager:
 
         art = self._isaac.SingleArticulation(prim_path=prim_path, name=name)
         self.world.scene.add(art)
-        _reset_articulation_at_pose(self._reset_world, art, position, orientation)
+        _reset_articulation_at_pose(
+            lambda: self._reset_world_for_spawn("URDF arm spawn"),
+            art,
+            position,
+            orientation,
+        )
         if attrs.get("fixed_base_link"):
             view = getattr(getattr(art, "_articulation_view", None), "_physics_view", None)
             LOGGER.info(
@@ -3747,6 +3887,42 @@ class SimManager:
                 if stage.GetPrimAtPath(path).IsValid():
                     stage.RemovePrim(path)
             raise
+
+    def create_force_torque(self, name: str, attrs: dict[str, Any]) -> "ForceTorqueHandle":
+        """A wrist wrench sensor on an already-created arm. Not cached: a
+        reconfigure restarts the sensor, dropping its tare and filter state."""
+        from .force_torque import (
+            ForceTorqueSpec,
+            isaac_source,
+            mock_source,
+        )
+
+        self._require_booted()
+        spec = ForceTorqueSpec.from_attrs(attrs)
+        entry = self._handles.get(spec.arm)
+        if entry is None or not isinstance(entry[1], ArmHandle):
+            raise ValueError(
+                f"force_torque {name!r}: arm {spec.arm!r} is not attached to the sim"
+            )
+        if not self.mock:
+            arm = entry[1]
+            if not isinstance(arm, IsaacArmHandle):
+                raise ValueError(
+                    f"force_torque {name!r}: arm {spec.arm!r} is not an Isaac arm"
+                )
+            if arm._ee is None:
+                raise ValueError(
+                    f"force_torque {name!r}: set end_effector_prim on arm "
+                    f"{spec.arm!r}; the sensor frame is the arm's end-effector frame"
+                )
+        previous = self._handles.get(name)
+        if previous is not None and isinstance(previous[1], ForceTorqueHandle):
+            previous[1].close()  # a reconfigure: stop the old sampler first
+        source = mock_source(self, spec) if self.mock else isaac_source(self, spec)
+        handle = ForceTorqueHandle(self, spec, source, f"force_torque_{name}")
+        if not self.mock:
+            self.run(handle.attach)
+        self._handles[name] = (dict(attrs), handle)
         return handle
 
     def _create_joint_gripper_isaac(
@@ -3901,7 +4077,7 @@ class SimManager:
             )
         # Editing collision prims invalidates Isaac's live tensor view. Rebuild
         # it before reading DOF names or limits from the articulation wrapper.
-        self._reset_world()
+        self._reset_world_for_spawn("gripper contact-prim edit")
         if contact_view is not None:
             contact_view.initialize()
         articulation = arm._art
@@ -4030,7 +4206,7 @@ class SimManager:
         articulation_view._is_initialized = False
         articulation_view._physics_view = None
         articulation_view._default_joints_state = None
-        self._reset_world()
+        self._reset_world_for_spawn("gripper DOF attach")
         articulation = arm._art
 
         drive_joint = str(meta.get("drive_joint", "finger_joint"))
@@ -4334,6 +4510,96 @@ class SimManager:
 
         self.run(_close, timeout=60.0)
 
+    # ------------------------------------------------------------------
+    # spawner
+    # ------------------------------------------------------------------
+
+    def _add_step_callback(self, key: str, fn: Callable[[float], None]) -> None:
+        """A per-physics-step callback (Isaac refuses a duplicate name)."""
+        if self.mock:
+            self._step_callbacks[key] = fn
+        else:
+            self.world.add_physics_callback(key, fn)
+
+    def _remove_step_callback(self, key: str) -> None:
+        if self.mock:
+            self._step_callbacks.pop(key, None)
+        elif self.world.physics_callback_exists(key):
+            self.world.remove_physics_callback(key)
+
+    def create_spawner(self, name: str, attrs: dict[str, Any]) -> "SpawnerHandle":
+        """Build (or rebuild) a parcel spawner. A rebuild returns the old
+        spawner's parcels to the pool and reuses its authored prims."""
+        from .spawner import SimSpawnerBackend, Spawner, SpawnerHandle, parse_config, pool_names
+
+        self._require_booted()
+        config = parse_config(name, attrs)
+        names = pool_names(name, config.pool_size, _prim_name)
+
+        def build() -> SpawnerHandle:
+            clash = self._handles.get(name)
+            if clash is not None and not hasattr(clash[1], "core"):
+                raise TypeError(f"cached resource {name!r} is not a spawner")
+            have = self._spawner_pools.get(name, 0)
+            shelf = _prim_name(f"{name}_shelf")
+            fresh = names[have:] + ([shelf] if have == 0 else [])
+            taken = [n for n in fresh if n in self._prop_specs]
+            if taken:
+                raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
+            # only now is the rebuild certain to go ahead: a failed one above
+            # leaves the old spawner running. A handle of another kind under
+            # this name was refused above.
+            entry = self._handles.get(name)
+            if entry is not None and hasattr(entry[1], "core"):
+                self._handles.pop(name, None)
+                entry[1].close()
+            slots = max(have, config.pool_size)
+            all_names = pool_names(name, slots, _prim_name)
+            lane = self._spawner_lanes.setdefault(name, len(self._spawner_lanes))
+            seed = self._spawner_seeds.setdefault(name, random.SystemRandom().randrange(2**32))
+            cfg = self.cfg
+            # the default ground plane is a collision half-space to park on;
+            # any other world gets a shelf
+            ground = bool(
+                cfg is not None and cfg.isaac_default_environment
+                and cfg.water is None and not cfg.usd_stage
+            )
+            widest = 0.0  # leftover prims of a larger pool keep their old size
+            for orphan in all_names[config.pool_size:]:
+                scale = self._prop_specs.get(orphan, {}).get("scale")
+                if isinstance(scale, (list, tuple)):
+                    widest = max(widest, *scale)
+            backend = SimSpawnerBackend(self, all_names, shelf)
+            # authoring (creation, or edits to reused prims) is the only time a
+            # spawner touches physics-relevant USD; the reset after it rebuilds
+            # Isaac's physics views, which any such edit invalidates
+            core = Spawner(
+                config, backend, names, shelf_slots=slots, lane=lane, ground=ground,
+                seed=seed, min_edge=widest, in_reset=lambda: self._in_reset,
+            )
+            self._spawner_pools[name] = max(have, config.pool_size)
+            if backend.dirty and not self.mock:
+                # live parcels of other spawners ride it out through their
+                # world-reset hooks
+                self._reset_world()
+            key = f"{name}_spawner"
+            handle = SpawnerHandle(
+                core, self.run, on_close=lambda: self._remove_step_callback(key)
+            )
+            self._add_step_callback(key, handle.on_step)
+            self._handles[name] = (dict(attrs), handle)
+            return handle
+
+        return self.run(build, timeout=120.0)
+
+    def remove_spawner(self, name: str) -> None:
+        """Forget a closed spawner and return its parcels to the pool (its
+        prims stay authored for the next spawner of this name)."""
+        entry = self._handles.get(name)
+        if entry is not None and hasattr(entry[1], "core"):
+            self._handles.pop(name, None)
+            entry[1].close()
+
     def _require_prim(self, prim_path: str) -> None:
         """Raise a helpful error if prim_path doesn't exist in the stage."""
         get_prim = getattr(self._isaac, "get_prim_at_path", None)
@@ -4404,7 +4670,7 @@ class SimManager:
         # an arm attaching later reuses this wrapper instead of re-spawning
         # (which would move the base to the arm's position)
         self._arm_articulations.setdefault(prim_path, robot)
-        self._reset_world()
+        self._reset_world_for_spawn("wheeled base spawn")
         non_wheel = tuple(n for n in robot.dof_names if n not in wheel_joints)
         if non_wheel:
             self._shared_bases.append((robot, prim_path, non_wheel))
@@ -4496,7 +4762,9 @@ class SimManager:
         damping = float(attrs.get("wheel_drive_damping", SWERVE_WHEEL_DAMPING))
         # ponytail: the reset returns the robot to its spawn pose; fine at boot,
         # a jump if the base is reconfigured mid-session
-        _velocity_drives(root, art, wheels, damping, self._reset_world)
+        _velocity_drives(
+            root, art, wheels, damping, lambda: self._reset_world_for_spawn("swerve drive setup")
+        )
         drive = SwerveDrive(
             modules,
             max_linear_mps=float(attrs.get("max_linear_mps", 0.5)),
@@ -4701,6 +4969,469 @@ class SimManager:
                 return handle
         handle = MovementSensorHandle(body, spec)
         self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    # ------------------------------------------------------------------
+    # scale
+    # ------------------------------------------------------------------
+
+    def create_scale(self, name: str, attrs: dict[str, Any]) -> ScaleHandle:
+        """A platform scale: a kinematic box at the frame pose that weighs the
+        contact forces from the dynamic props."""
+        self._require_booted()
+        spec = ScaleSpec.from_attrs(attrs, f"scale {name}")
+        prim_name = _prim_name(name)
+        centre = self._scale_centre(spec)
+
+        # a reconfigure re-runs this with the old handle still attached: Isaac
+        # refuses a second physics callback of the same name, so detach first
+        old = self._handles.pop(name, None)
+        if old is not None and hasattr(old[1], "close"):
+            old[1].close()
+
+        def register() -> None:
+            # on the sim thread, which iterates the props for the world state store
+            existing = self._prop_specs.get(prim_name)
+            if existing is not None and not existing.get("scale_platform"):
+                raise ValueError(f"scale {name}: a prop is already named {prim_name!r}")
+            # the store publishes props flagged world_state, so the platform
+            # shows in the 3D scene as a fixed box at its centre
+            self._prop_specs[prim_name] = {
+                "name": prim_name,
+                "type": "cube",
+                "fixed": True,
+                "scale_platform": True,
+                "world_state": True,
+                "color": list(spec.color),
+                "collider": {"type": "box", "size": list(spec.size_m)},
+                # where the platform lives, so nothing that restores a prop's
+                # spawn pose can send it to the origin
+                "position": centre,
+                "orientation_wxyz": spec.orientation_wxyz,
+            }
+            self._mock_prop_poses[prim_name] = {
+                "position": centre,
+                "orientation_wxyz": spec.orientation_wxyz,
+            }
+            self._obstacle_colliders.pop(prim_name, None)
+
+        self.run(register)
+        if self.mock:
+            handle: ScaleHandle = MockScaleHandle(name, spec)
+        else:
+            handle = self.run(lambda: self._create_scale_isaac(name, spec), timeout=120.0)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    @staticmethod
+    def _scale_centre(spec: ScaleSpec) -> tuple[float, float, float]:
+        """World position of the platform's centre: half its height below the
+        frame, along the frame's own z axis."""
+        down = quat_rotate(spec.orientation_wxyz, (0.0, 0.0, -spec.size_m[2] / 2.0))
+        return tuple(p + d for p, d in zip(spec.position, down))  # type: ignore[return-value]
+
+    def _author_scale_platform(self, spec: ScaleSpec, prim_path: str) -> None:
+        """Sim thread: (re)author the platform prim. A colour change alone does
+        not come through here (the cache key excludes it): it applies on a
+        restart."""
+        import omni.usd
+        from pxr import Gf, PhysxSchema, UsdGeom, UsdPhysics
+
+        stage = omni.usd.get_context().get_stage()
+        cube = UsdGeom.Cube.Define(stage, prim_path)
+        cube.CreateSizeAttr(1.0)
+        cube.CreateDisplayColorAttr([Gf.Vec3f(*spec.color)])
+        xf = UsdGeom.Xformable(cube.GetPrim())
+        _get_or_add_xform_op(
+            xf, UsdGeom.XformOp.TypeTranslate, xf.AddTranslateOp
+        ).Set(Gf.Vec3d(*self._scale_centre(spec)))
+        w, x, y, z = spec.orientation_wxyz
+        _get_or_add_xform_op(xf, UsdGeom.XformOp.TypeOrient, xf.AddOrientOp).Set(
+            Gf.Quatf(w, Gf.Vec3f(x, y, z))
+        )
+        _get_or_add_xform_op(xf, UsdGeom.XformOp.TypeScale, xf.AddScaleOp).Set(
+            Gf.Vec3d(*spec.size_m)
+        )
+        prim = cube.GetPrim()
+        UsdPhysics.CollisionAPI.Apply(prim)
+        UsdPhysics.RigidBodyAPI.Apply(prim).CreateKinematicEnabledAttr(True)
+        physx_collision = PhysxSchema.PhysxCollisionAPI.Apply(prim)
+        physx_collision.CreateRestOffsetAttr(GRASP_REST_OFFSET_M)
+        physx_collision.CreateContactOffsetAttr(GRASP_CONTACT_OFFSET_M)
+
+    def _create_scale_isaac(self, name: str, spec: ScaleSpec) -> ScaleHandle:
+        """Sim thread. Author the platform as a kinematic rigid body (the
+        tensor contact view only reads rigid bodies; a kinematic one never
+        moves), then rebuild the physics view with a world reset, as the
+        Lite 6 gripper does after it edits colliders: that puts every prop
+        back at its spawn pose."""
+        prim_name = _prim_name(name)
+        prim_path = f"/World/{prim_name}"
+        key = (spec.size_m, spec.position, spec.orientation_wxyz)
+        cached = self._scale_platforms.get(prim_name)
+        authored = cached is None or cached[0] != key  # else unchanged since the last close
+        if authored:
+            self._author_scale_platform(spec, prim_path)
+        paths = self._scale_filter_paths()
+        if not paths:
+            LOGGER.warning("scale %s: there are no dynamic props to weigh", name)
+        try:
+            self._keep_bodies_awake(name, paths)
+        except Exception:
+            LOGGER.exception("scale %s: could not disable sleeping on the props", name)
+        try:
+            return self._finish_scale(name, spec, prim_name, prim_path, key, cached, authored, paths)
+        except BaseException:
+            # no handle will be registered, so nothing else releases the bodies
+            try:
+                self._release_bodies(name)
+            except Exception:
+                LOGGER.exception("scale %s: could not restore the sleep thresholds", name)
+            raise
+
+    def _finish_scale(
+        self,
+        name: str,
+        spec: ScaleSpec,
+        prim_name: str,
+        prim_path: str,
+        key: Any,
+        cached: Any,
+        authored: bool,
+        paths: list[str],
+    ) -> ScaleHandle:
+        """Sim thread: build or reuse the contact view and attach the handle."""
+        cached_view = cached[1] if cached is not None and cached[0] == key else None
+        state: dict[str, Any] = {"view": cached_view, "paths": cached[2] if cached else []}
+        if cached_view is not None and state["paths"] == paths:
+            # reused after a close: a view from before the close may be stale
+            try:
+                cached_view.initialize()
+            except Exception:
+                LOGGER.exception("scale %s: cached contact view is stale; rebuilding", name)
+                state["view"] = None
+        else:
+            state["view"] = None
+        if state["view"] is None:
+            self._build_scale_view(prim_name, prim_path, paths, state)
+        if authored and state["view"] is None:
+            # a new collider edited physics USD while playing: reset even when
+            # there is no view to build (the filter list is empty), or the
+            # tensor views go stale
+            self._reset_world()
+        self._scale_platforms[prim_name] = (key, state["view"], state["paths"])
+        return self._attach_scale(name, spec, prim_name, prim_path, state)
+
+    def _scale_filter_paths(self) -> list[str]:
+        """The rigid bodies a scale weighs: those of the world's non-fixed
+        props (unlike MuJoCo, which weighs any contact). A cube prop is the
+        body at /World/<name>; a usd prop contributes the dynamic rigid body on
+        its root or on its descendants, and nothing when it has none (scenery:
+        the contact view only reads rigid bodies, and one bad path fails it for
+        every prop)."""
+        paths: list[str] = []
+        for prop_name, prop in self._prop_specs.items():
+            if prop.get("fixed"):
+                continue
+            if str(prop.get("type", "cube")) == "cube":
+                paths.append(f"/World/{prop_name}")
+            else:
+                paths.extend(self._rigid_bodies_under(f"/World/{prop_name}"))
+        return paths
+
+    def _rigid_bodies_under(self, prim_path: str) -> list[str]:
+        """Sim thread: the dynamic (non-kinematic) rigid bodies at `prim_path`,
+        or, if it is not one itself, on its descendants."""
+        from pxr import Usd, UsdPhysics
+
+        root = self.world.stage.GetPrimAtPath(prim_path)
+        if not root or not root.IsValid():
+            return []
+        candidates = (
+            [root]
+            if root.HasAPI(UsdPhysics.RigidBodyAPI)
+            else [
+                p
+                for p in Usd.PrimRange(root)
+                if p != root and p.HasAPI(UsdPhysics.RigidBodyAPI)
+            ]
+        )
+        return [
+            str(p.GetPath())
+            for p in candidates
+            if not UsdPhysics.RigidBodyAPI(p).GetKinematicEnabledAttr().Get()
+        ]
+
+    def _keep_bodies_awake(
+        self, owner: str, paths: list[str], apply_api: Callable[[Any], Any] | None = None
+    ) -> None:
+        """Sim thread. PhysX stops reporting contacts for a sleeping body, so a
+        parcel left on the platform would drift to 0 kg. A zero sleep threshold
+        keeps the bodies a scale weighs (and only those) awake; the threshold
+        authored before is saved and put back by `_release_bodies`. Edits
+        physics USD while playing: the scale's own view build resets the
+        world (a re-add that reuses its view does not), and the new threshold
+        is read at the next reset. `apply_api` maps a prim to its
+        PhysxRigidBodyAPI (injected in tests)."""
+        if apply_api is None:
+            from pxr import PhysxSchema
+
+            apply_api = PhysxSchema.PhysxRigidBodyAPI.Apply
+        stage = self.world.stage
+        for path in paths:
+            prim = stage.GetPrimAtPath(path)
+            if not prim or not prim.IsValid():
+                continue
+            api = apply_api(prim)
+            saved = self._sleep_saved.get(path)
+            if saved is None:
+                attr = api.GetSleepThresholdAttr()
+                previous = (
+                    attr.Get() if attr and attr.IsValid() and attr.HasAuthoredValue() else None
+                )
+                saved = self._sleep_saved[path] = [previous, set()]
+            saved[1].add(owner)
+            attr = api.CreateSleepThresholdAttr()
+            if attr.Get() != 0.0:
+                attr.Set(0.0)
+
+    def _release_bodies(
+        self, owner: str, apply_api: Callable[[Any], Any] | None = None
+    ) -> None:
+        """Sim thread. Put back the sleep threshold each body had before the
+        scales weighing it, once the last of them is gone."""
+        if apply_api is None:
+            from pxr import PhysxSchema
+
+            apply_api = PhysxSchema.PhysxRigidBodyAPI.Apply
+        for path, (previous, owners) in list(self._sleep_saved.items()):
+            owners.discard(owner)
+            if owners:
+                continue
+            del self._sleep_saved[path]
+            prim = self.world.stage.GetPrimAtPath(path)
+            if not prim or not prim.IsValid():
+                continue
+            attr = apply_api(prim).GetSleepThresholdAttr()
+            if previous is None:
+                attr.Clear()
+            else:
+                attr.Set(previous)
+
+    def _make_scale_view(self, prim_name: str, prim_path: str, paths: list[str]) -> Any:
+        """Sim thread. A contact view over `paths`, not yet initialized (None
+        when there are no props to weigh). Needs no physics view, so it is safe
+        to build before a reset."""
+        if not paths:
+            return None
+        return self._isaac.RigidContactView(
+            prim_paths_expr=[prim_path],
+            filter_paths_expr=[paths],
+            name=f"{prim_name}_contacts",
+        )
+
+    def _build_scale_view(
+        self, prim_name: str, prim_path: str, paths: list[str], state: dict[str, Any]
+    ) -> None:
+        """Sim thread. (Re)create the contact view over `paths` and initialize
+        it; a new collider or filter list invalidates the live physics view,
+        so this resets the world (an internal reset) first."""
+        state["paths"] = paths
+        view = self._make_scale_view(prim_name, prim_path, paths)
+        if view is None:
+            state["view"] = None
+            return
+        self._reset_world()
+        view.initialize()
+        state["view"] = view
+
+    def _attach_scale(
+        self,
+        name: str,
+        spec: ScaleSpec,
+        prim_name: str,
+        prim_path: str,
+        state: dict[str, Any],
+    ) -> ScaleHandle:
+        """Sim thread. Build the handle and register its physics callback."""
+        up = quat_rotate(spec.orientation_wxyz, (0.0, 0.0, 1.0))
+        callback = f"scale:{name}"
+
+        def load() -> float | None:
+            view = state["view"]
+            if view is None:
+                return 0.0
+            if state.get("stale"):
+                # a collider edit: re-initialize before reading. A failure
+                # raises (a missed step) and is retried with a backoff (1, 2,
+                # 4 ... steps, capped at about 1 s of sim time), logged once
+                if state.get("skip", 0) > 0:
+                    state["skip"] -= 1
+                    return None
+                try:
+                    view.initialize()
+                except Exception as e:
+                    fails = state["fails"] = state.get("fails", 0) + 1
+                    cap = max(1, round(1.0 / float(self.world.get_physics_dt())))
+                    state["skip"] = min(2 ** (fails - 1), cap)
+                    if fails == 1:
+                        LOGGER.warning(
+                            "scale %s: re-initializing its contact view failed, retrying: %s",
+                            name,
+                            e,
+                        )
+                    raise
+                state["stale"] = False
+                if state.get("fails"):
+                    LOGGER.info("scale %s: contact view re-initialized after %d failures", name, state["fails"])
+                state["fails"] = state["skip"] = 0
+            import numpy as np
+
+            forces = view.get_contact_force_matrix(dt=float(self.world.get_physics_dt()))
+            if forces is None:
+                return None
+            if hasattr(forces, "detach"):
+                forces = forces.detach().cpu().numpy()
+            elif hasattr(forces, "numpy"):
+                forces = forces.numpy()
+            total = np.asarray(forces, dtype=float).reshape(-1, 3).sum(axis=0)
+            # Only the component along the platform's normal is weight (side
+            # friction is not). abs(), not a signed sum clamped at 0: which
+            # sign a resting block produces depends on which body the view
+            # reports forces on, and the code path doesn't pin that down (the
+            # verified Isaac result, +0.03 kg, was obtained with abs).
+            return abs(float(np.dot(total, up))) / GRAVITY
+
+        def reinitialize() -> None:
+            # on_world_reset: world.reset() leaves the view stale
+            if state["view"] is not None:
+                state["view"].initialize()
+                state["stale"] = False
+                state["fails"] = state["skip"] = 0
+
+        def invalidate() -> None:
+            state["stale"] = True
+
+        def detach() -> None:
+            self.run(lambda: self.world.remove_physics_callback(callback))
+
+        handle = ScaleHandle(name, spec, load, reinitialize, detach, invalidate)
+        self.world.add_physics_callback(callback, handle.on_step)
+        return handle
+
+    def remove_scale(self, name: str, handle: ScaleHandle | None = None) -> None:
+        """Forget a closed scale and stop its physics callback. The platform
+        prim stays in the stage (it can't be re-spawned without a restart), so
+        it keeps colliding; a re-added scale of the same shape reuses it. With
+        `handle`, do nothing if a newer scale of that name has replaced it."""
+        entry = self._handles.get(name)
+        if handle is not None and (entry is None or entry[1] is not handle):
+            return
+        self._handles.pop(name, None)
+        if entry is not None and not self.mock:
+            entry[1].close()
+        prim_name = _prim_name(name)
+
+        def drop() -> None:
+            # the world state store publishes _prop_specs: stop showing it
+            spec = self._prop_specs.get(prim_name)
+            if spec is not None and spec.get("scale_platform"):
+                del self._prop_specs[prim_name]
+                self._mock_prop_poses.pop(prim_name, None)
+            if not self.mock:
+                try:
+                    self._release_bodies(name)
+                except Exception:
+                    LOGGER.exception("scale %s: could not restore the sleep thresholds", name)
+
+        self.run(drop)
+
+
+    def base_mount_prim(self, name: str) -> Optional[str]:
+        """Prim a sensor framed under base `name` rides on: its chassis_link
+        under its prim_path (an asset base defaults to the asset's, else
+        "chassis"; swerve bases to "base_link"). None when `name` is not a
+        configured base. Raises ValueError for a usd_path / prim_path base with
+        no chassis_link: its root Xform does not move, so there is no body to
+        mount on."""
+        entry = self._handles.get(name)
+        if entry is None or not isinstance(entry[1], BaseHandle):
+            return None
+        attrs = entry[0]
+        root = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+        if attrs.get("chassis_link"):
+            link = attrs["chassis_link"]
+        elif "swerve_modules" in attrs:
+            link = "base_link"
+        elif attrs.get("asset"):
+            # the chassis body the base drives (the root Xform does not move), as
+            # _create_base_isaac finds it for its markers
+            meta = KNOWN_ASSETS.get(str(attrs["asset"]), {})
+            link = meta.get("chassis_link", "chassis")
+        else:
+            raise ValueError(
+                f'base "{name}" has no asset or chassis_link, so there is no moving '
+                'body to mount on (its root prim does not move): set "chassis_link" '
+                'on the base, or set the sensor\'s "parent_prim"'
+            )
+        return f"{root}/{link}"
+
+    def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
+        from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec
+
+        self._require_booted()
+        spec = RangeSpec.from_attrs(attrs)
+        if self.mock:
+            handle: "RangeSensorHandle" = MockRangeSensorHandle(spec)
+        else:
+            def build() -> "RangeSensorHandle":
+                self._require_prim(spec.parent_prim)
+                return IsaacRangeSensorHandle(self, spec, name)
+
+            handle = self.run(build)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    def component_prim(self, name: str) -> Optional[str]:
+        """Prim a component named `name` stands for, to frame a sensor on or
+        to leave out of its beam: a base's root, else the prop or prim_path its
+        attributes name, else a world prop / added usd of that name. None when
+        nothing is known by that name."""
+        entry = self._handles.get(name)
+        if entry is not None:
+            attrs, handle = entry
+            if isinstance(handle, BaseHandle):
+                return attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+            if attrs.get("prop"):
+                return f"/World/{_prim_name(str(attrs['prop']))}"
+            if attrs.get("prim_path"):
+                return str(attrs["prim_path"])
+        if _prim_name(name) in self._prop_specs:
+            return f"/World/{_prim_name(name)}"
+        added = self._added_usd.get(name)
+        return str(added["prim_path"]) if added else None
+
+    def create_photo_eye(self, name: str, attrs: dict[str, Any]) -> "PhotoEyeHandle":
+        from .photo_eye import IsaacPhotoEyeHandle, MockPhotoEyeHandle, PhotoEyeSpec
+
+        self._require_booted()
+        spec = PhotoEyeSpec.from_attrs(attrs)
+        old = self._handles.get(name)
+        if self.mock:
+            handle: "PhotoEyeHandle" = MockPhotoEyeHandle(spec)
+        else:
+            def build() -> "PhotoEyeHandle":
+                self._require_prim(spec.beam.parent_prim)
+                eye = IsaacPhotoEyeHandle(self, spec, name)
+                self.world.add_physics_callback(eye.callback_name, eye.on_physics_step)
+                return eye
+
+            handle = self.run(build)
+        self._handles[name] = (dict(attrs), handle)
+        # reconfigure: the new eye is built, so a failed build keeps the old one
+        # running; its callback has its own name, so closing it leaves the new one
+        if old is not None and old[1] is not handle and hasattr(old[1], "close"):
+            old[1].close()
         return handle
 
 
@@ -6286,8 +7017,9 @@ class SuctionGripperHandle(GripperHandle):
             "payload_unknown": bool(self._held) and self._payload_unknown,
         }
 
-    def on_world_reset(self) -> None:
-        """Sim thread (or the mock): drop any attachment before a reset."""
+    def before_world_reset(self, user: bool = False) -> None:
+        """Sim thread (or the mock): drop any attachment before a reset; a
+        joint to a respawned prop would yank it."""
         self._release()
 
     def release_prop(self, prop: str) -> None:
@@ -6449,8 +7181,13 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
     def _tip_pose(self):
         from .spatial import quat_rotate
 
+        # reset_xform_properties=False: the default rewrites the prim's xform
+        # ops, a stage edit that makes PhysX drop the cup's collider while
+        # playing and invalidates every tensor view (the next prop read fails)
         position, rotation = _pose_floats(
-            self._sim._isaac.SingleXFormPrim(self._cup).get_world_pose()
+            self._sim._isaac.SingleXFormPrim(
+                self._cup, reset_xform_properties=False
+            ).get_world_pose()
         )
         shift = quat_rotate(rotation, (0.0, 0.0, self._params["cup_height_m"]))
         return tuple(position[i] + shift[i] for i in range(3)), tuple(rotation)
@@ -6496,13 +7233,17 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
 
         isaac = self._sim._isaac
         link_position, link_rotation = _pose_floats(
-            isaac.SingleXFormPrim(self._parent).get_world_pose()
+            isaac.SingleXFormPrim(
+                self._parent, reset_xform_properties=False
+            ).get_world_pose()
         )
         if body == f"/World/{prop}":
             body_position, body_rotation = self._sim._obstacle_pose(prop, body)
         else:
             body_position, body_rotation = _pose_floats(
-                isaac.SingleXFormPrim(body).get_world_pose()
+                isaac.SingleXFormPrim(
+                    body, reset_xform_properties=False
+                ).get_world_pose()
             )
         # the body's pose in the link frame, so nothing jumps when the joint appears
         local_position, local_rotation = pose_in_frame(
@@ -7177,7 +7918,16 @@ class SwerveBaseHandle(BaseHandle):
         with self._lock:
             self._drive.set_velocity(-float(left_mps), float(linear_mps), float(angular_rps))
 
-    def on_world_reset(self) -> None:
+    def before_world_reset(self, user: bool = False) -> None:
+        """Clear motion state before world.reset() so no physics step during
+        the reset drives a stale goal."""
+        self._clear_motion_state()
+
+    def on_world_reset(self, user: bool = False) -> None:
+        """Brake where the reset put the wheels."""
+        self._clear_motion_state()
+
+    def _clear_motion_state(self) -> None:
         with self._lock:
             self._drive.reset()
             self._brake = None
