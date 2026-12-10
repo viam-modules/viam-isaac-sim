@@ -880,13 +880,23 @@ def _reset_articulation_at_pose(
     articulation.set_world_pose(**pose)
 
 
+# A start value this far past a joint limit (degrees, or mm for a prismatic
+# joint) is clamped to the limit with a warning; further out is an error.
+# URDF limits are often rounded (3.14 rad is 179.909 deg), so a configured
+# 180 must keep working.
+INITIAL_POSE_LIMIT_TOLERANCE_DEG = 1.0
+INITIAL_POSE_LIMIT_TOLERANCE_MM = 1.0
+
+
 def _validate_initial_joint_state(
     asset_prim: Any, joint_names: Sequence[str], positions_deg: Sequence[float]
-) -> list[Any]:
+) -> tuple[list[Any], list[float]]:
     """Check an initial pose against the stage without writing anything: one
     value per joint, every joint present under the prim, every joint revolute
     (degrees) or prismatic (mm, Viam's unit), and every value within the
-    joint's limits. Returns the joint prims in joint_names order."""
+    joint's limits (a value within the tolerance past a limit is clamped to
+    it, with a warning). Returns the joint prims in joint_names order and the
+    values to use, clamped where needed."""
     from pxr import Usd, UsdPhysics
 
     if len(positions_deg) != len(joint_names):
@@ -900,6 +910,7 @@ def _validate_initial_joint_state(
         if prim.IsA(UsdPhysics.Joint)
     }
     found = []
+    values = []
     for name, value in zip(joint_names, positions_deg):
         joint = joints.get(name)
         if joint is None:
@@ -912,15 +923,17 @@ def _validate_initial_joint_state(
                 f"initial_joint_positions_deg: joint {name!r} is neither revolute "
                 "nor prismatic"
             )
-        _check_initial_value_in_limits(joint, name, float(value))
+        values.append(_check_initial_value_in_limits(joint, name, float(value)))
         found.append(joint)
-    return found
+    return found, values
 
 
-def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> None:
-    """Raise if value (degrees, or mm for a prismatic joint) lies outside the
-    joint's USD limits. A joint with no finite limits, or with lower >= upper
-    (which USD reads as unlimited), accepts any value."""
+def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> float:
+    """Return value (degrees, or mm for a prismatic joint) if it lies within
+    the joint's USD limits. A value past a limit by no more than
+    INITIAL_POSE_LIMIT_TOLERANCE_* is clamped to the limit with a warning;
+    anything further raises. A joint with no finite limits, or with
+    lower >= upper (which USD reads as unlimited), accepts any value."""
     from pxr import UsdPhysics
 
     slide = joint.IsA(UsdPhysics.PrismaticJoint)
@@ -928,20 +941,30 @@ def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> None:
     lower = schema.GetLowerLimitAttr().Get()
     upper = schema.GetUpperLimitAttr().Get()
     if lower is None or upper is None:
-        return
+        return value
     lower, upper = float(lower), float(upper)
     if not (math.isfinite(lower) and math.isfinite(upper)) or lower >= upper:
-        return
+        return value
     scale = _stage_meters_per_unit(joint) * 1000.0 if slide else 1.0  # to mm / degrees
     low, high = lower * scale, upper * scale
     margin = 1e-6 * max(1.0, abs(low), abs(high))
-    if not (low - margin <= value <= high + margin):
-        unit = "mm" if slide else "deg"
-        raise ValueError(
-            f"initial_joint_positions_deg: joint {name!r} value {value:g} {unit} "
-            f"is outside its limits [{low:g}, {high:g}] {unit} "
-            "(prismatic joints take mm, revolute joints degrees)"
+    if low - margin <= value <= high + margin:
+        return value
+    unit = "mm" if slide else "deg"
+    tolerance = INITIAL_POSE_LIMIT_TOLERANCE_MM if slide else INITIAL_POSE_LIMIT_TOLERANCE_DEG
+    if low - tolerance <= value <= high + tolerance:
+        clamped = min(max(value, low), high)
+        LOGGER.warning(
+            "initial_joint_positions_deg: joint %r value %g %s is past its limit "
+            "[%g, %g] %s; clamped to %g",
+            name, value, unit, low, high, unit, clamped,
         )
+        return clamped
+    raise ValueError(
+        f"initial_joint_positions_deg: joint {name!r} value {value:g} {unit} "
+        f"is outside its limits [{low:g}, {high:g}] {unit} "
+        "(prismatic joints take mm, revolute joints degrees)"
+    )
 
 
 def _author_initial_joint_state(
@@ -951,11 +974,13 @@ def _author_initial_joint_state(
     a revolute joint, stage units for a prismatic one, from Viam's mm).
     PhysX starts the arm there, and Isaac derives the post-reset joint state
     from the drive targets, so world.reset() returns here too. Validates
-    everything first, so a bad pose writes nothing."""
+    everything first, so a bad pose writes nothing. Returns the values written
+    (degrees, or mm for a prismatic joint), clamped to the limits where they
+    were within the tolerance past one."""
     from pxr import PhysxSchema, UsdPhysics
 
-    joints = _validate_initial_joint_state(asset_prim, joint_names, positions_deg)
-    for joint, value in zip(joints, positions_deg):
+    joints, values = _validate_initial_joint_state(asset_prim, joint_names, positions_deg)
+    for joint, value in zip(joints, values):
         if joint.IsA(UsdPhysics.PrismaticJoint):
             # Viam mm -> stage units (USD linear drives and joint state use them)
             kind = "linear"
@@ -966,6 +991,7 @@ def _author_initial_joint_state(
         state = PhysxSchema.JointStateAPI.Apply(joint, kind)
         state.CreatePositionAttr(native)
         state.CreateVelocityAttr(0.0)
+    return values
 
 
 def _stage_meters_per_unit(prim: Any) -> float:
@@ -3382,6 +3408,8 @@ class SimManager:
                 # The robot is live and not ours to disturb: author the USD
                 # and default state only, no joint writes.
                 pose = self._check_shared_initial_pose(name, attrs, meta, prim_path)
+                if pose is not None:  # seed the handle from the clamped values
+                    attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
                 handle = self._isaac_arm_handle(
                     name, attrs, meta, shared, prim_path, link_base=True
                 )
@@ -3391,6 +3419,8 @@ class SimManager:
                 self._arm_usd_owners[prim_path] = name
                 return handle
             pose = self._check_shared_initial_pose(name, attrs, meta, prim_path)
+            if pose is not None:  # seed the handle from the clamped values
+                attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
             handle = self._isaac_arm_handle(
                 name, attrs, meta, shared, prim_path, link_base=True
             )
@@ -3416,11 +3446,14 @@ class SimManager:
                     f"arm {name!r}: initial_joint_positions_deg needs joint_names "
                     "or a known asset so the joint order is defined"
                 )
-            _author_initial_joint_state(
-                self._isaac.get_prim_at_path(prim_path),
-                joint_order,
-                [float(v) for v in initial_deg],
-            )
+            attrs = {  # the handle seeds from the values as clamped to the limits
+                **attrs,
+                "initial_joint_positions_deg": _author_initial_joint_state(
+                    self._isaac.get_prim_at_path(prim_path),
+                    joint_order,
+                    [float(v) for v in initial_deg],
+                ),
+            }
 
         # Set the base pose directly on the USD prim. The `position=` /
         # `orientation=` kwargs on SingleArticulation don't persist across the
@@ -3498,7 +3531,7 @@ class SimManager:
                 "or a known asset so the joint order is defined"
             )
         degrees = [float(v) for v in initial_deg]
-        _validate_initial_joint_state(
+        _, degrees = _validate_initial_joint_state(
             self._isaac.get_prim_at_path(prim_path), joint_order, degrees
         )
         return list(joint_order), degrees

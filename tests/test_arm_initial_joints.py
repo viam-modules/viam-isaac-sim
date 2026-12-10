@@ -199,7 +199,7 @@ def test_prismatic_value_outside_the_limits_is_rejected_with_nothing_written(aut
     with pytest.raises(ValueError, match=r"rail_joint.*13000 mm.*limits \[0, 2000\] mm"):
         _author_initial_joint_state(root, ["rail_joint"], [13000.0])
     with pytest.raises(ValueError, match="rail_joint"):
-        _author_initial_joint_state(root, ["rail_joint"], [-1.0])
+        _author_initial_joint_state(root, ["rail_joint"], [-2.0])
     assert authored == {}
 
 
@@ -219,6 +219,80 @@ def test_revolute_value_outside_the_limits_is_rejected(authored):
     assert authored[("rail_joint", "drive:angular.target")] == 90.0
 
 
+# A URDF limit of 3.14 rad is 179.909 deg: a configured 180 worked before limits
+# were checked, so a value just past a limit is clamped (with a warning), not
+# rejected. Anything further out still raises.
+ROUNDED_PI_DEG = (-math.degrees(3.14), math.degrees(3.14))
+
+
+def test_value_just_past_a_rounded_revolute_limit_is_clamped_with_a_warning(authored, caplog):
+    root = _rail(ROUNDED_PI_DEG, _RevoluteJoint)
+    with caplog.at_level("WARNING"):
+        written = _author_initial_joint_state(root, ["rail_joint"], [180.0])
+    assert written == pytest.approx([math.degrees(3.14)])
+    assert authored[("rail_joint", "drive:angular.target")] == pytest.approx(math.degrees(3.14))
+    assert authored[("rail_joint", "state:angular.position")] == pytest.approx(math.degrees(3.14))
+    (warning,) = [r for r in caplog.records if r.levelname == "WARNING"]
+    message = warning.getMessage()
+    assert "rail_joint" in message and "180" in message and "179.909" in message
+
+
+def test_value_far_past_a_rounded_revolute_limit_still_raises(authored):
+    root = _rail(ROUNDED_PI_DEG, _RevoluteJoint)
+    with pytest.raises(ValueError, match=r"rail_joint.*200 deg.*limits \[-179.909, 179.909\] deg"):
+        _author_initial_joint_state(root, ["rail_joint"], [200.0])
+    assert authored == {}
+
+
+def test_the_negative_side_is_clamped_too(authored):
+    root = _rail(ROUNDED_PI_DEG, _RevoluteJoint)
+    assert _author_initial_joint_state(root, ["rail_joint"], [-180.0]) == pytest.approx(
+        [-math.degrees(3.14)]
+    )
+
+
+def test_prismatic_value_within_a_millimeter_past_the_limit_is_clamped(authored, caplog):
+    root = _rail((0.0, 2.6))  # meters
+    with caplog.at_level("WARNING"):
+        assert _author_initial_joint_state(root, ["rail_joint"], [2600.5]) == [2600.0]
+    assert authored[("rail_joint", "state:linear.position")] == pytest.approx(2.6)
+    assert any("rail_joint" in r.getMessage() for r in caplog.records)
+    with pytest.raises(ValueError, match="2602 mm"):
+        _author_initial_joint_state(root, ["rail_joint"], [2602.0])
+
+
+def test_the_tolerance_is_the_margin_between_clamping_and_raising(authored, monkeypatch):
+    root = _rail(ROUNDED_PI_DEG, _RevoluteJoint)
+    _author_initial_joint_state(root, ["rail_joint"], [180.0])  # clamped
+    monkeypatch.setattr(sim_manager, "INITIAL_POSE_LIMIT_TOLERANCE_DEG", 0.0)
+    with pytest.raises(ValueError, match="180 deg"):
+        _author_initial_joint_state(root, ["rail_joint"], [180.0])
+    rail = _rail((0.0, 2.6))
+    monkeypatch.setattr(sim_manager, "INITIAL_POSE_LIMIT_TOLERANCE_MM", 0.0)
+    with pytest.raises(ValueError, match="2600.5 mm"):
+        _author_initial_joint_state(rail, ["rail_joint"], [2600.5])
+
+
+def test_float32_rounding_of_a_limit_is_accepted_without_a_warning(authored, caplog):
+    # a float32 limit reads back a hair below the configured 360
+    root = _rail((0.0, 359.99997), _RevoluteJoint)
+    with caplog.at_level("WARNING"):
+        assert _author_initial_joint_state(root, ["rail_joint"], [360.0]) == [360.0]
+    assert not caplog.records
+
+
+def test_spawn_seeds_the_handle_from_the_clamped_pose(monkeypatch):
+    clamped = [v - 1.0 for v in HOME_DEG]
+    calls = _spawn(
+        monkeypatch,
+        {"asset": "ur20", "initial_joint_positions_deg": HOME_DEG},
+        author=lambda degrees: clamped,
+    )
+    assert calls["handle_kwargs"]["initial_target"] == pytest.approx(
+        [math.radians(v) for v in clamped]
+    )
+
+
 @pytest.mark.parametrize(
     "limits",
     [(None, None), (float("-inf"), float("inf")), (0.0, 0.0), (5.0, -5.0)],
@@ -229,9 +303,10 @@ def test_unset_infinite_or_unlimited_limits_accept_any_value(authored, limits):
 
 
 def test_validation_alone_writes_nothing_and_returns_joints_in_order(authored):
-    joints = sim_manager._validate_initial_joint_state(
+    joints, values = sim_manager._validate_initial_joint_state(
         _ur_prim(), UR_JOINT_NAMES, HOME_DEG
     )
+    assert values == HOME_DEG
     assert [j.GetName() for j in joints] == list(UR_JOINT_NAMES)
     assert authored == {}
 
@@ -255,7 +330,7 @@ def test_shared_pose_check_rejects_before_any_handle_or_authoring(authored):
     assert pose == (list(UR_JOINT_NAMES), HOME_DEG)
 
 
-def _spawn(monkeypatch, attrs):
+def _spawn(monkeypatch, attrs, author=None):
     """Run _create_arm_isaac against fakes; return what was authored and the
     kwargs the arm handle was built with."""
     calls = {}
@@ -278,7 +353,10 @@ def _spawn(monkeypatch, attrs):
     monkeypatch.setattr(
         sim_manager,
         "_author_initial_joint_state",
-        lambda prim, names, degrees: calls.update(authored=(prim, names, degrees)),
+        lambda prim, names, degrees: (
+            calls.update(authored=(prim, names, degrees)),
+            list(degrees) if author is None else author(degrees),
+        )[1],
     )
     monkeypatch.setattr(
         sim_manager,
@@ -395,7 +473,7 @@ def test_shared_initial_pose_converts_a_prismatic_joint_to_stage_units(monkeypat
 
     authored = []
     monkeypatch.setattr(
-        sim_manager, "_author_initial_joint_state", lambda prim, names, deg: authored.append(deg)
+        sim_manager, "_author_initial_joint_state", lambda prim, names, deg: (authored.append(deg), list(deg))[1]
     )
     written = {}
     art = SimpleNamespace(
