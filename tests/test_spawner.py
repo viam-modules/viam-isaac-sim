@@ -866,6 +866,107 @@ def test_failed_internal_reset_that_parked_the_bodies_restores_the_live_parcels(
     assert handle.readings()["spawned"] > spawned
 
 
+def _failed_reset(m, name):
+    """world.reset() parks the body, then raises; returns the step callback."""
+
+    def park_then_raise():
+        m._mock_prop_poses[name]["position"] = tuple(m._prop_specs[name]["position"])
+        raise RuntimeError("physics view invalid")
+
+    m.world = SimpleNamespace(reset=park_then_raise)
+    m._reset_world = SimManager._reset_world.__get__(m)
+    with pytest.raises(RuntimeError, match="physics view invalid"):
+        m._reset_world(user=False)
+    return m._step_callbacks["feed_spawner"]
+
+
+def _live_parcel(m, handle, at=(3.0, 3.0, 0.5)):
+    name, _ = handle.spawn_now(force=True)
+    m._mock_prop_poses[name]["position"] = at
+    _record_pose(handle, name)
+    return name
+
+
+def test_recovery_after_a_failed_reset_does_not_move_a_respawned_parcel():
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(interval_s=100, pool_size=1, start_paused=True))
+    name = _live_parcel(m, handle)
+    cb = _failed_reset(m, name)
+    handle.clear()
+    handle.spawn_now(force=True)  # the new parcel is on the infeed
+    fresh = tuple(m._mock_prop_poses[name]["position"])
+    cb(0.1)
+    cb(0.1)
+    assert tuple(m._mock_prop_poses[name]["position"]) == pytest.approx(fresh)
+
+
+def test_recovery_after_a_failed_reset_does_not_move_a_parcel_moved_since():
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(interval_s=100, pool_size=1, start_paused=True))
+    name = _live_parcel(m, handle)
+    cb = _failed_reset(m, name)
+    m._set_prop_pose(name, (1.0, 1.0, 0.7), (1.0, 0.0, 0.0, 0.0))  # a set_prop_pose command
+    cb(0.1)
+    cb(0.1)
+    assert tuple(m._mock_prop_poses[name]["position"]) == pytest.approx((1.0, 1.0, 0.7))
+
+
+def test_recovery_restore_that_raises_is_logged_retried_and_never_escapes(caplog):
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(interval_s=100, pool_size=2, start_paused=True))
+    a = _live_parcel(m, handle, (3.0, 3.0, 0.5))
+    b = _live_parcel(m, handle, (4.0, 3.0, 0.5))
+    live = {a: (3.0, 3.0, 0.5), b: (4.0, 3.0, 0.5)}
+    m.world = SimpleNamespace(reset=lambda: None)
+    m._reset_world = SimManager._reset_world.__get__(m)
+
+    def park_then_raise():
+        for n in live:
+            m._mock_prop_poses[n]["position"] = tuple(m._prop_specs[n]["position"])
+        raise RuntimeError("physics view invalid")
+
+    m.world = SimpleNamespace(reset=park_then_raise)
+    with pytest.raises(RuntimeError):
+        m._reset_world(user=False)
+    cb = m._step_callbacks["feed_spawner"]
+    real = m._set_prop_pose
+    calls = {"n": 0}
+
+    def flaky(prop, position, quat):
+        if prop == a and calls["n"] < 1:
+            calls["n"] += 1
+            raise RuntimeError("views invalid")
+        return real(prop, position, quat)
+
+    m._set_prop_pose = flaky
+    with caplog.at_level("WARNING"):
+        for _ in range(5):
+            cb(0.1)  # must not raise
+    texts = [r.getMessage() for r in caplog.records if r.name.endswith("spawner")]
+    assert texts[0].endswith("the world reset failed; spawning resumes")
+    assert sum("failed; spawning" in t for t in texts) == 1
+    assert sum("raised" in t for t in texts) == 1
+    assert tuple(m._mock_prop_poses[b]["position"]) == pytest.approx(live[b])
+    assert tuple(m._mock_prop_poses[a]["position"]) == pytest.approx(live[a])  # retried
+
+
+def test_recovery_gives_up_after_a_few_steps_when_restore_keeps_raising(caplog):
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(interval_s=100, pool_size=1, start_paused=True))
+    name = _live_parcel(m, handle)
+    cb = _failed_reset(m, name)
+
+    def always(prop, position, quat):
+        raise RuntimeError("views invalid")
+
+    m._set_prop_pose = always
+    with caplog.at_level("WARNING"):
+        for _ in range(4):  # three recovery steps, then a grace step
+            cb(0.1)
+    assert not handle.core._resetting and handle.core._saved is None
+    assert any("gave up" in r.getMessage() for r in caplog.records)
+
+
 @pytest.mark.parametrize("user", [True, False])
 def test_successful_reset_through_create_spawner_gates_steps_and_does_not_warn(user, caplog):
     m = sim_manager(True)

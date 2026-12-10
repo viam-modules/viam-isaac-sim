@@ -52,6 +52,10 @@ PARK_LANE_M = 200.0
 PARK_Z_M = -50.0
 # physics steps after a reset whose pose reads are not checked for despawning
 GRACE_STEPS = 2
+# steps a failed reset's recovery retries a restore that raised, and how far
+# (m, in the park grid's x and y) a body may be from its park cell and still count as parked
+RECOVERY_ATTEMPTS = 3
+PARKED_TOLERANCE_M = 0.05
 # consecutive failed pose-read steps after which readings() raises
 MAX_CONSECUTIVE_FAILURES = 30
 # clear gap between neighbouring parked parcels (m), and the shelf thickness
@@ -328,6 +332,8 @@ class Spawner:
         self._last: dict[int, tuple[Vec3, Quat]] = {}  # last valid pose of each live parcel
         self._saved: dict[int, tuple[Vec3, Quat]] | None = None
         self._in_reset = in_reset
+        self._recoveries = 0
+        self._restore_warned = False
         self._resetting = False  # between before_world_reset and on_world_reset (either kind)
         self._grace = 0
         self._warned = False
@@ -359,6 +365,8 @@ class Spawner:
         for i in indices:
             self._live.pop(i, None)
             self._last.pop(i, None)
+            if self._saved:
+                self._saved.pop(i, None)  # a failed reset's recovery must not undo this
             self.backend.park(i)
 
     # -- random draws ----------------------------------------------------------
@@ -415,10 +423,11 @@ class Spawner:
             # the reset ended without on_world_reset: world.reset() raised
             # world.reset() may have moved bodies to their defaults (parked)
             # before it raised: put the live parcels back where they were
-            self.on_world_reset(user=False)
-            LOGGER.warning(
-                "spawner %s: the world reset failed; spawning resumes", self.config.name
-            )
+            if self._recoveries == 0:
+                LOGGER.warning(
+                    "spawner %s: the world reset failed; spawning resumes", self.config.name
+                )
+            self._recover()
         if self._resetting:
             # between before_world_reset and on_world_reset a reset (internal
             # or user) is running: bodies are at their default (parked) poses,
@@ -451,6 +460,46 @@ class Spawner:
         if self._next_s <= 0.0 and self._spawn_next(force=False)[1] != "infeed occupied":
             self._next_s = self.config.interval_s  # spawned, or skipped for want of a free parcel
 
+    def _recover(self) -> None:
+        """After a reset that raised: restore each parcel that is still parked
+        and untouched since (a parcel parked, respawned or cleared meanwhile has
+        no saved pose; one moved by set_prop_pose is no longer at its park
+        cell). A restore that raises is logged once and retried on the next
+        steps; after RECOVERY_ATTEMPTS steps the rest is given up and the
+        spawner resumes. Nothing escapes: this runs in the physics callback."""
+        saved = self._saved or {}
+        self._recoveries += 1
+        for i in sorted(saved):
+            position, quat = saved[i]
+            if i not in self._live:
+                del saved[i]
+                continue
+            try:
+                try:
+                    here = self.backend.pose(i)[0]
+                except Exception:
+                    here = None  # views unreadable: restore anyway
+                px, py = self.layout.xy(i)
+                if here is None or math.hypot(here[0] - px, here[1] - py) < PARKED_TOLERANCE_M:
+                    self.backend.restore(i, position, quat)
+                    self._last[i] = (position, quat)
+                del saved[i]
+            except Exception as e:
+                if not self._restore_warned:
+                    self._restore_warned = True
+                    LOGGER.warning("spawner %s: restoring parcel %s after the failed reset raised (%s: %s)",
+                                   self.config.name, self.names[i], type(e).__name__, e)
+        if saved and self._recoveries < RECOVERY_ATTEMPTS:
+            return  # keep the remaining poses; retry on the next step
+        if saved:
+            LOGGER.warning("spawner %s: gave up restoring %d parcel(s) after the failed reset",
+                           self.config.name, len(saved))
+        self._saved = None
+        self._resetting = False
+        self._recoveries = 0
+        self._restore_warned = False
+        self._grace = GRACE_STEPS
+
     def _spawn_next(self, force: bool) -> tuple[str | None, str]:
         """Spawn the next parcel on the infeed spot: (its name, "") or (None, why not)."""
         if len(self._live) >= self.config.pool_size:
@@ -474,6 +523,8 @@ class Spawner:
         quat = yaw_quat(math.radians(self.config.spawn_yaw_deg) + yaw)
         self._live[index] = parcel
         self._last[index] = (position, quat)
+        if self._saved:
+            self._saved.pop(index, None)
         self.backend.activate(index, parcel, position, quat)
         self._pending = None
         self.spawned += 1
