@@ -40,6 +40,7 @@ from .bodies import (
 )
 from .scale import GRAVITY, MockScaleHandle, ScaleHandle, ScaleSpec
 from .spatial import quat_rotate
+from .force_torque import ForceTorqueHandle
 from .world_state import (
     MAX_MESH_BYTES,
     Collider,
@@ -50,6 +51,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .photo_eye import PhotoEyeHandle
     from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
@@ -2605,6 +2607,7 @@ class SimManager:
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
 
+    _reset_epoch = 0  # bumped by every world reset (class default: tests build managers without __init__)
     _world_reset_ran = True  # False while world.reset() is running or if it raised
     _in_reset = False  # True while a world reset is running (re-entrancy guard)
 
@@ -3778,6 +3781,43 @@ class SimManager:
         cup.CreateDisplayColorAttr([Gf.Vec3f(0.1, 0.1, 0.1)])
         UsdPhysics.CollisionAPI.Apply(cup.GetPrim())
         return IsaacSuctionGripperHandle(self, name, attrs, arm, parent_prim, cup_path)
+
+    def create_force_torque(self, name: str, attrs: dict[str, Any]) -> "ForceTorqueHandle":
+        """A wrist wrench sensor on an already-created arm. Not cached: a
+        reconfigure restarts the sensor, dropping its tare and filter state."""
+        from .force_torque import (
+            ForceTorqueSpec,
+            isaac_source,
+            mock_source,
+        )
+
+        self._require_booted()
+        spec = ForceTorqueSpec.from_attrs(attrs)
+        entry = self._handles.get(spec.arm)
+        if entry is None or not isinstance(entry[1], ArmHandle):
+            raise ValueError(
+                f"force_torque {name!r}: arm {spec.arm!r} is not attached to the sim"
+            )
+        if not self.mock:
+            arm = entry[1]
+            if not isinstance(arm, IsaacArmHandle):
+                raise ValueError(
+                    f"force_torque {name!r}: arm {spec.arm!r} is not an Isaac arm"
+                )
+            if arm._ee is None:
+                raise ValueError(
+                    f"force_torque {name!r}: set end_effector_prim on arm "
+                    f"{spec.arm!r}; the sensor frame is the arm's end-effector frame"
+                )
+        previous = self._handles.get(name)
+        if previous is not None and isinstance(previous[1], ForceTorqueHandle):
+            previous[1].close()  # a reconfigure: stop the old sampler first
+        source = mock_source(self, spec) if self.mock else isaac_source(self, spec)
+        handle = ForceTorqueHandle(self, spec, source, f"force_torque_{name}")
+        if not self.mock:
+            self.run(handle.attach)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
 
     def _create_joint_gripper_isaac(
         self, name: str, arm: "ArmHandle", meta: dict[str, Any]
@@ -5154,6 +5194,48 @@ class SimManager:
 
             handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    def component_prim(self, name: str) -> Optional[str]:
+        """Prim a component named `name` stands for, to frame a sensor on or
+        to leave out of its beam: a base's root, else the prop or prim_path its
+        attributes name, else a world prop / added usd of that name. None when
+        nothing is known by that name."""
+        entry = self._handles.get(name)
+        if entry is not None:
+            attrs, handle = entry
+            if isinstance(handle, BaseHandle):
+                return attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+            if attrs.get("prop"):
+                return f"/World/{_prim_name(str(attrs['prop']))}"
+            if attrs.get("prim_path"):
+                return str(attrs["prim_path"])
+        if _prim_name(name) in self._prop_specs:
+            return f"/World/{_prim_name(name)}"
+        added = self._added_usd.get(name)
+        return str(added["prim_path"]) if added else None
+
+    def create_photo_eye(self, name: str, attrs: dict[str, Any]) -> "PhotoEyeHandle":
+        from .photo_eye import IsaacPhotoEyeHandle, MockPhotoEyeHandle, PhotoEyeSpec
+
+        self._require_booted()
+        spec = PhotoEyeSpec.from_attrs(attrs)
+        old = self._handles.get(name)
+        if self.mock:
+            handle: "PhotoEyeHandle" = MockPhotoEyeHandle(spec)
+        else:
+            def build() -> "PhotoEyeHandle":
+                self._require_prim(spec.beam.parent_prim)
+                eye = IsaacPhotoEyeHandle(self, spec, name)
+                self.world.add_physics_callback(eye.callback_name, eye.on_physics_step)
+                return eye
+
+            handle = self.run(build)
+        self._handles[name] = (dict(attrs), handle)
+        # reconfigure: the new eye is built, so a failed build keeps the old one
+        # running; its callback has its own name, so closing it leaves the new one
+        if old is not None and old[1] is not handle and hasattr(old[1], "close"):
+            old[1].close()
         return handle
 
 

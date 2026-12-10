@@ -164,6 +164,7 @@ def apply_range_sensor_frame_to_attrs(
     config: ComponentConfig,
     attrs: Dict[str, Any],
     base_mount_prim: Callable[[str], Optional[str]],
+    component_prim: Optional[Callable[[str], Optional[str]]] = None,
 ) -> Dict[str, Any]:
     """Fold a Viam frame into the range sensor's mount. The frame's parent
     must be what the sensor rides on; its pose is in the mount prim's axes
@@ -172,7 +173,8 @@ def apply_range_sensor_frame_to_attrs(
     [0,0,-90] to keep a MuJoCo frame, whose base axes are +Y forward).
     Explicit parent_prim / local_position / local_orientation_wxyz /
     local_orientation_rpy_deg win over the frame; parent_prim defaults to the
-    base's mount prim. A frame whose parent is the world is the sensor's world
+    base's mount prim, else (when given) the prim component_prim(parent) names,
+    taking that prim's axes as the frame's. A frame whose parent is the world is the sensor's world
     pose (as in MuJoCo): parent_prim defaults to "/World" and the pose is taken
     in that prim's frame (the world's, unless you moved it). With a world frame
     and an explicit parent_prim the frame is ignored (with a warning): it is a
@@ -206,12 +208,13 @@ def apply_range_sensor_frame_to_attrs(
             # a base, but the sensor names its own prim
             base_prim = attrs["parent_prim"]
         if not attrs.get("parent_prim"):
-            if base_prim is None:
+            mount = base_prim or (component_prim(parent) if component_prim else None)
+            if mount is None:
                 raise ValueError(
                     f'{config.name}: frame parent "{parent}" is not a configured '
                     'base, so set "parent_prim" to the prim the sensor is mounted on'
                 )
-            attrs["parent_prim"] = base_prim
+            attrs["parent_prim"] = mount
     if offset is not None:
         rpy = tuple(float(v) for v in offset)
         if len(rpy) != 3 or not all(math.isfinite(v) for v in rpy):

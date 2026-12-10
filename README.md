@@ -29,7 +29,9 @@ What it is/does
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
 | `viam-labs:isaac-sim:scale` | `sensor` | A platform scale: weighs the props resting on its platform, with tare. |
+| `viam-labs:isaac-sim:force_torque` | `sensor` | A six-axis wrist force-torque sensor on an arm, like `viam-labs:mujoco-sim:force_torque`. |
 | `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
+| `viam-labs:isaac-sim:photo_eye` | `sensor` | A through-beam photo-eye: one PhysX ray sampled every physics step, counting each time the beam becomes blocked. |
 | `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
@@ -671,6 +673,60 @@ grippers keep their jaw box.
   "open_position": 0.04, "closed_position": 0.0 }
 ```
 
+### force_torque attributes
+
+A six-axis wrist force-torque sensor, compatible with
+`viam-labs:mujoco-sim:force_torque` so MuJoCo cell configs and scripts port
+unchanged. It reads PhysX's incoming joint force for the tool's mount link: the
+wrench the arm transmits to the gripper, what it holds and what it touches. The
+mount is the gripper's fixed joint (the Robotiq's `WristFixedJoint`) when it is
+a link of the arm's articulation: a fixed joint from the last arm link, directly
+or through other fixed joints (an adapter plate), preferring `WristFixedJoint`,
+then the nearest. If several fixed joints tie, the first in stage order is used
+and the log warns; set `joint` to choose one. The chosen joint is logged at
+startup. Otherwise the arm's last joint, which also
+carries the last arm link's weight. It adds no mass or geometry. The arm needs
+`end_effector_prim`.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `arm` | string | Yes* | the frame parent | The arm component to measure. Set the frame's `parent` to the same arm, with no translation or orientation. |
+| `filter_s` | float | No | `0.02` | Low-pass time constant in simulator seconds, applied on every physics step. `0` reads the latest raw step value. |
+| `force_noise_n` | float | No | `0` | Force noise, a standard deviation in N on each axis. |
+| `torque_noise_nm` | float | No | `0` | Torque noise, a standard deviation in N·m on each axis. |
+| `seed` | int | No | `0` | Seeds the noise so a run repeats. |
+| `joint` | string | No | the gripper mount joint, else the arm's last joint | Measure the incoming force of this joint's child link instead. The end effector must be fixed to that link: a joint that moves relative to the end effector (a finger or wrist joint) is not supported. |
+| `mock_mass_kg` | float | No | `0` | Mock mode only: a tool of this mass hangs from the flange. |
+
+`GetReadings` returns `force` `{x, y, z}` in N and `torque` `{x, y, z}` in N·m
+of the tool on the flange, in the arm's end-effector frame (z out of the
+flange) and about its origin, minus any tare, plus `tared`. A hanging gripper
+reads its weight along +Z. Readings error until the arm is in the scene.
+`DoCommand` `{"command": "tare"}` returns `{"tared": true}` and later readings
+subtract the current one; `{"command": "untare"}` returns `{"tared": false}`.
+With no gripper mount the measured link includes the arm's last link, so tare to
+read the tool alone; that tare holds for the pose it was taken in, since the last
+link's weight rotates with it. `world.reset()` restarts the filter and keeps the tare.
+
+```json
+{
+  "name": "wrist-ft",
+  "type": "sensor",
+  "model": "viam-labs:isaac-sim:force_torque",
+  "frame": { "parent": "my-ur5e" },
+  "attributes": {
+    "world": "sim-world",
+    "arm": "my-ur5e",
+    "force_noise_n": 0.1,
+    "torque_noise_nm": 0.005
+  }
+}
+```
+
+Use it with an arm that has `"asset": "ur5e"` and a `viam-labs:isaac-sim:gripper`
+(`robotiq_2f_85`, the default) naming the same arm.
+
 ### camera attributes
 
 `world` is required. Prefer the component's standard `frame` for placement;
@@ -904,6 +960,74 @@ floor if it is mounted low: pitch the sensor up by about half the cone, or use
 The frame is in the chassis link's axes (60 mm forward along +X, and with no
 orientation the cone points forward), and the base's `chassis_link` supplies
 the mount prim.
+
+### photo_eye attributes
+
+A through-beam photo-eye with the MuJoCo module's `photo_eye` attributes and
+readings. The beam starts at the frame's origin and runs along its +X. It is
+sampled in a physics callback on every physics step (not at read time), so a
+parcel that passes between two reads is still counted; `GetReadings` returns the
+latest state; it raises while the simulation is not playing or before the first
+physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
+raycast.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `range_m` | float | No | `2` | Beam length, finite and above 0. |
+| `mock_blocked` | bool | No | `false` | Mock mode only: the beam starts blocked (not counted). |
+
+`GetReadings` returns `blocked` (something within range), `distance_m` (to the
+hit, or `range_m`) and `count` (times the beam became blocked since configure or
+reset; a beam already broken at the first step counts once). `DoCommand`
+`{"command": "reset"}` zeroes `count` and returns `{"count": 0}`; a user
+`reset` of the world zeroes it too, and clears `blocked`. A reset triggered by
+another component spawning leaves `count` and `blocked` alone.
+
+`frame.parent` is `world` (or no frame): the frame is in world coordinates and
+the eye excludes nothing but itself, so it sees everything in the beam's path.
+Otherwise the parent must be a component that stands for a prim: a base, or a
+component whose attributes name a world prop (`prop`) or a `prim_path`. The
+frame pose is relative to that prim, in its axes (for a base, the chassis
+link's: +X forward, +Y left, +Z up; `photo_eye` has no `parent_prim_rpy_deg`, so
+convert a MuJoCo base frame: an offset `(x, y, z)` is `(y, -x, z)` and the
+orientation turns -90 degrees about z), and the eye never sees that prim's subtree
+(for a base or an articulated parent, its whole robot, as in `range_sensor`).
+This approximates MuJoCo's "ignores its parent and everything attached below
+it": Isaac has no kinematic-tree attachment for props, so objects fixed to the
+parent by a physics joint are excluded but objects merely placed under it in the
+USD hierarchy are excluded only if they are under the prim's path. A component
+that is only a world prop (not a Viam component) cannot be a frame parent, since
+viam-server resolves frame parents among components. An `obstacle` component
+names no prim, so it cannot be a frame parent either. `local_position` and
+`local_orientation_*` are ignored: the frame places the beam.
+
+Looking across a conveyor, with the eye framed on the belt so the rails and belt
+are not in the way:
+
+```json
+{
+  "name": "eye",
+  "model": "viam-labs:isaac-sim:photo_eye",
+  "type": "sensor",
+  "frame": {
+    "parent": "belt",
+    "translation": { "x": -250, "y": -400, "z": 30 }
+  },
+  "attributes": { "world": "sim-world", "range_m": 0.5 }
+}
+```
+
+Here `belt` is a component whose `prop` (or `prim_path`) is the conveyor's prim.
+An arm cannot be the frame parent (the beam would mount on the arm's root while
+Viam places the frame on its end effector).
+
+This module has no conveyor belt component yet, so the MuJoCo parcel-sort
+config's `frame.parent: "belt"` is not available. Until it has one, use the
+world-framed equivalent: `frame.parent: "world"` with the beam's pose in world
+coordinates (translation in mm, any orientation, e.g. `ov_degrees` yaw 90 to
+point +X across the belt). A world-framed eye excludes nothing, so it sees the
+belt's own rails if the beam crosses them; keep the beam above them.
 
 ### Policy execution
 
