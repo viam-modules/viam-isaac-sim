@@ -523,7 +523,7 @@ agree. The module logs a warning naming both when they differ. For a mount robot
 loaded from a known asset (one with a `base_yaw_offset_deg`, or a tool or wrist
 link whose axes differ from the end frame), the end frame is not the USD link's
 axes, so the frame is not simply `mount_position` and the warning is a prompt to
-check, not always an error. `position`, `orientation` and `prim_path` are not used.
+check, not always an error. `position` and `orientation` are not used, and `prim_path` is rejected with `mount_prim`.
 Each joint name of the mounted asset (and of a gripper on it) must be new to the
 mount robot's articulation, so one rail takes one UR5e, not two; a duplicate is
 rejected with an error. `mount_prim` must be a rigid link (a prim with `UsdPhysics.RigidBodyAPI`), and the
@@ -553,8 +553,13 @@ planar-joint base (`swerve_modules`, `planar_joints`) is untested and not refuse
 ]
 ```
 
-The mount robot is spawned first (the frame parent becomes a dependency). The
-mount link must be a rigid body of that robot's articulation; renaming the
+The mount robot is spawned first (the frame parent becomes a dependency). Set
+`joint_names` on the mount robot (`["rail_joint"]` above): without it, the robot
+takes every joint of its articulation when it is re-created, including the
+mounted arm's, and the module logs a warning when it mounts onto such a robot.
+Adding a mounted arm resets the world, as attaching a gripper does: every
+robot returns to its initial joint positions. The mount
+link must be a rigid body of that robot's articulation; renaming the
 mounted arm needs a module restart (the module refuses a renamed arm until then).
 
 For timestamped controllers, arm `DoCommand` accepts
