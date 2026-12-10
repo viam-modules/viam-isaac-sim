@@ -305,6 +305,11 @@ def gripper_meta(attrs: dict[str, Any]) -> dict[str, Any]:
 
 
 SUCTION_DEFAULTS = {"cup_radius_m": 0.02, "cup_height_m": 0.02, "reach_m": 0.01}
+SUCTION_BACKENDS = ("native", "weld")
+# Isaac's surface gripper breaks its hold when a force passes these limits; its
+# own tests use 5e5 to mean "never". The cup is rigid unless the user sets one.
+SUCTION_UNBREAKABLE_N = 1.0e6
+SUCTION_RETRY_INTERVAL_S = 0.25  # how long a native Close keeps looking for a part
 
 
 def suction_params(attrs: dict[str, Any]) -> dict[str, Any]:
@@ -324,6 +329,19 @@ def suction_params(attrs: dict[str, Any]) -> dict[str, Any]:
         if not math.isfinite(payload) or payload <= 0.0:
             raise ValueError("gripper: max_payload_kg must be finite and positive")
     out["max_payload_kg"] = payload
+    backend = attrs.get("suction_backend", "native")
+    if backend not in SUCTION_BACKENDS:
+        raise ValueError(
+            f"gripper: suction_backend must be one of {list(SUCTION_BACKENDS)}"
+        )
+    out["suction_backend"] = backend
+    for key in ("coaxial_force_limit_n", "shear_force_limit_n"):
+        limit = attrs.get(key)
+        if limit is not None:
+            limit = float(limit)
+            if not math.isfinite(limit) or limit <= 0.0:
+                raise ValueError(f"gripper: {key} must be finite and positive")
+        out[key] = limit
     for key in ("local_position", "local_orientation_rpy_deg"):
         raw = attrs.get(key, (0.0, 0.0, 0.0))
         if len(raw) != 3 or not all(math.isfinite(float(v)) for v in raw):
@@ -3336,6 +3354,8 @@ class SimManager:
             # a suction gripper's pick limits are re-read on reconfigure
             "reach_m",
             "max_payload_kg",
+            "coaxial_force_limit_n",
+            "shear_force_limit_n",
         }
     )
 
@@ -3788,7 +3808,86 @@ class SimManager:
         cup.AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, params["cup_height_m"] / 2.0))
         cup.CreateDisplayColorAttr([Gf.Vec3f(0.1, 0.1, 0.1)])
         UsdPhysics.CollisionAPI.Apply(cup.GetPrim())
+        if params["suction_backend"] == "native":
+            try:
+                return self._create_native_suction(
+                    name, attrs, arm, parent_prim, cup_path, params
+                )
+            except Exception as error:  # an Isaac without the extension, or a changed API
+                LOGGER.warning(
+                    "gripper %r: Isaac's surface gripper is not usable (%s: %s); "
+                    "falling back to suction_backend 'weld'",
+                    name,
+                    type(error).__name__,
+                    error,
+                )
         return IsaacSuctionGripperHandle(self, name, attrs, arm, parent_prim, cup_path)
+
+    def _create_native_suction(
+        self,
+        name: str,
+        attrs: dict[str, Any],
+        arm: "IsaacArmHandle",
+        parent_prim: str,
+        cup_path: str,
+        params: dict[str, Any],
+    ) -> "IsaacNativeSuctionGripperHandle":
+        """Author a SurfaceGripper prim and one attachment-point joint at the
+        cup tip, and wrap them in a GripperView. Raises (and removes what it
+        authored) when the extension, the schema or the view is unavailable."""
+        GripperView, robot_schema = _load_surface_gripper()
+        from pxr import Gf, Sdf, UsdPhysics
+
+        from .spatial import quat_from_euler_deg, quat_rotate
+
+        stage = self._isaac.get_prim_at_path(parent_prim).GetStage()
+        gripper_path = f"{cup_path}/SurfaceGripper"
+        joint_path = f"{cup_path}/AttachmentPoint"
+        try:
+            # body0 is the arm link; body1 is left empty, the gripper fills it
+            # with the part it finds and clears it on open
+            local = quat_from_euler_deg(*params["local_orientation_rpy_deg"])
+            x, y, z = params["local_position"]
+            tip = quat_rotate(local, (0.0, 0.0, params["cup_height_m"]))
+            joint = UsdPhysics.Joint.Define(stage, joint_path)
+            robot_schema.ApplyAttachmentPointAPI(joint.GetPrim())
+            joint.GetPrim().GetAttribute(robot_schema.Attributes.FORWARD_AXIS.name).Set(
+                UsdPhysics.Tokens.z
+            )
+            joint.GetPrim().GetAttribute(
+                robot_schema.Attributes.CLEARANCE_OFFSET.name
+            ).Set(0.0)
+            joint.CreateBody0Rel().SetTargets([Sdf.Path(parent_prim)])
+            joint.CreateLocalPos0Attr(Gf.Vec3f(x + tip[0], y + tip[1], z + tip[2]))
+            joint.CreateLocalRot0Attr(Gf.Quatf(local[0], Gf.Vec3f(*local[1:])))
+            joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
+            joint.CreateLocalRot1Attr(Gf.Quatf(1.0, Gf.Vec3f(0.0, 0.0, 0.0)))
+            for axis in ("transX", "transY", "transZ", "rotX", "rotY", "rotZ"):
+                limit = UsdPhysics.LimitAPI.Apply(joint.GetPrim(), axis)
+                limit.CreateLowAttr(1.0)  # low > high locks the axis: a rigid hold
+                limit.CreateHighAttr(-1.0)
+            joint.CreateExcludeFromArticulationAttr(True)
+            robot_schema.CreateSurfaceGripper(stage, gripper_path)
+            stage.GetPrimAtPath(gripper_path).GetRelationship(
+                robot_schema.Relations.ATTACHMENT_POINTS.name
+            ).SetTargets([Sdf.Path(joint_path)])
+            # The extension registers SurfaceGripper prims when the simulation
+            # starts; one authored while playing reads "Gripper not found"
+            # (seen on Isaac 5.0) until a reset re-plays the stage.
+            self._reset_world()
+            view = _new_gripper_view(GripperView, gripper_path)
+            handle = IsaacNativeSuctionGripperHandle(
+                self, name, attrs, arm, parent_prim, cup_path, view
+            )
+            # the view only exists after the reset above, so its properties are
+            # pushed here; a failure still removes the authored prims
+            handle._push_properties()
+        except Exception:
+            for path in (gripper_path, joint_path):
+                if stage.GetPrimAtPath(path).IsValid():
+                    stage.RemovePrim(path)
+            raise
+        return handle
 
     def create_force_torque(self, name: str, attrs: dict[str, Any]) -> "ForceTorqueHandle":
         """A wrist wrench sensor on an already-created arm. Not cached: a
@@ -7171,6 +7270,277 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
     def _unweld(self) -> None:
         stage = self._sim._isaac.get_prim_at_path(self._parent).GetStage()
         stage.RemovePrim(self._joint_path)
+
+
+class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
+    """The same cup on Isaac's own ``isaacsim.robot.surface_gripper``: a
+    SurfaceGripper prim whose attachment-point joint (body0 = the arm link) the
+    extension finds a part for, welds on Close and releases on Open. This class
+    only commands it and reads its status and gripped objects back."""
+
+    def __init__(self, sim, name, attrs, arm, parent_prim, cup_path, view) -> None:
+        super().__init__(sim, name, attrs, arm, parent_prim, cup_path)
+        self._view = view
+        self._pending: tuple[float, float] | None = None  # (sim s, wall s) at Close
+        self._opening: tuple[float, float] | None = None  # (sim s, wall s) at Open
+        self._regrab = False  # a Grab arrived while an Open was still pending
+        self._checked: str | None = None  # the held prop whose payload was checked
+
+    def update_pick_limits(self, attrs: dict[str, Any]) -> None:
+        super().update_pick_limits(attrs)
+        params = suction_params(attrs)
+        for key in ("coaxial_force_limit_n", "shear_force_limit_n"):
+            self._params[key] = params[key]
+        self._exec(self._push_properties)
+
+    def _push_properties(self) -> None:
+        """Sim thread: reach_m and the force limits onto the SurfaceGripper."""
+        unbreakable = SUCTION_UNBREAKABLE_N
+        self._view.set_surface_gripper_properties(
+            max_grip_distance=[self._params["reach_m"]],
+            coaxial_force_limit=[self._params["coaxial_force_limit_n"] or unbreakable],
+            shear_force_limit=[self._params["shear_force_limit_n"] or unbreakable],
+            retry_interval=[SUCTION_RETRY_INTERVAL_S],
+        )
+
+    # -- reading the extension -----------------------------------------------
+    @property
+    def _gripper_path(self) -> str:
+        return f"{self._cup}/SurfaceGripper"
+
+    def _interface(self) -> Any:
+        """The extension's C++ interface. Isaac 5.0's GripperView has the status
+        and action methods but lacks 5.1's get_gripped_objects, so only that
+        read falls back to the per-path interface call."""
+        iface = getattr(self, "_iface", None)
+        if iface is None:
+            iface = self._iface = _surface_gripper_binding("acquire_surface_gripper_interface").acquire_surface_gripper_interface()
+        return iface
+
+    def _status(self) -> str:
+        if hasattr(self._view, "get_surface_gripper_status"):
+            return _surface_gripper_status_name(self._view.get_surface_gripper_status()[0])
+        return _surface_gripper_status_name(self._interface().get_gripper_status(self._gripper_path))
+
+    def _gripped_bodies(self) -> list[str]:
+        if hasattr(self._view, "get_gripped_objects"):
+            gripped = self._view.get_gripped_objects()
+            first = gripped[0] if len(gripped) else []
+        else:
+            first = self._interface().get_gripped_objects(self._gripper_path)
+        return [str(first)] if isinstance(first, str) else [str(p) for p in first]
+
+    def _action(self, value: float) -> None:
+        if hasattr(self._view, "apply_gripper_action"):
+            self._view.apply_gripper_action([value])
+        else:
+            self._interface().set_gripper_action(self._gripper_path, value)
+
+    def _prop_of(self, body: str) -> str | None:
+        for prop in self._sim._prop_specs:
+            if body == f"/World/{prop}" or body.startswith(f"/World/{prop}/"):
+                return prop
+        return None
+
+    def _refresh(self) -> None:
+        """Sim thread: bring _held in line with the extension. A hold the cup
+        must not keep (not a movable declared prop, or over max_payload_kg) is
+        released here, so a refused part reads as nothing held."""
+        status = self._status()
+        if self._pending is not None and (
+            status != "Open" or self._command_consumed(self._pending)
+        ):
+            self._pending = None
+        if self._opening is not None:
+            if status == "Open" or self._command_consumed(self._opening):
+                self._opening = None
+                if self._regrab:
+                    # the Close that arrived behind the Open: send it now that
+                    # the Open has landed (an action sent behind it is dropped)
+                    self._regrab = False
+                    if status == "Open" and self._pending is None:
+                        self._pending = self._now()
+                        self._action(1.0)
+                    elif status != "Open":
+                        LOGGER.warning(
+                            "gripper %r: the Open did not land (status %s); dropping the queued Grab",
+                            self.name, status,
+                        )
+            else:
+                # an Open is applied on the next physics step; until then the
+                # extension still reads Closed with the part, which is not a hold
+                self._held = None
+                self._checked = None
+                self._payload_unknown = False
+                return
+        bodies = self._gripped_bodies() if status == "Closed" else []
+        if not bodies:
+            self._held = None
+            self._checked = None
+            self._payload_unknown = False
+            return
+        prop = self._prop_of(bodies[0])
+        spec = self._sim._prop_specs.get(prop or "")
+        if prop is None or spec is None or spec.get("fixed"):
+            LOGGER.info("gripper %r: not holding %r (not a movable prop)", self.name, bodies[0])
+            self._open_native()
+            return
+        if self._checked != prop:
+            limit = self._params["max_payload_kg"]
+            mass = self._body_mass(bodies[0], spec)
+            if self._target_body(prop, spec) is None or (
+                limit is not None and mass is not None and mass > limit
+            ):
+                LOGGER.info("gripper %r: releasing %r (kinematic or over payload)", self.name, prop)
+                self._open_native()
+                return
+            self._checked = prop
+            self._payload_unknown = limit is not None and mass is None
+        self._held = prop
+
+    def _command_consumed(self, since: tuple[float, float]) -> bool:
+        """True once the sim has stepped past a command issued at ``since``
+        (sim s, wall s), or given up waiting: a command is applied on a physics
+        step, so right after a Close the status can still read Open and right
+        after an Open it can still read Closed."""
+        sim_s, wall_s = since
+        try:
+            world = self._sim.world
+            stepped = world.current_time - sim_s >= 2.0 * float(world.get_physics_dt())
+        except Exception:
+            stepped = False
+        return stepped or time.monotonic() - wall_s > 1.0
+
+    def _now(self) -> tuple[float, float]:
+        try:
+            sim_s = float(self._sim.world.current_time)
+        except Exception:
+            sim_s = 0.0
+        return sim_s, time.monotonic()
+
+    def _open_native(self) -> None:
+        self._action(-1.0)
+        self._pending = None
+        self._regrab = False
+        self._opening = self._now()
+        self._held = None
+        self._checked = None
+        self._payload_unknown = False
+
+    # -- hooks the base class calls --------------------------------------------
+    def _release(self) -> None:
+        self._open_native()
+
+    def _grab(self) -> None:
+        self._refresh()  # _held may be stale: the extension breaks holds itself
+        if self._opening is not None:
+            # an Open is still pending; the Close goes out once it lands
+            self._regrab = True
+        elif self._held is None and self._pending is None:
+            status = self._status()
+            if status == "Open":
+                self._pending = self._now()
+                self._action(1.0)
+            elif status == "" and not getattr(self, "_warned_unregistered", False):
+                # Isaac 5.0 reports "" for a gripper it has not found
+                self._warned_unregistered = True
+                LOGGER.warning(
+                    "gripper %r: the extension reports no status for %s (not registered "
+                    "yet?); Grab ignored", self.name, self._gripper_path,
+                )
+
+    def release_prop(self, prop: str) -> None:
+        self._exec(lambda: self._release_prop(prop))
+
+    def _release_prop(self, prop: str) -> None:
+        self._refresh()
+        if self._held == prop or any(
+            self._prop_of(b) == prop for b in self._gripped_bodies()
+        ):
+            LOGGER.info("gripper %r: releasing %r before it is moved", self.name, prop)
+            self._open_native()
+
+    # -- gripper interface: state comes from the extension -----------------------
+    def is_moving(self) -> bool:
+        def moving() -> bool:
+            self._refresh()
+            return self._pending is not None or self._regrab or self._status() == "Closing"
+
+        return bool(self._exec(moving))
+
+    def _synced(self) -> bool:
+        self._exec(self._refresh)
+        return self._held is not None
+
+    def get_jaw(self) -> float:
+        return 1.0 if self._synced() else 0.0
+
+    def is_holding(self) -> bool:
+        return self._synced()
+
+    def capture_state(self) -> tuple[float, float]:
+        value = 1.0 if self._synced() else 0.0
+        return value, value
+
+    def holding_meta(self) -> dict[str, Any]:
+        self._synced()
+        return super().holding_meta()
+
+
+def _load_surface_gripper():
+    """(GripperView, robot_schema) with the extension enabled. Raises if either
+    is missing, which makes the caller fall back to the weld."""
+    try:
+        from isaacsim.core.utils.extensions import enable_extension
+    except ImportError:
+        from omni.isaac.core.utils.extensions import enable_extension
+    if not enable_extension("isaacsim.robot.surface_gripper"):
+        raise RuntimeError("extension isaacsim.robot.surface_gripper did not enable")
+    from isaacsim.robot.surface_gripper import GripperView
+    from usd.schema.isaac import robot_schema
+
+    # raises ImportError where the binding moved; GripperStatus is not needed
+    # here (Isaac 5.0 has no such enum and reports statuses as strings)
+    _surface_gripper_binding("acquire_surface_gripper_interface")
+
+    for needed in ("CreateSurfaceGripper", "ApplyAttachmentPointAPI"):
+        if not hasattr(robot_schema, needed):
+            raise ImportError(f"usd.schema.isaac.robot_schema has no {needed}")
+    return GripperView, robot_schema
+
+
+def _surface_gripper_binding(*needed: str):
+    """The extension's C++ binding module. Isaac 6.1 moved it to
+    ``surface_gripper/bindings/`` and only re-exports it as a package
+    attribute, so ``import ...surface_gripper._surface_gripper`` fails there
+    while this form also works on 5.x. Raises ImportError if the binding lacks
+    any of ``needed``."""
+    from isaacsim.robot.surface_gripper import _surface_gripper
+
+    for name in needed:
+        if not hasattr(_surface_gripper, name):
+            raise ImportError(f"isaacsim.robot.surface_gripper._surface_gripper has no {name}")
+    return _surface_gripper
+
+
+def _new_gripper_view(view_class, path: str):
+    """A GripperView over one prim. The path argument is ``paths`` in the 5.1
+    experimental XformPrim; try the older keyword if that is rejected."""
+    try:
+        return view_class(paths=path)
+    except TypeError:
+        return view_class(prim_paths_expr=path)
+
+
+def _surface_gripper_status_name(raw: Any) -> str:
+    """'Open' | 'Closing' | 'Closed' from the view's status, whether it is a
+    string or the GripperStatus enum / its value."""
+    if isinstance(raw, str):
+        return raw.capitalize()
+    name = getattr(raw, "name", None)
+    if name is None:
+        name = _surface_gripper_binding("GripperStatus").GripperStatus(raw).name
+    return str(name).capitalize()
 
 
 class CameraHandle:
