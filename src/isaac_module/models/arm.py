@@ -65,10 +65,13 @@ Attributes:
   initial_joint_positions_deg ([float]) - joint positions the arm spawns at
                                      and returns to on world reset, in the
                                      asset's or joint_names order (default all
-                                     zero; known assets or joint_names; revolute
-                                     joints only, a prismatic joint raises; on an
+                                     zero; known assets or joint_names; degrees
+                                     for revolute joints, mm for prismatic; on an
                                      arm sharing another arm's articulation it
-                                     moves only this arm's joints)
+                                     moves only this arm's joints). A value past
+                                     a joint's USD limit by more than 1 degree
+                                     (1 mm) is rejected at spawn; within that
+                                     it is clamped to the limit with a warning
 """
 
 import asyncio

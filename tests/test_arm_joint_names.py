@@ -285,13 +285,14 @@ class _LiveArt(_Art):
 
 def _stub_usd(monkeypatch):
     authored = []
+    monkeypatch.setattr(sim_manager, "_stage_meters_per_unit", lambda prim: 1.0)
     monkeypatch.setattr(
-        sim_manager, "_validate_initial_joint_state", lambda prim, names, degrees: []
+        sim_manager, "_validate_initial_joint_state", lambda prim, names, degrees: ([], list(degrees))
     )
     monkeypatch.setattr(
         sim_manager,
         "_author_initial_joint_state",
-        lambda prim, names, degrees: authored.append((list(names), list(degrees))),
+        lambda prim, names, degrees: (authored.append((list(names), list(degrees))), list(degrees))[1],
     )
     return authored
 
@@ -373,7 +374,7 @@ def test_invalid_shared_initial_pose_builds_no_handle_and_writes_nothing(monkeyp
     monkeypatch.setattr(
         sim_manager,
         "_author_initial_joint_state",
-        lambda prim, names, degrees: authored.append(names),
+        lambda prim, names, degrees: (authored.append(names), list(degrees))[1],
     )
 
     def reject(prim, names, degrees):
