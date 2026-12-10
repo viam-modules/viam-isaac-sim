@@ -30,6 +30,7 @@ from viam.components.base import Base
 from viam.components.camera import Camera
 from viam.components.generic import Generic
 from viam.components.gripper import Gripper
+from viam.components.movement_sensor import MovementSensor
 from viam.components.sensor import Sensor
 from viam.proto.common import Pose, PoseInFrame
 from viam.robot.client import RobotClient
@@ -40,7 +41,7 @@ CONFIG = Path(__file__).with_name("rc_smoke.json")
 # component names in rc_smoke.json
 WORLD, ARM, CUP, FT = "sim-world", "arm", "cup", "wrist-ft"
 SCALE, EYE, BASE, RANGE = "scale", "eye", "jetbot", "range"
-FEED, CAMERA, MOTION = "feed", "overview-cam", "builtin"
+FEED, CAMERA, MOTION, ODO = "feed", "overview-cam", "builtin", "odo"
 PAYLOAD = "payload"  # the cube prop
 
 JOINT_TOLERANCE_DEG = 1.0
@@ -124,6 +125,7 @@ class Rig:
     ranger: Sensor = field(init=False)
     feed: Sensor = field(init=False)
     camera: Camera = field(init=False)
+    odo: MovementSensor = field(init=False)
     motion: MotionClient = field(init=False)
     holding: bool = False  # check 6 left the cube on the cup
 
@@ -139,6 +141,7 @@ class Rig:
         self.ranger = Sensor.from_robot(m, RANGE)
         self.feed = Sensor.from_robot(m, FEED)
         self.camera = Camera.from_robot(m, CAMERA)
+        self.odo = MovementSensor.from_robot(m, ODO)
         self.motion = MotionClient.from_robot(m, MOTION)
 
 
@@ -225,13 +228,19 @@ async def check_scale_weighs_the_cube(rig: Rig) -> str:
 
 
 async def check_range_reads_the_wall(rig: Rig) -> str:
+    # The sensor rides the jetbot's chassis link, which is not where the base
+    # spawns: the Jetbot's link sits about 42 mm behind its root prim and the
+    # robot settles onto the floor. Measure the link with the odometry sensor.
+    odo = await rig.odo.get_readings()
+    chassis_x = float(odo["sim_position_m"]["x"])
     distance = float((await rig.ranger.get_readings())["distance"])
-    expected = rig.cell.expected_range_m
+    expected = rig.cell.wall_face_x_m - (chassis_x + rig.cell.range_dx_m)
     require(
         abs(distance - expected) <= RANGE_TOLERANCE_M,
-        f"reads {distance:.3f} m, expected {expected:.3f} m +/- {RANGE_TOLERANCE_M} m",
+        f"reads {distance:.3f} m, expected {expected:.3f} m +/- {RANGE_TOLERANCE_M} m "
+        f"(chassis link at x {chassis_x:.3f} m)",
     )
-    return f"{distance:.3f} m (expected {expected:.3f} m)"
+    return f"{distance:.3f} m (expected {expected:.3f} m, chassis link at x {chassis_x:.3f} m)"
 
 
 async def check_jetbot_drives_toward_the_wall(rig: Rig) -> str:
@@ -384,7 +393,7 @@ async def run_checks(rig: Rig) -> int:
 async def wait_for_boot(machine: RobotClient, timeout_s: float) -> None:
     """Wait for the world's status to say the sim booted and plays, and for
     every component the checks use to appear in the machine's resources."""
-    needed = {WORLD, ARM, CUP, FT, SCALE, EYE, BASE, RANGE, FEED, CAMERA}
+    needed = {WORLD, ARM, CUP, FT, SCALE, EYE, BASE, RANGE, FEED, CAMERA, ODO}
 
     async def ready() -> str | None:
         # the client does not refresh itself, and the world may not exist yet at connect
@@ -400,12 +409,28 @@ async def wait_for_boot(machine: RobotClient, timeout_s: float) -> None:
     require(outcome == "ok", f"the world failed to boot: {outcome}")
 
 
+async def connect_when_online(address: str, options: RobotClient.Options, timeout_s: float) -> RobotClient:
+    """A simulation that was just started is offline for a minute or two:
+    retry the connection until it comes up or the boot timeout passes."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while True:
+        try:
+            return await RobotClient.at_address(address, options)
+        except ConnectionError:
+            if loop.time() > deadline:
+                raise
+            print("waiting for the machine to come online", flush=True)
+            await asyncio.sleep(15)
+
+
 async def main_async(args: argparse.Namespace) -> int:
     options = RobotClient.Options.with_api_key(api_key=args.api_key, api_key_id=args.api_key_id)
     if args.disable_webrtc:
         assert options.dial_options is not None
         options.dial_options.disable_webrtc = True
-    async with await RobotClient.at_address(args.address, options) as machine:
+    machine = await connect_when_online(args.address, options, args.boot_timeout)
+    async with machine:
         await wait_for_boot(machine, args.boot_timeout)
         print(f"connected to {args.address}; the world is up", flush=True)
         return await run_checks(Rig(machine, Cell.load()))

@@ -1254,6 +1254,12 @@ When moving a MuJoCo config:
 3. **Heights.** MuJoCo's z is from the floor. The box and a child's z here are
    from the chassis link's origin (Jackal `base_link`, near axle height), so
    subtract that height from a MuJoCo z.
+   The base's own frame is where its root prim spawns, and the chassis link
+   need not sit there: the Jetbot's link is about 42 mm behind its root, and a
+   base settles onto the floor from its spawn height. A child mounted on the
+   link (a range sensor, a photo-eye) therefore sits that much off from where
+   the frame system places it; read the link's pose with a `movement_sensor`
+   on it when that matters.
 4. **The box.** `GetGeometries` serves the chassis box in the frame's own axes
    (the chassis link's, x forward), about the link's origin and not the floor,
    so it matches the simulated chassis in the frame system. A MuJoCo box is
