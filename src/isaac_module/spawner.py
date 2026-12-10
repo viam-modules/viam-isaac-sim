@@ -215,7 +215,7 @@ def parse_config(name: str, attrs: dict[str, Any]) -> SpawnerConfig:
     # centre heights; the gaps between classes' ranges are not possible centres.
     centres = [
         (
-            position[2] + c.size[2][0] / 2 + SPAWN_CLEARANCE_M,
+            position[2] + c.size[2][0] / 2,
             position[2] + c.size[2][1] / 2 + SPAWN_CLEARANCE_M,
         )
         for c in classes
@@ -413,9 +413,9 @@ class Spawner:
         """One physics step of sim time: despawn, then the timer."""
         if self._resetting and self._in_reset is not None and not self._in_reset():
             # the reset ended without on_world_reset: world.reset() raised
-            self._resetting = False
-            self._saved = None
-            self._grace = GRACE_STEPS
+            # world.reset() may have moved bodies to their defaults (parked)
+            # before it raised: put the live parcels back where they were
+            self.on_world_reset(user=False)
             LOGGER.warning(
                 "spawner %s: the world reset failed; spawning resumes", self.config.name
             )

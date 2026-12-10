@@ -800,6 +800,12 @@ def test_create_spawner_refuses_a_foreign_handle_of_the_same_name():
     assert closed == [] and m._handles["feed"][1] is foreign and m._step_callbacks == {}
 
 
+def _record_pose(handle, name):
+    """What the last physics step would have remembered for a parcel."""
+    (i,) = [i for i in handle.core._live if f"{handle.core.config.name}_{i}" == name]
+    handle.core._last[i] = (handle.core.backend.pose(i)[0], (1.0, 0.0, 0.0, 0.0))
+
+
 @pytest.mark.parametrize("user", [True, False])
 def test_failed_world_reset_does_not_stop_the_spawner(user, caplog):
     m = sim_manager(True)
@@ -811,6 +817,7 @@ def test_failed_world_reset_does_not_stop_the_spawner(user, caplog):
     handle = m.create_spawner("feed", attrs(interval_s=1))
     name, _ = handle.spawn_now(force=True)
     m._mock_prop_poses[name]["position"] = (3.0, 3.0, 0.5)  # off the infeed
+    _record_pose(handle, name)
     m._reset_world = SimManager._reset_world.__get__(m)
     with pytest.raises(RuntimeError, match="physics view invalid"):
         m._reset_world(user=user)
@@ -827,6 +834,64 @@ def test_failed_world_reset_does_not_stop_the_spawner(user, caplog):
     for _ in range(4):
         cb(0.1)
     assert all(handle.core.backend.pose(i)[0][2] > -5.0 for i in handle.core._live)
+
+
+def test_failed_internal_reset_that_parked_the_bodies_restores_the_live_parcels():
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(interval_s=1, pool_size=1))
+    name, _ = handle.spawn_now(force=True)
+    m._mock_prop_poses[name]["position"] = (3.0, 3.0, 0.5)  # off the infeed
+    _record_pose(handle, name)
+    live_at = m._mock_prop_poses[name]["position"]
+
+    def park_then_raise():
+        # world.reset() put every body at its default (parked) pose, then raised
+        m._mock_prop_poses[name]["position"] = tuple(m._prop_specs[name]["position"])
+        raise RuntimeError("physics view invalid")
+
+    m.world = SimpleNamespace(reset=park_then_raise)
+    m._reset_world = SimManager._reset_world.__get__(m)
+    with pytest.raises(RuntimeError, match="physics view invalid"):
+        m._reset_world(user=False)
+    cb = m._step_callbacks["feed_spawner"]
+    for _ in range(2):
+        cb(0.1)
+    assert tuple(m._mock_prop_poses[name]["position"]) == pytest.approx(tuple(live_at))
+    assert handle.readings()["active"] == 1
+    # a live parcel in a one-slot pool: when it falls it is despawned and a new one spawns
+    m._mock_prop_poses[name]["position"] = (3.0, 3.0, -5.0)
+    spawned = handle.readings()["spawned"]
+    for _ in range(20):
+        cb(0.5)
+    assert handle.readings()["spawned"] > spawned
+
+
+@pytest.mark.parametrize("user", [True, False])
+def test_successful_reset_through_create_spawner_gates_steps_and_does_not_warn(user, caplog):
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(interval_s=1, pool_size=3))
+    name, _ = handle.spawn_now(force=True)
+    m._mock_prop_poses[name]["position"] = (3.0, 3.0, 0.5)  # off the infeed
+    cb = m._step_callbacks["feed_spawner"]
+    seen = []
+    _record_pose(handle, name)
+
+    def reset():
+        before = handle.readings()["spawned"]
+        for _ in range(6):  # physics steps inside world.reset()
+            cb(0.5)
+        seen.append(handle.readings()["spawned"] - before)
+
+    m.world = SimpleNamespace(reset=reset)
+    m._reset_world = SimManager._reset_world.__get__(m)
+    m._reset_world(user=user)
+    assert seen == [0] and not m._in_reset
+    assert handle.core._in_reset is not None and not handle.core._resetting
+    spawned = handle.readings()["spawned"]
+    for _ in range(6):
+        cb(0.5)
+    assert handle.readings()["spawned"] > spawned
+    assert "the world reset failed" not in caplog.text
 
 
 def test_step_during_a_user_reset_does_not_spawn_a_parcel_that_is_then_parked():
@@ -861,6 +926,16 @@ def test_despawn_box_check_includes_the_spawn_clearance():
         parse_config("feed", attrs(despawn=[just_above]))
     clear = {"center": [1.0, 2.0, 0.7], "size": [1.0, 1.0, 0.2 - 0.002]}  # bottom 0.601
     assert len(parse_config("feed", attrs(despawn=[clear])).despawn) == 1
+
+
+def test_despawn_box_check_has_no_clearance_at_the_low_end():
+    # one 0.1 high class: the parcel spawns at 0.55 + clearance and settles to 0.55
+    flat = [{"name": "flat", "size_m": [[0.2, 0.2], [0.2, 0.2], [0.1, 0.1]], "mass_kg": [1, 1]}]
+    holds_settled = {"center": [1.0, 2.0, 0.5], "size": [1.0, 1.0, 0.1004]}  # top 0.5502
+    with pytest.raises(ValueError, match="despawn box contains spawn_pose"):
+        parse_config("feed", attrs(classes=flat, despawn=[holds_settled]))
+    below = {"center": [1.0, 2.0, 0.5], "size": [1.0, 1.0, 0.0998]}  # top 0.5499
+    assert len(parse_config("feed", attrs(classes=flat, despawn=[below])).despawn) == 1
 
 
 def test_despawn_box_between_two_classes_centre_heights_is_accepted():
