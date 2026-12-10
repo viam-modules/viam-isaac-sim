@@ -306,7 +306,7 @@ def _fake_sim(prims, joints):
         WheeledRobot=Robot,
         DifferentialController=lambda **kw: made.setdefault("controller", kw),
         get_prim_at_path=lambda path: prims.get(path),
-        SingleXFormPrim=lambda path: SimpleNamespace(path=path),
+        SingleXFormPrim=lambda path, **kw: SimpleNamespace(path=path, kw=kw),
     )
     manager.world = SimpleNamespace(
         scene=SimpleNamespace(add=lambda r: None), add_physics_callback=lambda n, f: None
@@ -339,6 +339,7 @@ def test_creation_passes_every_wheel_joint_and_the_side_counts(monkeypatch):
     assert handle.footprint == ((0.5, 0.6, 0.2), (0.0, 0.0, 0.1))
     assert manager._shared_bases[0][2] == ("extra",)
     assert handle.closed_loop and handle._chassis.path == "/World/j/base_link"
+    assert handle._chassis.kw == {"reset_xform_properties": False}  # a physics link
     jetbot, _made = _fake_sim({"/World/b": object()}, ["left_wheel_joint", "right_wheel_joint"])
     assert jetbot._create_base_isaac("b", {"asset": "jetbot"}).closed_loop is False
 
@@ -424,20 +425,23 @@ def test_get_geometries_serves_the_box_in_mm_or_nothing(monkeypatch):
 # --- reading a stage ---
 
 
-def _jackal_stage():
+def _jackal_stage(k=1.0):
     """A jackal-like robot: base_link with a collision box, a collision box on
     a movable arm link (left out), and four wheels on revolute joints whose
-    body0 is base_link."""
+    body0 is base_link. With k (say 100) the robot is authored in units of 1/k
+    metre under a robot prim scaled by 1/k, so it is the same size in the world."""
     from pxr import Gf, Usd, UsdGeom, UsdPhysics
 
     stage = Usd.Stage.CreateInMemory()
     UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-    UsdGeom.Xform.Define(stage, "/r")
+    root = UsdGeom.Xform.Define(stage, "/r")
+    if k != 1.0:
+        UsdGeom.Xformable(root).AddScaleOp().Set(Gf.Vec3f(1 / k, 1 / k, 1 / k))
     UsdGeom.Xform.Define(stage, "/r/base_link")
     body = UsdGeom.Cube.Define(stage, "/r/base_link/body")
     body.GetSizeAttr().Set(1.0)
-    UsdGeom.Xformable(body).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.2))
-    UsdGeom.Xformable(body).AddScaleOp().Set(Gf.Vec3f(0.5, 0.4, 0.2))  # x 0.5 long, y 0.4 wide
+    UsdGeom.Xformable(body).AddTranslateOp().Set(Gf.Vec3d(0.0, 0.0, 0.2 * k))
+    UsdGeom.Xformable(body).AddScaleOp().Set(Gf.Vec3f(0.5 * k, 0.4 * k, 0.2 * k))  # x 0.5 long, y 0.4 wide
     UsdPhysics.CollisionAPI.Apply(body.GetPrim())
     # the chassis link rotated in the world must not matter
     UsdGeom.Xformable(stage.GetPrimAtPath("/r/base_link")).AddRotateZOp().Set(30.0)
@@ -448,21 +452,21 @@ def _jackal_stage():
         link = UsdGeom.Xform.Define(stage, f"/r/{name}_wheel_link")
         UsdPhysics.RigidBodyAPI.Apply(link.GetPrim())
         wheel = UsdGeom.Cylinder.Define(stage, f"/r/{name}_wheel_link/collision")
-        wheel.GetRadiusAttr().Set(0.098)
-        wheel.GetHeightAttr().Set(0.1)
+        wheel.GetRadiusAttr().Set(0.098 * k)
+        wheel.GetHeightAttr().Set(0.1 * k)
         wheel.GetAxisAttr().Set("Y")
         UsdPhysics.CollisionAPI.Apply(wheel.GetPrim())
         joint = UsdPhysics.RevoluteJoint.Define(stage, f"/r/joints/{name}_wheel_joint")
         joint.CreateBody0Rel().SetTargets(["/r/base_link"])
         joint.CreateBody1Rel().SetTargets([f"/r/{name}_wheel_link"])
         joint.CreateAxisAttr("Y")
-        joint.CreateLocalPos0Attr(Gf.Vec3f(x, y, 0.0))
+        joint.CreateLocalPos0Attr(Gf.Vec3f(x * k, y * k, 0.0))
         joint.CreateLocalRot0Attr(Gf.Quatf(1, 0, 0, 0))
         joint.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
         joint.CreateLocalRot1Attr(Gf.Quatf(1, 0, 0, 0))
     UsdGeom.Xform.Define(stage, "/r/arm_link")
     arm = UsdGeom.Cube.Define(stage, "/r/arm_link/collision")
-    arm.GetSizeAttr().Set(2.0)  # far bigger than the chassis: must be left out
+    arm.GetSizeAttr().Set(2.0 * k)  # far bigger than the chassis: must be left out
     UsdPhysics.CollisionAPI.Apply(arm.GetPrim())
     swing = UsdPhysics.RevoluteJoint.Define(stage, "/r/joints/arm_joint")
     swing.CreateBody0Rel().SetTargets(["/r/base_link"])
@@ -549,6 +553,41 @@ def test_stage_wheels_warns_when_the_declared_sides_are_swapped(monkeypatch):
     assert len(warnings) == 1
     wheeled.stage_wheels(root, "/r/base_link", right, left, "-x")
     assert len(warnings) == 1
+
+
+@pytest.mark.parametrize("k", [100.0, 0.01])
+def test_stage_numbers_are_in_metres_under_a_scaled_robot_prim(k):
+    pytest.importorskip("pxr")
+    from isaac_module.wheeled import stage_footprint, stage_wheels
+
+    stage = _jackal_stage(k)
+    root = stage.GetPrimAtPath("/r")
+    dims, center = stage_footprint(root, "/r/base_link")
+    assert dims == pytest.approx((0.5, 0.4, 0.2))
+    assert center == pytest.approx((0.0, 0.0, 0.2))
+    track, radius = stage_wheels(
+        root, "/r/base_link",
+        ["front_left_wheel_joint", "rear_left_wheel_joint"],
+        ["front_right_wheel_joint", "rear_right_wheel_joint"],
+        "+x",
+    )
+    assert track == pytest.approx(0.38)
+    assert radius == pytest.approx(0.098, abs=1e-3)
+
+
+def test_a_wheel_joint_with_its_bodies_reversed_is_a_clear_error():
+    pytest.importorskip("pxr")
+    from isaac_module.wheeled import stage_wheels
+
+    stage = _jackal_stage()
+    joint = stage.GetPrimAtPath("/r/joints/front_left_wheel_joint")
+    joint.GetRelationship("physics:body0").SetTargets(["/r/front_left_wheel_link"])
+    joint.GetRelationship("physics:body1").SetTargets(["/r/base_link"])
+    with pytest.raises(ValueError, match="doesn't hang off the chassis"):
+        stage_wheels(
+            stage.GetPrimAtPath("/r"), "/r/base_link",
+            ["front_left_wheel_joint"], ["front_right_wheel_joint"], "+x",
+        )
 
 
 # --- closed-loop MoveStraight / Spin ---
@@ -986,3 +1025,74 @@ def test_ackermann_clamps_a_closed_loop_moves_heading_correction():
     assert abs(ang) <= abs(lin) / 10.0 + 1e-9
     handle.stop()
     thread.join(5)
+
+
+# --- review fixes: max speeds, clamps, resets that are not the base's ---
+
+
+@pytest.mark.parametrize("key", ["max_linear_mps", "max_angular_rps"])
+@pytest.mark.parametrize("value", [0, -1, "fast", float("inf")])
+def test_zero_or_bad_max_speeds_are_refused(key, value):
+    cfg = ComponentConfig(
+        name="b", attributes=dict_to_struct({"world": "w", "asset": "jackal", key: value})
+    )
+    with pytest.raises(ValueError, match=key):
+        IsaacBase.validate_config(cfg)
+    with pytest.raises(ValueError, match=key):
+        IsaacBase("b").reconfigure(cfg, {})
+
+
+def test_a_clamped_move_says_so_once(monkeypatch, caplog):
+    import logging
+
+    base, handle = _base(monkeypatch, {"max_linear_mps": 0.2})
+
+    async def drive(linear, angular, duration):
+        pass
+
+    base._drive = drive
+
+    async def scenario():
+        with caplog.at_level(logging.WARNING, logger="isaac_module.models.base"):
+            await base.move_straight(400, 1000)
+            await base.move_straight(400, 1000)
+        held = [r for r in caplog.records if "held to" in r.getMessage()]
+        assert len(held) == 1 and "MoveStraight" in held[0].getMessage()
+        await base.move_straight(400, 100)  # within the limit
+        assert len([r for r in caplog.records if "held to" in r.getMessage()]) == 1
+
+    asyncio.run(scenario())
+
+
+def test_ackermann_on_a_planar_base_warns(monkeypatch, caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING, logger="isaac_module.models.base"):
+        _base(monkeypatch, {"planar_joints": ["x", "y", "z"], "kinematics": "ackermann"})
+    assert any("ackermann" in r.getMessage() and "holonomic" in r.getMessage() for r in caplog.records)
+
+
+def _jetbot_handle():
+    robot = SimpleNamespace(apply_wheel_actions=lambda a: None)
+    return IsaacBaseHandle(None, robot, FakeController(), 0.1, 0.4, (1, 1))
+
+
+def test_a_world_reset_leaves_a_jetbots_command_alone():
+    handle = _jetbot_handle()
+    handle.set_velocity(0.2, 0.5)
+    sim = SimpleNamespace(
+        _handles={"b": ({}, handle)},
+        world=SimpleNamespace(reset=lambda: None),
+        _restore_shared_base_gains=lambda: None,
+        _reinitialize_contact_views=lambda: None,
+    )
+    SimManager._reset_world(sim)
+    assert handle._cmd == (0.2, 0.5) and handle.is_moving()
+
+
+def test_a_failing_physics_step_leaves_a_command_with_no_goal_alone():
+    handle = _jetbot_handle()
+    handle.set_velocity(0.2, 0.0)
+    handle._controller = SimpleNamespace(forward=lambda command: (_ for _ in ()).throw(RuntimeError("blip")))
+    handle._on_physics_step(1 / 60)
+    assert handle._cmd == (0.2, 0.0)

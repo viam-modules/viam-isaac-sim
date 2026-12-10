@@ -324,18 +324,31 @@ def _gprim_points(prim: Any) -> np.ndarray:
     return _triangles(prim)[0]
 
 
+def metres_per_local_unit(prim: Any) -> float:
+    """Metres in one unit of the prim's own frame: the stage's metersPerUnit
+    times the scale of the prim's world transform (a robot authored in cm under
+    a 0.01-scaled parent has its lengths in cm of that prim's frame)."""
+    from pxr import UsdGeom
+
+    meters = UsdGeom.GetStageMetersPerUnit(prim.GetStage()) or 1.0
+    world = UsdGeom.XformCache().GetLocalToWorldTransform(prim)
+    scale = float(np.linalg.norm([world[0][0], world[0][1], world[0][2]]))
+    return meters * (scale or 1.0)
+
+
 def _collision_points(
     root: Any, frame: Any, skip: Sequence[str] = (), keep: Any = None
 ) -> np.ndarray:
     """Collision prims' extreme points under root, in `frame`'s (a prim)
-    coordinates and metres, leaving out the subtrees at `skip` paths and any
-    prim whose path `keep` (when given) rejects."""
+    axes and metres (the frame's own world scale included), leaving out the
+    subtrees at `skip` paths and any prim whose path `keep` (when given)
+    rejects."""
     from pxr import Usd, UsdGeom, UsdPhysics
 
     from .stage_geometry import _matrix, moved
 
     cache = UsdGeom.XformCache()
-    meters = UsdGeom.GetStageMetersPerUnit(root.GetStage()) or 1.0
+    meters = metres_per_local_unit(frame)
     out = []
     it = iter(Usd.PrimRange(root, Usd.TraverseInstanceProxies()))
     for prim in it:
@@ -454,17 +467,19 @@ def stage_wheels(
             path = str(UsdPhysics.Joint(above).GetBody0Rel().GetTargets()[0])
         return chain @ frames(j)[0]
 
+    chassis_m = metres_per_local_unit(stage.GetPrimAtPath(chassis_path))
     positions, radii = {}, []
     for name in [*left, *right]:
         prim = joints.get(name)
         if prim is None or not prim.IsA(UsdPhysics.RevoluteJoint):
             raise ValueError(f"no revolute joint {name!r} under {root.GetPath()}")
         j = UsdPhysics.RevoluteJoint(prim)
-        positions[name] = in_chassis(j, name)[:3, 3]
+        positions[name] = in_chassis(j, name)[:3, 3] * chassis_m
         link = stage.GetPrimAtPath(j.GetBody1Rel().GetTargets()[0])
         _, f1 = frames(j)
-        points = _collision_points(link, link)
-        radii.append(radius_from_points(points, f1[:3, 3], f1[:3, :3] @ axes[j.GetAxisAttr().Get()]) if len(points) else 0.0)
+        points = _collision_points(link, link)  # metres
+        anchor = f1[:3, 3] * metres_per_local_unit(link)
+        radii.append(radius_from_points(points, anchor, f1[:3, :3] @ axes[j.GetAxisAttr().Get()]) if len(points) else 0.0)
     left_xy, right_xy = [positions[n] for n in left], [positions[n] for n in right]
     if sides_swapped(left_xy, right_xy, forward_axis):
         LOGGER.warning(

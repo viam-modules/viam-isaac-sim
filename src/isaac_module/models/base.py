@@ -63,6 +63,7 @@ Attributes:
 """
 
 import asyncio
+import logging
 import math
 from typing import Any, ClassVar, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -87,6 +88,22 @@ from ..wheeled import (
 from .utils import apply_frame_to_attrs, get_attrs, validate_sim_component
 
 
+LOGGER = logging.getLogger(__name__)
+
+
+def _max_speed(attrs: Mapping[str, Any], key: str, default: float) -> float:
+    """A max speed attribute: a positive, finite number (a zero would divide a
+    move's duration by zero)."""
+    raw = attrs.get(key, default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} must be a positive number, not {raw!r}") from None
+    if isinstance(raw, bool) or not (math.isfinite(value) and value > 0):
+        raise ValueError(f"{key} must be a positive number, not {raw!r}")
+    return value
+
+
 class IsaacBase(Base, EasyResource):
     MODEL: ClassVar[Model] = Model(ModelFamily(NAMESPACE, FAMILY), "base")
 
@@ -98,6 +115,7 @@ class IsaacBase(Base, EasyResource):
         self._max_angular = 2.0
         self._turning_radius: Optional[float] = None  # ackermann only
         self._holonomic = True  # until reconfigure says it is wheeled
+        self._warned_clamp = False
         self._commands = 0  # counts motion commands, so a timed hold sees a newer one
 
     @classmethod
@@ -115,6 +133,8 @@ class IsaacBase(Base, EasyResource):
         deps = validate_sim_component(config)
         attrs = get_attrs(config)
         parse_markers(attrs.get("markers"))
+        _max_speed(attrs, "max_linear_mps", 0.5)
+        _max_speed(attrs, "max_angular_rps", 2.0)
         reject_mujoco_attrs(attrs, wheeled="swerve_modules" not in attrs and not attrs.get("planar_joints"))
         if "swerve_modules" in attrs:
             parse_swerve_attrs(attrs)
@@ -127,11 +147,16 @@ class IsaacBase(Base, EasyResource):
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
         attrs = apply_frame_to_attrs(config, get_attrs(config))
-        self._max_linear = float(attrs.get("max_linear_mps", 0.5))
-        self._max_angular = float(attrs.get("max_angular_rps", 2.0))
+        self._max_linear = _max_speed(attrs, "max_linear_mps", 0.5)
+        self._max_angular = _max_speed(attrs, "max_angular_rps", 2.0)
         self._attrs = attrs
         self._turning_radius = None
         self._holonomic = "swerve_modules" in attrs or bool(attrs.get("planar_joints"))
+        if self._holonomic and attrs.get("kinematics") == "ackermann":
+            LOGGER.warning(
+                "base %s: kinematics \"ackermann\" is for wheeled bases; this swerve or "
+                "planar base is holonomic and ignores it", self.name,
+            )
         wheeled = None
         if not self._holonomic:
             wheeled = parse_wheeled_attrs(attrs)
@@ -148,6 +173,17 @@ class IsaacBase(Base, EasyResource):
         handle, self._handle = self._handle, None
         if handle is not None:
             await asyncio.to_thread(handle.stop)
+
+    def _held(self, speed: float, limit: float, what: str, unit: str) -> float:
+        """A move's speed held to its max; says so once, so a holonomic base's
+        slower-than-asked move isn't a mystery."""
+        if speed > limit and not self._warned_clamp:
+            self._warned_clamp = True
+            LOGGER.warning(
+                "base %s: %s at %.3g %s is held to the %.3g %s maximum "
+                "(max_linear_mps / max_angular_rps)", self.name, what, speed, unit, limit, unit,
+            )
+        return min(speed, limit)
 
     def _clamp(self, linear: float, angular: float, left: float) -> Tuple[float, float, float]:
         """Hold a velocity to the max speeds (the linear part as one vector)."""
@@ -181,7 +217,7 @@ class IsaacBase(Base, EasyResource):
             raise ValueError("velocity must be nonzero")
         self._commands += 1  # only a command that will run supersedes the current one
         meters = distance / 1000.0
-        speed = min(abs(velocity) / 1000.0, self._max_linear)
+        speed = self._held(abs(velocity) / 1000.0, self._max_linear, "MoveStraight", "m/s")
         direction = 1.0 if (meters >= 0) == (velocity >= 0) else -1.0
         if self._closed_loop():
             return await self._goal("straight", direction * abs(meters), speed)
@@ -195,7 +231,7 @@ class IsaacBase(Base, EasyResource):
             raise ValueError("velocity must be nonzero")
         self._commands += 1
         radians = math.radians(angle)
-        speed = min(math.radians(abs(velocity)), self._max_angular)
+        speed = self._held(math.radians(abs(velocity)), self._max_angular, "Spin", "rad/s")
         direction = 1.0 if (radians >= 0) == (velocity >= 0) else -1.0
         if self._closed_loop():
             return await self._goal("spin", direction * abs(radians), speed)

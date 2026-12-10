@@ -4421,8 +4421,14 @@ class SimManager:
             closed_loop = False
         handle = IsaacBaseHandle(
             self, robot, controller, wheel_radius, wheel_base, sides,
-            # built whenever the link exists, so closed_loop can be turned on live
-            chassis=self._isaac.SingleXFormPrim(chassis_path) if have_chassis else None,
+            # built whenever the link exists, so closed_loop can be turned on live; the
+            # chassis is a physics link, and the default reset_xform_properties would
+            # rewrite its xform ops while the sim plays
+            chassis=(
+                self._isaac.SingleXFormPrim(chassis_path, reset_xform_properties=False)
+                if have_chassis
+                else None
+            ),
             forward_axis=wheeled["forward_axis"],
             closed_loop=closed_loop,
         )
@@ -6791,7 +6797,7 @@ class IsaacBaseHandle(BaseHandle):
             if self._goal is not None:
                 self._goal.finish(RuntimeError(f"base move failed: {exc}"))
                 self._goal = None
-            self._cmd = (0.0, 0.0)
+                self._cmd = (0.0, 0.0)  # the goal's own command; a SetVelocity one survives
 
     def _step_goal(self, step_size: float) -> None:
         # sim thread: steer the running closed-loop move from the chassis pose
@@ -6838,11 +6844,14 @@ class IsaacBaseHandle(BaseHandle):
         self.turning_radius = turning_radius
 
     def before_world_reset(self, user: bool = False) -> None:
-        """A reset teleports the base: a running move would continue from a stale
-        start, so it fails and the command is zeroed."""
+        """A reset teleports the base: a running closed-loop move would continue
+        from a stale start, so it fails and its command is zeroed. A command with
+        no goal behind it (SetVelocity, an open-loop move) is the caller's, and
+        carries on, so resetting for another component doesn't stop this base."""
         with self._lock:
-            self._end_goal("move was interrupted: the world was reset")
-            self._cmd = (0.0, 0.0)
+            if self._goal is not None:
+                self._end_goal("move was interrupted: the world was reset")
+                self._cmd = (0.0, 0.0)
             self._yaw = None
 
     def on_world_reset(self, user: bool = False) -> None:

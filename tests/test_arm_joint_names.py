@@ -74,7 +74,7 @@ def _manager():
     manager._isaac = SimpleNamespace(
         add_reference_to_stage=lambda **kw: calls.append(("usd", kw["prim_path"])),
         get_prim_at_path=lambda path: SimpleNamespace(IsValid=lambda: True),
-        SingleXFormPrim=lambda path: SimpleNamespace(
+        SingleXFormPrim=lambda path, **kw: SimpleNamespace(
             set_world_pose=lambda **pose: calls.append(("pose", path, pose))
         ),
         SingleArticulation=_Art,

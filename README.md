@@ -953,7 +953,7 @@ direction changes don't twist it.
 | `wheel_radius_m` | required |
 | `forward_axis` | the robot file's forward: `+x` (default, ROS), `-x`, `+y`, `-y` |
 | `chassis_link` | the link the modules are fixed to, under `prim_path`; its pose is the base's pose. Default `base_link` |
-| `max_linear_mps`, `max_angular_rps` | clamp `SetVelocity` (the linear part as one vector) and scale `SetPower`. Defaults 0.5, 2.0 |
+| `max_linear_mps`, `max_angular_rps` | clamp `SetVelocity` (the linear part as one vector) and scale `SetPower`. Defaults 0.5, 2.0; must be positive. A move asked to go faster runs at the limit and logs it once |
 | `wheel_drive_damping` | the wheels' velocity drive gain, N·m·s/rad (default 10): the torque per rad/s of speed error, up to the joint's effort limit |
 
 Same API as the other bases: `SetVelocity` takes `linear.y` forward mm/s,
