@@ -414,6 +414,9 @@ def usd_joint_frame(
     arm link's own weight. With no such mount, the last arm joint."""
     from pxr import Usd, UsdPhysics
 
+    # log only once the frame resolves: a lookup that keeps failing (and is
+    # retried every physics step) must not log on every step
+    notes: list = []
     sim = arm._sim
     if arm._ee is None:
         raise JointLookupError(
@@ -468,22 +471,32 @@ def usd_joint_frame(
                 if (m[1].GetName() != "WristFixedJoint", m[0]) == best
             ]
             if len(tied) > 1:
-                LOGGER.warning(
-                    "force_torque: %d fixed joints mount to the last arm link (%s); "
-                    "using %s. Set the sensor's `joint` attribute to choose one.",
+                notes.append((
+                    LOGGER.warning,
+                    (
+                        "force_torque: %d fixed joints mount to the last arm link (%s); "
+                        "using %s. Set the sensor's `joint` attribute to choose one."
+                    ),
                     len(tied),
                     ", ".join(tied),
                     tied[0],
-                )
+                ))
             prim = mounts[0][1]
         else:
             prim = last
-            LOGGER.info(
-                "force_torque: no gripper mount joint in the arm's articulation; "
-                "measuring the last arm joint %s, which includes the last link's weight",
+            notes.append((
+                LOGGER.info,
+                (
+                    "force_torque: no gripper mount joint in the arm's articulation; "
+                    "measuring the last arm joint %s, which includes the last link's weight"
+                ),
                 last.GetName(),
-            )
-    LOGGER.info("force_torque: measuring joint %s", prim.GetPath() if hasattr(prim, "GetPath") else prim.GetName())
+            ))
+    notes.append((
+        LOGGER.info,
+        "force_torque: measuring joint %s",
+        prim.GetPath() if hasattr(prim, "GetPath") else prim.GetName(),
+    ))
     usd_joint = UsdPhysics.Joint(prim)
     body_path = _joint_body_path(usd_joint, "Body1")
     if body_path is None:
@@ -506,10 +519,13 @@ def usd_joint_frame(
     )
     joint_rotation = quat_mul(body_rotation, local_rotation)
     ee_position, ee_rotation = arm._ee.get_world_pose()
-    return frame_between(
+    frame = frame_between(
         joint_position,
         joint_rotation,
         tuple(float(v) for v in ee_position),
         tuple(float(v) for v in ee_rotation),
         body_path,
     )
+    for log, *args in notes:
+        log(*args)
+    return frame

@@ -985,3 +985,22 @@ def test_get_geometries_is_empty(manager):
     _arm()
     sensor = _sensor()
     assert asyncio.run(sensor.get_geometries()) == []
+
+
+def test_a_lookup_that_keeps_failing_does_not_log_every_retry(fake_pxr, monkeypatch):
+    """A non-cached error (here the ee pose read) is retried every physics
+    step; the mount and "measuring joint" lines must not be logged each time."""
+    a, b = "/World/x/a", "/World/x/b"
+    arm = _mount_world(fake_pxr, [("CamMount", WRIST, a), ("ToolMount", WRIST, b)])
+
+    def broken():
+        raise RuntimeError("pose not ready")
+
+    arm._ee = SimpleNamespace(get_world_pose=broken)
+    lines = []
+    monkeypatch.setattr(ft.LOGGER, "warning", lambda msg, *args: lines.append(msg % args))
+    monkeypatch.setattr(ft.LOGGER, "info", lambda msg, *args: lines.append(msg % args))
+    for _ in range(50):
+        with pytest.raises(RuntimeError):
+            ft.usd_joint_frame(arm, None, [*PATHS, a, b])
+    assert lines == []
