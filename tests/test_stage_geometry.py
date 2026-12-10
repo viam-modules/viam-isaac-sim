@@ -418,6 +418,8 @@ def test_rpy_survives_float32_near_gimbal_lock(rpy):
         # other entries rounding noise (the old asin read 89.97 deg and atan2(0, 0) a yaw of 0)
         m32[2, 0] = np.sign(m32[2, 0]) * float(np.nextafter(np.nextafter(np.float32(1), np.float32(0)), np.float32(0)))
         m32[0, 0] = m32[1, 0] = 0.0
+    out = stage_geometry._rpy(m32)
+    assert _rpy_matrix(*out) == pytest.approx(m[:3, :3], abs=1e-6)
 
 
 @pytest.mark.parametrize("noise", [3e-7, -3e-7])
@@ -431,5 +433,3 @@ def test_rpy_keeps_the_yaw_with_float32_noise_in_the_first_column(noise):
     m32[0, 0], m32[1, 0] = noise, -noise
     out = stage_geometry._rpy(m32)
     assert _rpy_matrix(*out) == pytest.approx(m[:3, :3], abs=1e-5)
-    out = stage_geometry._rpy(m32)
-    assert _rpy_matrix(*out) == pytest.approx(m[:3, :3], abs=1e-6)
