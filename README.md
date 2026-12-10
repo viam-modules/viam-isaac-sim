@@ -25,13 +25,19 @@ What it is/does
 | `viam-labs:isaac-sim:gripper` | `gripper` | Exposes a supported parallel gripper, including the Lite 6's integrated gripper. |
 | `viam-labs:isaac-sim:camera` | `camera` | Creates (or attaches to) a camera prim and serves RGB, and optionally depth and point clouds. |
 | `viam-labs:isaac-sim:lidar` | `camera` | An RTX lidar (RPLidar S2E, Ouster OS1-32) served as a point-cloud camera. |
-| `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
+| `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive or skid-steer robot (jetbot, jackal) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:spawner` | `sensor` | Feeds randomised box parcels onto an infeed spot from a pool of physics cubes. |
+| `viam-labs:isaac-sim:scale` | `sensor` | A platform scale: weighs the props resting on its platform, with tare. |
+| `viam-labs:isaac-sim:force_torque` | `sensor` | A six-axis wrist force-torque sensor on an arm, like `viam-labs:mujoco-sim:force_torque`. |
+| `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
+| `viam-labs:isaac-sim:photo_eye` | `sensor` | A through-beam photo-eye: one PhysX ray sampled every physics step, counting each time the beam becomes blocked. |
+| `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
-are `lite6_gripper` and `robotiq_2f_85`. The Lite 6 assets require Isaac Sim
+are `lite6_gripper`, `robotiq_2f_85` and `suction`. The Lite 6 assets require Isaac Sim
 5.0 or newer. Anything else can be loaded with `usd_path`, or attached to prims
 already in your stage with `prim_path`.
 
@@ -119,6 +125,8 @@ Isaac cubes. Generated entries have `"from_toggler": true`; each run replaces
 those entries while preserving authored props. Dimensions and positions are
 converted from Viam millimeters to Isaac meters. Rotated boxes are rejected
 until orientation composition is supported.
+For a new fixed shape, an [obstacle](#obstacle-attributes) does the same in one
+component, with rotations, spheres and capsules, and needs no toggler run.
 The mapping's `static_materials` object optionally assigns the lightweight
 `wood` and `brushed_metal` USD Preview Surface presets to generated props. These
 presets set base color, roughness, and metallic response; they do not use image
@@ -190,6 +198,7 @@ origin), since the module can't resolve the parent's pose.
 | `livestream_public_ip` | _auto-detected_ | IP advertised to streaming clients |
 | `livestream_width` / `livestream_height` | `1280` / `720` | streamed resolution |
 | `dome_light` | `false` | add a neutral dome light at `/World/DomeLight` with intensity 1000 |
+| `lighting` | _Isaac's default lights_ | lights set the same way as in `viam-labs:mujoco-sim`; see [Lighting](#lighting) |
 | `usd_stage` | _empty stage + ground plane_ | USD file or omniverse:// URL to open |
 | `physics_dt` | `1/60` | physics step size in seconds |
 | `rendering_dt` | one render per capture sample | render period in seconds; must be an integer multiple of `physics_dt`. Defaults to `1/capture_rate_hz` when that is a whole number of physics steps (`1/20` for 20 Hz capture at 60 Hz physics), else `physics_dt`. Set it explicitly to `physics_dt` for a smooth livestream |
@@ -230,6 +239,63 @@ restores configured spawn poses. Pose changes zero linear and angular velocity.
 Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
+
+### World-reset hooks
+
+A handle can define `before_world_reset(self, user=False)` (called before
+`world.reset()`) and `on_world_reset(self, user=False)` (called after the
+reset and its fix-ups). `user` is True for the `reset` command and False for
+resets a component spawn needs. A failing hook is logged and the others still
+run. A reset requested from inside a hook is skipped with a warning.
+
+If `world.reset()` itself raises, `on_world_reset` is not called, so a hook
+must not rely on before/after pairing: state set in `before_world_reset` has
+to be recoverable without the after hook. `SimManager._in_reset` is False again
+once the reset is over, including after a failure, which is how a hook can
+detect that.
+
+### Lighting
+
+`lighting` adds lights to the world. It takes the same config as the
+`viam-labs:mujoco-sim` world, so a MuJoCo world's lights work here unchanged.
+Without it, the world keeps Isaac's default lights.
+
+```json
+"lighting": {
+  "lights": [
+    {"type": "directional", "direction": [0, 1, 0], "position": [0, -6.8, 1.25]},
+    {"type": "spot", "position": [0.5, 0, 1.5], "direction": [0, 0, -1], "cutoff_deg": 40, "shadows": false}
+  ]
+}
+```
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `lights` | list | Isaac's default lights | The world's lights. Setting it switches off the module's default lights (those of Isaac's default environment, or the fallback lights added without it). `[]` leaves the world unlit apart from `dome_light` and any lights in a `usd_stage`, which are never switched off. |
+| `keep_default_light` | bool | `false` | Keep the default lights as well as `lights`. |
+
+Each light:
+
+| Name | Type | Default | Description |
+|---|---|---|---|
+| `type` | string | `"directional"` | `"directional"` (parallel rays, like the sun), `"spot"` or `"point"`. |
+| `position` | [x, y, z] | see description | Meters, in the world frame. A directional light pointing down defaults to 3 m up along its ray through the world origin (`[0, 0, 3]` for a light straight down); anything else defaults to `[0, 0, 3]`. Only spot and point lights depend on it. |
+| `direction` | [x, y, z] | `[0, 0, -1]` | Where it points; any length but zero. A point light ignores it. |
+| `color` | [r, g, b] | `[0.7, 0.7, 0.7]` | 0 to 1; also its brightness, which scales linearly with it. The default was tuned to light a scene well as its only light. |
+| `shadows` | bool | `true` | Whether it casts shadows. |
+| `cutoff_deg` | float | `45` | `"spot"` only: the cone's half-angle, up to 90. |
+
+Lights are rebuilt whenever the world is reconfigured, so editing them takes
+effect without restarting the module. Unlike the rest of the world config,
+they don't need a restart. They are under `/World/Lights`. Spot and point
+lights are 5 cm sphere lights, as bright at 2 m as a default directional
+light. With the default lights off, the sky is black, as in MuJoCo.
+
+MuJoCo's other lighting keys (`headlight`, `skybox`, `shadows`,
+`shadow_size`, `reflections`, `antialias`) are accepted, so a MuJoCo config
+still loads, but have no effect here; each is logged as a warning. For global
+shadows and reflections, use `kit_settings`, for example
+`{"/rtx/reflections/enabled": false}`.
 
 ### World state store
 
@@ -281,6 +347,51 @@ that plans around the store's contents can't plan with a held object, set
 `"world_state": false` on that prop.
 
 
+### obstacle attributes
+
+An obstacle is a fixed box, sphere or capsule, such as a table, wall, bin or
+post. Its shape is the frame's `geometry`. RDK puts that geometry in the frame
+system, so Viam's motion planner avoids it and the 3D scene shows it, and the
+module adds the same shape to the stage as a fixed collider, so the arm, props
+and cameras meet it too. Configure the shape once:
+
+```json
+{
+  "name": "table",
+  "api": "rdk:component:generic",
+  "model": "viam-labs:isaac-sim:obstacle",
+  "frame": {
+    "parent": "world",
+    "translation": { "x": 400, "y": 0, "z": 0 },
+    "geometry": { "type": "box", "x": 600, "y": 800, "z": 20,
+                  "translation": { "x": 0, "y": 0, "z": -10 } }
+  },
+  "attributes": { "world": "sim-world", "color": [0.6, 0.5, 0.4] }
+}
+```
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `color` | [r, g, b] | No | `[0.7, 0.7, 0.7]` | RGB, 0 to 1. |
+| `visual_material` | string | No | | `wood` or `brushed_metal`, as for props; replaces `color` in camera images. |
+| `static_friction` | float | No | `1.0` | Non-negative. |
+| `dynamic_friction` | float | No | `1.0` | Non-negative. |
+
+The frame's `parent` must be `world`. A geometry is a `box` (`x`, `y`, `z` in
+mm), a `sphere` (`r`) or a `capsule` (`r`, and `l` tip to tip along the
+geometry's Z; `l` must be at least `2r`). The geometry's `translation` and
+`orientation` place the shape within the frame, and the frame's orientation
+turns both. Mesh geometries aren't supported yet. Viam's geometry API has no
+cylinder, so use a capsule or box for a round post.
+
+Obstacles never move, and `reset` leaves them where they are. Unlike arms and
+cameras, editing or removing an obstacle takes effect without restarting the
+module: its prim is rebuilt or removed. The prim is at
+`/World/Obstacles/<name>`. It is a static collider with no rigid body, so
+props rest on it. It isn't published to the world state store, because the
+frame system already has it.
+
 ### arm attributes
 
 `world` (required), one of `asset` / `usd_path` / `prim_path`, plus optional
@@ -294,7 +405,42 @@ targets move (`MoveToJointPositions`, `MoveThroughJointPositions`,
 joint-space segment, with the fastest joint running at the limit. It is also
 the velocity limit reported to trajectory parameterizers. Streamed trajectories
 follow their own timestamps. Gripper joints on an integrated articulation are
-unchanged. `max_joint_deg_s2` sets the
+unchanged. `drive_stiffness` (N m/rad) and `drive_damping` (N m s/rad) set the
+joint drives: one positive number for every joint of this arm (damping may be
+0; stiffness must be above 0), or a list in `joint_names` order. The values are
+torque gains for force drives and are scaled by joint inertia for acceleration
+drives; `dynamics_metadata` reports each joint's `drive_type` (`force` or
+`acceleration`). Both can be changed by reconfiguring the arm: the new values
+are written to USD and applied live (removing an attribute, or setting it to
+`null`, does not restore the authored value until the module restarts; a reconfigure
+that changes a gain to `null` logs a warning and keeps that gain in effect. The one
+exception is the `ur5e` default: removing `drive_damping` applies that default
+again live and logs it, while `null` still keeps the gain in effect). They apply to this arm's joints only (arms can share an
+articulation; on an arm with no `joint_names` from config or from a known
+asset (`franka`, for one, has none, so its arm is every DOF of the articulation,
+fingers included), a gain reaches every DOF of the articulation, which may
+include gripper joints, and the module logs a warning once: set `joint_names`
+(for `franka`, `panda_joint1` to `panda_joint7`) to restrict it; that also makes
+the arm 7 joints, so a 9-value target is then rejected, and on a running arm it
+needs a module restart. A list must
+have one value per joint the arm drives, else the config is
+rejected (at validation when the joint order is known, otherwise at spawn). A
+`franka` arm without `joint_names` has 9 joints on a real articulation but 6 in
+mock unless `mock_dof` is set, so a list for it can match only one of the two:
+use a scalar, or set `joint_names` (or `mock_dof: 9`) so both agree. Gains of a
+gripper asset such as `lite6_gripper` or `g2` are never an arm's default), are written to USD so a world reset keeps them, and are
+reapplied to the live controller after every reset; `dynamics_metadata`
+reports the values in effect. **UR5e default changed:** `ur5e` now defaults to
+`drive_damping` `[2000, 2000, 2000, 800, 800, 200]` (keyed by joint name, so a
+`joint_names` subset or reorder still gets each joint's own value) and keeps its
+authored stiffness. Set `"drive_damping": null` to disable that default. The default applies only to the asset's own USD: with a `usd_path` (a URDF or a custom USD) it is not applied. Changing `usd_path` on a running arm needs a module restart, so removing it live does not start applying the default to the file already loaded. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
+0.25]` against stiffness up to 5e5, so joints ring and moves report "did not
+converge ... stuck joints" even at 30 deg/s. Measured with a Robotiq 2F-85 in the
+simulation sandbox, this damping passed a rail + UR5e machine-tending cell twice (4 of
+4 parts each time; the authored drives stalled every run) and a 12-carton depalletize; a
+softer stiffness (20000) sagged 0.9 degrees on the wrist and failed. To get the
+old behaviour, set `drive_damping` to the authored values above. Other assets keep their authored
+drives unless you set the attributes. `max_joint_deg_s2` sets the
 positive finite per-joint acceleration limit reported to trajectory
 parameterizers. `is_moving_velocity_threshold_rad_s` sets the per-joint velocity
 noise floor used by `IsMoving`; it defaults to `0.01` rad/s and must be finite
@@ -306,8 +452,10 @@ NVIDIA's integrated gripper variant and defaults to its gripper body.
 `uf850_g2` is a UFACTORY 850 with its Gripper G2, shipped with this module
 rather than the Isaac content server (`src/isaac_module/assets/uf850_g2`, with
 its source and license in `NOTICE.md`); it defaults to `link6`, the flange.
-`initial_joint_positions_deg` (known assets, in their joint order) spawns the
-arm at that pose instead of zero joints, and a world `reset` returns it there.
+`initial_joint_positions_deg` (known assets or arms with `joint_names`, in that
+joint order; degrees for a revolute joint, mm for a prismatic one such as a rail; a value outside the joint's limits is rejected, except that one within 1 degree or 1 mm past a limit is clamped to it with a warning) spawns the arm at that pose instead of zero joints, and a world
+`reset` returns it there. An arm attached to another arm's articulation applies
+it to its own joints only, leaving the sibling's joints where they are.
 
 `usd_path` can also point at a `.urdf`: the module imports it with Isaac's
 URDF importer into a USD in its data directory (`VIAM_MODULE_DATA`), cached by
@@ -408,6 +556,66 @@ and serves none. Stage units are converted to meters (`metersPerUnit`).
   "planning_geometry": "mesh", "visual_models": true }
 ```
 
+#### Mounting an arm on another robot
+
+`mount_prim` mounts a known `asset` (or a `usd_path`) on a link of a robot
+another arm component already spawned, such as a UR5e on a rail's carriage,
+without one URDF holding both robots. The module
+references the asset under the mount robot's prim (`/World/rail/<arm name>`),
+removes its own articulation root, and fixes the mount link to the asset's root
+link (the link its first joint hangs off, or `base_link`), the way a gripper
+joins an arm. The asset's joints then appear in the mount robot's articulation
+and this arm drives them with the asset's `joint_names`; `initial_joint_positions_deg`
+and the known asset's kinematics and `base_yaw_offset_deg` keep working.
+`mount_position` (meters) and `mount_orientation_rpy_deg` place the arm's base in the
+mount link's USD axes. Make the mount robot's component the arm's Viam frame
+parent, so motion plans the combined chain. The frame must equal the mount
+pose relative to the mount robot's end frame, in millimeters and the frame's
+own orientation: the simulator places the arm from `mount_position` and
+`mount_orientation_rpy_deg`, motion plans from the frame, and nothing makes them
+agree. The module logs a warning naming both when they differ. For a mount robot
+loaded from a known asset (one with a `base_yaw_offset_deg`, or a tool or wrist
+link whose axes differ from the end frame), the end frame is not the USD link's
+axes, so the frame is not simply `mount_position` and the warning is a prompt to
+check, not always an error. `position` and `orientation` are not used, and `prim_path` is rejected with `mount_prim`.
+Each joint name of the mounted asset (and of a gripper on it) must be new to the
+mount robot's articulation, so one rail takes one UR5e, not two; a duplicate is
+rejected with an error. `mount_prim` must be a rigid link (a prim with `UsdPhysics.RigidBodyAPI`), and the
+asset's prim path under the mount robot must not already exist. If an arm is
+closed and comes back, its authored mount is reused; the module warns when
+`mount_prim`, `mount_position` or `mount_orientation_rpy_deg` now differ, and the
+new values take effect after a module restart. If the mount fails after the asset
+is referenced (a bad `joint_names`, or the handle cannot be built), the module
+removes the asset prim, its mount joint and its registrations again. A
+differential or skid-steer base (`viam-labs:isaac-sim:base` with `wheel_joints`) can't be a mount
+robot yet: in Isaac the mounted arm's joints disturbed the base's spawn pose and
+wheel drive, so the module rejects it with an error. Mounting on a swerve or
+planar-joint base (`swerve_modules`, `planar_joints`) is untested and not refused.
+
+```json
+[
+  { "name": "rail", "api": "rdk:component:arm", "model": "viam-labs:isaac-sim:arm",
+    "attributes": { "world": "sim-world", "usd_path": "/path/to/rail.urdf",
+                    "joint_names": ["rail_joint"], "prim_path": "/World/rail",
+                    "end_effector_prim": "/World/rail/carriage" },
+    "frame": { "parent": "world" } },
+  { "name": "ur", "api": "rdk:component:arm", "model": "viam-labs:isaac-sim:arm",
+    "attributes": { "world": "sim-world", "asset": "ur5e",
+                    "mount_prim": "/World/rail/carriage",
+                    "mount_position": [0, 0, 0.05] },
+    "frame": { "parent": "rail", "translation": { "x": 0, "y": 0, "z": 50 } } }
+]
+```
+
+The mount robot is spawned first (the frame parent becomes a dependency). Set
+`joint_names` on the mount robot (`["rail_joint"]` above): without it, the robot
+takes every joint of its articulation when it is re-created, including the
+mounted arm's, and the module logs a warning when it mounts onto such a robot.
+Adding a mounted arm resets the world, as attaching a gripper does: every
+robot returns to its initial joint positions. The mount
+link must be a rigid body of that robot's articulation; renaming the
+mounted arm needs a module restart (the module refuses a renamed arm until then).
+
 For timestamped controllers, arm `DoCommand` accepts
 `{"command":"set_joint_targets_radians","values":[q0,...,qN]}`. It validates
 one finite radians target per arm joint, latches them, and returns immediately without waiting
@@ -427,10 +635,116 @@ grip point 172 mm past the flange.
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "g2"}}
 ```
 
+`GetGeometries` serves the 2F-85 jaw box as 36 x 146 x 153 mm. With the
+default mounting its longest extent, across the jaws, runs along the gripper
+frame's y axis: the jaws open along y. A grasp planner that assumes they open
+along x closes them across the wrong side of a part, so configure it for y or
+turn its grasps 90 degrees about the tool's z axis.
+
+`suction` is a vacuum cup for picking parts from the top (a depalletizer, a
+conveyor pick, a gantry sorter). It mounts like the `robotiq_2f_85`: under the
+`parent_prim` link (default `<arm>/wrist_3_link`) at an optional
+`local_position` (m) and `local_orientation_rpy_deg`, with the tool axis along
+the mount frame's +z. The module authors a small cylinder with collision on
+there, so it shows in Isaac, and `GetGeometries` and the kinematics serve it as
+a box behind the gripper frame's origin.
+
+That origin is wherever the gripper's Viam `frame` puts it; the module does not
+move it. Set the frame translation to the cup tip, which is `local_position`
+plus `cup_height_m` along the tool z. For a cup mounted at `local_position`
+`[0, 0, 0.05]` with `cup_height_m` `0.02` and no rotation, the frame is
+`"translation": {"x": 0, "y": 0, "z": 70}` (mm) in the parent arm's frame.
+Without it the served box sits `cup_height_m` too far back and motion planning
+puts the tip in the wrong place.
+
+| attribute | default | meaning |
+| --- | --- | --- |
+| `cup_radius_m` | `0.02` | cup radius |
+| `cup_height_m` | `0.02` | cup length from the mount to the tip |
+| `reach_m` | `0.01` | how far past the tip a part's surface may be and still be picked |
+| `max_payload_kg` | none | a part heavier than this is not picked |
+| `suction_backend` | `"native"` | `"native"` uses Isaac's surface gripper; `"weld"` uses the module's own search and fixed joint (see below) |
+| `coaxial_force_limit_n` | none | native only: pulling the part off along the cup axis with more than this force releases it |
+| `shear_force_limit_n` | none | native only: sliding the part sideways with more than this force releases it |
+
+With no force limit set, a hold is effectively unbreakable (1e6 N).
+`reach_m`, `max_payload_kg` and the force limits apply on reconfigure. The cup's size and mount
+are authored into the stage once, so changing them logs a warning and needs a
+module restart; until then `GetGeometries` keeps serving the cup as authored.
+
+**Changed default:** a #58 suction config with no `suction_backend` now runs on
+the native backend. The first time such a cup is created the world is reset
+(see below), Isaac chooses the part instead of the weld backend's entry-surface
+search (no 2 mm penetration tolerance, no lower-name tie-break), and when the
+part Isaac chooses is over `max_payload_kg`, `Grab` returns `false` where the
+weld backend would have tried the next candidate. Set `suction_backend: "weld"`
+to keep the #58 behaviour.
+
+By default (`suction_backend: "native"`) the cup runs on Isaac's own
+`isaacsim.robot.surface_gripper` extension, which the module enables the first
+time a suction gripper is created. The module authors an Isaac `SurfaceGripper`
+prim under the cup, with one attachment-point joint at the cup tip (body0 is
+the parent link, the cup axis is the joint's forward axis, all six axes locked).
+`reach_m` is the gripper's max grip distance and the force limits are its
+coaxial and shear limits. `Grab` closes the gripper and waits while it is
+closing, retrying for 0.25 s; it returns `true` if the extension attached a
+part and `false` if none was in reach by then. Isaac decides which part it
+attaches to, so the entry-surface search below does not apply. The module then
+accepts the part only if it is a movable prop declared in the world's `props`
+(not `fixed`, not a kinematic body) and within `max_payload_kg`; otherwise it
+opens the gripper again and `Grab` returns `false`. `meta.held_prop` comes from
+the extension's gripped objects. If the extension, its Python binding or its schema cannot be
+imported (the binding moved in Isaac 6.1), or the gripper cannot be created, the module logs a warning and uses
+the `"weld"` backend instead. Creating the native gripper resets the world (the
+extension registers its SurfaceGripper prim when the simulation starts), so
+arms return to their default pose and held parts are released. The extension's hold breaks when a force limit is
+exceeded, and `IsHoldingSomething` then reports `false`.
+
+With `suction_backend: "weld"`, `Grab` looks for the free rigid prop that the
+cup's axis enters nearest the tip:
+the surface where the axis enters the prop's collider box has to be between 2 mm
+inside the tip and `reach_m` past it (a tip buried deep inside a large collider
+does not match). Equal distances go to the lower prop name. Sphere and capsule
+colliders are tested as their bounding boxes. A prop qualifies if it is not
+`fixed`, has a rigid body that is not kinematic, and is within
+`max_payload_kg`. The rigid body is the prop's own prim if it has `RigidBodyAPI`,
+else the single descendant that does; a `usd` prop that is scenery, or whose
+body is ambiguous, is skipped. If a prop qualifies, `Grab` welds that body to
+the parent link with a `UsdPhysics.FixedJoint` (excluded from the articulation,
+as Isaac's surface gripper does), placed so the part does not move, and returns
+`true`; the arm carries the part's mass physically. Otherwise it returns
+`false`.
+
+The payload is checked against the body's `MassAPI` mass in Isaac, or the
+prop's configured `mass` where that is not authored. When `max_payload_kg` is
+set and neither is known, the prop is still picked and `IsHoldingSomething`
+reports `meta.payload_unknown: true`; it is `false` otherwise.
+
+`Open` and `Stop` release the part (the native backend opens the gripper; the
+weld backend removes the joint). `IsHoldingSomething` reports whether the
+gripper is holding a part (it ignores `sensorless`), `meta.held_prop` names the prop, and
+there are no `jaw_*` keys because the cup is binary. `GetCurrentInputs` is `[1]`
+while holding and `[0]` otherwise, and `policy_metadata` reports
+`gripper_mode: binary`. A world reset, or moving the held prop with
+`set_prop_pose` or `park_props`, releases it first. The cup only picks props
+declared in the world's `props`.
+
+Mock mode ignores `suction_backend` and runs the weld backend's search from the mock arm's fixed end pose and does not
+move the prop. Mock cube props are rigid bodies; a mock `usd` prop is one only
+when it has a `mass` or `rigid_body: true`, and `kinematic: true` excludes it.
+
+```json
+{"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "suction", "parent_prim": "/World/arm/wrist_3_link", "local_position": [0, 0, 0.05], "local_orientation_rpy_deg": [0, 0, 0], "cup_radius_m": 0.025, "reach_m": 0.01, "max_payload_kg": 2.0}}
+```
+
 `sensorless` is an optional boolean, defaulting to `false`. When `false`,
 `IsHolding` retains the simulator's contact/stall detection. When `true`,
 `IsHolding` reports whether a closed grip command is active; `Open`, `Stop`, and
-non-closed input commands clear that state. Set `sensorless: true` for the Lite6
+non-closed input commands clear that state; it does not depend on contact
+forces. If the physics backend fails a contact-force read, the simulator logs a
+warning once, keeps the last known forces, reports the failure as
+`contact_forces_error` in the `IsHoldingSomething` meta, and `firm_grasp` stays
+false until reads succeed again. Set `sensorless: true` for the Lite6
 to match the production gripper. The module logs a warning when a
 `lite6_gripper` is configured without it.
 
@@ -488,6 +802,60 @@ grippers keep their jaw box.
 { "arm": "franka", "joint_names": ["panda_finger_joint1", "panda_finger_joint2"],
   "open_position": 0.04, "closed_position": 0.0 }
 ```
+
+### force_torque attributes
+
+A six-axis wrist force-torque sensor, compatible with
+`viam-labs:mujoco-sim:force_torque` so MuJoCo cell configs and scripts port
+unchanged. It reads PhysX's incoming joint force for the tool's mount link: the
+wrench the arm transmits to the gripper, what it holds and what it touches. The
+mount is the gripper's fixed joint (the Robotiq's `WristFixedJoint`) when it is
+a link of the arm's articulation: a fixed joint from the last arm link, directly
+or through other fixed joints (an adapter plate), preferring `WristFixedJoint`,
+then the nearest. If several fixed joints tie, the first in stage order is used
+and the log warns; set `joint` to choose one. The chosen joint is logged at
+startup. Otherwise the arm's last joint, which also
+carries the last arm link's weight. It adds no mass or geometry. The arm needs
+`end_effector_prim`.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `arm` | string | Yes* | the frame parent | The arm component to measure. Set the frame's `parent` to the same arm, with no translation or orientation. |
+| `filter_s` | float | No | `0.02` | Low-pass time constant in simulator seconds, applied on every physics step. `0` reads the latest raw step value. |
+| `force_noise_n` | float | No | `0` | Force noise, a standard deviation in N on each axis. |
+| `torque_noise_nm` | float | No | `0` | Torque noise, a standard deviation in N·m on each axis. |
+| `seed` | int | No | `0` | Seeds the noise so a run repeats. |
+| `joint` | string | No | the gripper mount joint, else the arm's last joint | Measure the incoming force of this joint's child link instead. The end effector must be fixed to that link: a joint that moves relative to the end effector (a finger or wrist joint) is not supported. |
+| `mock_mass_kg` | float | No | `0` | Mock mode only: a tool of this mass hangs from the flange. |
+
+`GetReadings` returns `force` `{x, y, z}` in N and `torque` `{x, y, z}` in N·m
+of the tool on the flange, in the arm's end-effector frame (z out of the
+flange) and about its origin, minus any tare, plus `tared`. A hanging gripper
+reads its weight along +Z. Readings error until the arm is in the scene.
+`DoCommand` `{"command": "tare"}` returns `{"tared": true}` and later readings
+subtract the current one; `{"command": "untare"}` returns `{"tared": false}`.
+With no gripper mount the measured link includes the arm's last link, so tare to
+read the tool alone; that tare holds for the pose it was taken in, since the last
+link's weight rotates with it. `world.reset()` restarts the filter and keeps the tare.
+
+```json
+{
+  "name": "wrist-ft",
+  "type": "sensor",
+  "model": "viam-labs:isaac-sim:force_torque",
+  "frame": { "parent": "my-ur5e" },
+  "attributes": {
+    "world": "sim-world",
+    "arm": "my-ur5e",
+    "force_noise_n": 0.1,
+    "torque_noise_nm": 0.005
+  }
+}
+```
+
+Use it with an arm that has `"asset": "ur5e"` and a `viam-labs:isaac-sim:gripper`
+(`robotiq_2f_85`, the default) naming the same arm.
 
 ### camera attributes
 
@@ -588,6 +956,209 @@ the component the prim belongs to, not `world` (rejected).
 }
 ```
 
+### scale attributes
+
+A platform scale, with the same contract as `viam-labs:mujoco-sim:scale`. `world`
+and `size_m` (`[x, y, z]` meters) are required; `color` (`[r, g, b]`, 0 to 1,
+default `[0.6, 0.6, 0.62]`) and `mock_weight_kg` (what a mock-mode scale reads,
+default 0) are optional. Place it with the standard `frame`, parent `world`: the
+frame is the centre of the platform's **top face**, and the platform is a box of
+`size_m` below it (the frame's orientation tilts it).
+
+`GetReadings` returns `weight_kg` (minus the tare) and `stable` (the weight moved
+less than 5 g over the last 0.3 s). The weight is the normal contact force from
+the dynamic props on the platform, divided by g, filtered with a 0.1 s time
+constant, so a parcel reads stable about a second after it lands.
+`DoCommand {"command": "tare"}` sets the tare to the current weight and returns
+`{"tare_kg": ...}`; a world reset restarts the filter and keeps the tare.
+
+viam-server never asks a sensor for its geometry, so give the frame the
+platform box or the motion planner can't see the scale. When the frame has no
+geometry the module logs the one to paste. The platform is also published to the
+[world state store](#world-state-store), so the 3D scene shows it.
+
+The scale weighs the world's **dynamic props**, not every contact: a fixed prop,
+a `usd` prop with no dynamic rigid body (on its root or a descendant), a body added
+with `add_usd`, or anything else that isn't a configured world prop adds nothing,
+where `viam-labs:mujoco-sim:scale` weighs any contact. The list of props is read
+when the scale is created. The module sets a zero sleep threshold on those bodies only, so that a parcel
+left on the platform keeps reading its weight, and puts back the threshold
+authored before (or clears it) when the last scale weighing a body is removed.
+Adding, editing or removing an `obstacle` component while a scale exists marks
+the scale's contact view stale and the scale re-initializes it on its next read;
+the world is not reset, so arms, props and suction are untouched. If that
+re-initialize fails, the obstacle edit still succeeds and the scale retries on
+each step. If the physics
+view goes stale, `GetReadings` returns an error after 30 consecutive physics
+steps without a contact reading rather than the last weight.
+
+The platform is a kinematic box, so adding a scale (or changing its size or
+frame) re-authors it and resets the world, which puts every prop back at its
+spawn pose. A `color` change shows in the 3D scene (the world state store) at once, but
+the platform's Isaac prim keeps its colour until viam-server restarts. A reconfigure creates a new scale, so it zeroes the tare. The prim
+stays in the stage after the scale is removed: it still collides with props but
+is no longer in the motion planner's world. The
+platform can't be moved with `set_prop_pose` or `park_props` (they refuse it);
+change the scale's frame instead.
+
+```json
+{
+  "name": "scale",
+  "api": "rdk:component:sensor",
+  "model": "viam-labs:isaac-sim:scale",
+  "frame": {
+    "parent": "world",
+    "translation": { "x": 0, "y": 550, "z": 450 },
+    "geometry": { "type": "box", "x": 350, "y": 350, "z": 450, "translation": { "x": 0, "y": 0, "z": -225 } }
+  },
+  "attributes": { "world": "sim-world", "size_m": [0.35, 0.35, 0.45] }
+}
+```
+
+### range_sensor attributes
+
+A cone of PhysX raycasts cast when you read it, reporting the nearest hit as
+`distance` in meters (like RDK's ultrasonic sensor). Same attributes and
+readings as the MuJoCo module's `range_sensor`. A sensor on a base is placed with
+a `frame` whose parent is the base: translation in mm, orientation in the base's
+chassis link axes (+X forward, +Y left, +Z up), the same axes the wheeled bases
+use. Isaac wheeled-base frames stay at the spawn, so the sensor is
+attached to a prim and rides with it: `parent_prim` defaults to the frame
+parent base's `chassis_link` under its `prim_path` (an `asset` base defaults to
+the asset's chassis link, else `chassis`; swerve bases default to `base_link`).
+A base made from `usd_path` / `prim_path` with no `chassis_link` has no moving
+body to default to, so the config errors: set `chassis_link` on the base or
+`parent_prim` on the sensor. The frame is read in that prim's axes;
+`parent_prim_rpy_deg` rotates it first. A MuJoCo base frame is +X right, +Y
+forward: keep a MuJoCo sensor frame unchanged by setting
+`"parent_prim_rpy_deg": [0, 0, -90]`, or convert it (an offset `(x, y, z)` is
+`(y, -x, z)` here, and the orientation turns -90 degrees about z). The frame
+parent is a dependency, so the sensor builds after its base. The sensor's +X is
+the cone axis, so a frame with no orientation points the cone forward.
+
+A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
+`parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
+With a world frame and an explicit `parent_prim`, the frame is ignored (the
+module logs a warning); place the sensor on that prim with `local_position` /
+`local_orientation_*`. A sensor mounted on `/World` has no robot of its own, so
+its rays report every hit.
+
+To mount on a specific link of a base or arm, set `parent_prim` and
+`local_position` / `local_orientation_rpy_deg` (or `local_orientation_wxyz`);
+these win over the frame. `parent_prim` is required unless the frame's parent is
+a base or the world.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `frame` | frame | No | | Mount pose relative to a base (see above). |
+| `parent_prim` | string | Unless `frame.parent` is a base or the world | the base's chassis prim, or `/World` for a world frame | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
+| `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,0]` | Rotation from the frame's axes into the prim's axes; `[0,0,-90]` keeps a MuJoCo base frame (+Y forward). |
+| `local_position` | [x, y, z] m | No | from `frame`, else `[0,0,0]` | Sensor origin in the parent prim's frame. |
+| `local_orientation_rpy_deg` | [r, p, y] | No | from `frame`, else `[0,0,0]` | Sensor orientation in the parent prim's frame; the sensor's +X is the cone axis. |
+| `local_orientation_wxyz` | [w, x, y, z] | No | from `frame`, else identity | Same as a quaternion; wins over `local_orientation_rpy_deg`. |
+| `cone_deg` | float | No | `20` | Full cone angle, at least 0 and under 180. `0` is a single ray along +X. |
+| `rings` | int | No | `2` | Rings of rays around the axis ray. Ring `i` sits at `i / rings * cone_deg / 2` off the axis. |
+| `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. `rings * rays_per_ring` is at most 10000 (every ray is a raycast per reading). |
+| `range_min_m` | float | No | `0.02` | At least 0. Nearer hits read as `range_min_m`. |
+| `range_max_m` | float | No | `4` | The reading when nothing is hit within range. |
+| `mock_distance_m` | float | No | `range_max_m` | Mock mode only: the reading, clamped to the range. |
+
+Numeric attributes must be finite. `GetReadings` returns `{"distance": <m>}`;
+`DoCommand` returns `{}`; reading while the simulation is paused returns an
+error rather than a distance. All attributes apply live. A level cone sees the
+floor if it is mounted low: pitch the sensor up by about half the cone, or use
+`cone_deg: 0`.
+
+```json
+{
+  "name": "bumper",
+  "model": "viam-labs:isaac-sim:range_sensor",
+  "type": "sensor",
+  "frame": {
+    "parent": "my-jetbot",
+    "translation": { "x": 60, "y": 0, "z": 20 }
+  },
+  "attributes": {
+    "world": "sim-world",
+    "cone_deg": 0,
+    "range_max_m": 1.5
+  }
+}
+```
+
+The frame is in the chassis link's axes (60 mm forward along +X, and with no
+orientation the cone points forward), and the base's `chassis_link` supplies
+the mount prim.
+
+### photo_eye attributes
+
+A through-beam photo-eye with the MuJoCo module's `photo_eye` attributes and
+readings. The beam starts at the frame's origin and runs along its +X. It is
+sampled in a physics callback on every physics step (not at read time), so a
+parcel that passes between two reads is still counted; `GetReadings` returns the
+latest state; it raises while the simulation is not playing or before the first
+physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
+raycast.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `range_m` | float | No | `2` | Beam length, finite and above 0. |
+| `mock_blocked` | bool | No | `false` | Mock mode only: the beam starts blocked (not counted). |
+
+`GetReadings` returns `blocked` (something within range), `distance_m` (to the
+hit, or `range_m`) and `count` (times the beam became blocked since configure or
+reset; a beam already broken at the first step counts once). `DoCommand`
+`{"command": "reset"}` zeroes `count` and returns `{"count": 0}`; a user
+`reset` of the world zeroes it too, and clears `blocked`. A reset triggered by
+another component spawning leaves `count` and `blocked` alone.
+
+`frame.parent` is `world` (or no frame): the frame is in world coordinates and
+the eye excludes nothing but itself, so it sees everything in the beam's path.
+Otherwise the parent must be a component that stands for a prim: a base, or a
+component whose attributes name a world prop (`prop`) or a `prim_path`. The
+frame pose is relative to that prim, in its axes (for a base, the chassis
+link's: +X forward, +Y left, +Z up; `photo_eye` has no `parent_prim_rpy_deg`, so
+convert a MuJoCo base frame: an offset `(x, y, z)` is `(y, -x, z)` and the
+orientation turns -90 degrees about z), and the eye never sees that prim's subtree
+(for a base or an articulated parent, its whole robot, as in `range_sensor`).
+This approximates MuJoCo's "ignores its parent and everything attached below
+it": Isaac has no kinematic-tree attachment for props, so objects fixed to the
+parent by a physics joint are excluded but objects merely placed under it in the
+USD hierarchy are excluded only if they are under the prim's path. A component
+that is only a world prop (not a Viam component) cannot be a frame parent, since
+viam-server resolves frame parents among components. An `obstacle` component
+names no prim, so it cannot be a frame parent either. `local_position` and
+`local_orientation_*` are ignored: the frame places the beam.
+
+Looking across a conveyor, with the eye framed on the belt so the rails and belt
+are not in the way:
+
+```json
+{
+  "name": "eye",
+  "model": "viam-labs:isaac-sim:photo_eye",
+  "type": "sensor",
+  "frame": {
+    "parent": "belt",
+    "translation": { "x": -250, "y": -400, "z": 30 }
+  },
+  "attributes": { "world": "sim-world", "range_m": 0.5 }
+}
+```
+
+Here `belt` is a component whose `prop` (or `prim_path`) is the conveyor's prim.
+An arm cannot be the frame parent (the beam would mount on the arm's root while
+Viam places the frame on its end effector).
+
+This module has no conveyor belt component yet, so the MuJoCo parcel-sort
+config's `frame.parent: "belt"` is not available. Until it has one, use the
+world-framed equivalent: `frame.parent: "world"` with the beam's pose in world
+coordinates (translation in mm, any orientation, e.g. `ov_degrees` yaw 90 to
+point +X across the belt). A world-framed eye excludes nothing, so it sees the
+belt's own rails if the beam crosses them; keep the beam above them.
+
 ### Policy execution
 
 Policy execution is provided by the separate
@@ -627,9 +1198,108 @@ whose FK falls below the configured floor.
 
 ### base attributes
 
-`world` (required), `asset` (e.g. `jetbot`, which brings wheel defaults) or
-`usd_path`/`prim_path` plus `wheel_joints: [left, right]`, `wheel_radius`,
-`wheel_base`. `max_linear_mps` / `max_angular_rps` scale `SetPower`.
+`world` (required), `asset` (`jetbot` or `jackal`, which bring wheel defaults) or
+`usd_path`/`prim_path` plus the wheels. `max_linear_mps` / `max_angular_rps`
+scale `SetPower` and also cap `SetVelocity`, `MoveStraight` and `Spin` on every
+base, including the Jetbot and planar-joint bases (**behaviour change:** these
+were uncapped before; set the two attributes higher for faster moves). A differential or skid-steer base drives its wheel joints
+through the articulation's velocity targets; a swerve or planar-joint base
+(below) uses its own attributes.
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `wheel_joints` | the asset's | `[left, right]` joint names, one wheel a side. |
+| `wheels` | the asset's | `{"left": [...], "right": [...]}`: every joint on a side gets that side's wheel speed (a skid-steer's four wheels). MuJoCo's attribute of the same name; not with `wheel_joints`. |
+| `wheel_radius`, `wheel_base` | asset's, else 0.05, 0.3 | Wheel radius and track in meters. For `jackal` (and a `usd_path` base given neither) they are read from the stage when the base is built: the track from where the wheel joints sit in the chassis link, the radius from the wheels' collision geometry; if that fails the asset's numbers are used and a warning is logged. Set either to override. |
+| `kinematics` | `"differential"` | `"differential"` or `"ackermann"`. |
+| `min_turning_radius_m` | | Required with `"ackermann"`: the tightest turn at the base origin. `SetVelocity` and `SetPower` clamp \|yaw rate\| to \|linear speed\| / radius, a turn with no linear speed does nothing, sideways motion (`linear.x`) is rejected, `Spin` fails and `GetProperties` reports the turning radius. It limits the diff-drive command, as in MuJoCo: the wheels don't steer. |
+| `planning_geometry` | `"box"` | What `GetGeometries` serves: `"box"`, one box around the robot's collision geometry, found on the stage when the base is built, in the base's frame axes (the chassis link's own axes: x forward for a ROS-style link, y left, z up, about the chassis link's origin), in mm. Only links held to the chassis by fixed joints count; wheels, casters, arms and anything fixed onto them are left out. `"mesh"` is not implemented and is rejected. Swerve and planar-joint bases serve no geometry. |
+| `forward_axis` | the asset's, else `"+x"` | The chassis link's forward axis (`"+x"`, `"-x"`, `"+y"`, `"-y"`); sets the axis `MoveStraight` measures progress along. A `"-x"` or `"-y"` link drives forward on negative wheel speeds, so both the linear and the angular command are negated (left and right are the vehicle's own sides). |
+| `chassis_link` | the asset's (`chassis`; `base_link` for `jackal`) | The link under `prim_path` the markers ride on and the wheels and footprint are read from. |
+| `closed_loop` | `true` for a skid-steer, else `false` | Whether `MoveStraight` and `Spin` are closed on the chassis link's world pose. Unset, a base with more than one wheel joint on a side closes them and a one-wheel-a-side base (the Jetbot) stays open loop; `true` / `false` force either. It can be changed on a live reconfigure when the chassis link was found at build time (the base then holds its pose); with no chassis link, `closed_loop: true` needs `chassis_link` and a module restart. `kinematics` and `min_turning_radius_m` also apply live. |
+
+`jackal` is the Clearpath Jackal from the Isaac asset server
+(`/Isaac/Robots/Clearpath/Jackal/jackal.usd`): a four-wheel skid-steer, wheels
+`front_left`/`rear_left` on the left and `front_right`/`rear_right` on the
+right. It stands in for MuJoCo's `clearpath_husky` when porting a mobile-nav
+config (Isaac Sim 5.0's asset server has no Husky): a Husky config's
+`"asset": "clearpath_husky"` becomes `"asset": "jackal"`, and a Jackal is
+smaller and slower than a Husky (0.508 x 0.430 m against 0.990 x 0.571 m), so
+set `max_linear_mps` and `max_angular_rps` for the limits you want. A car-like
+vehicle such as MuJoCo's `car-nav.json`:
+`"kinematics": "ackermann", "min_turning_radius_m": 0.8`.
+
+#### Porting a viam-mujoco-sim base config
+
+The MuJoCo base's frame is on the floor under the chassis, +Y forward, and a
+`+X`-forward base is turned a quarter turn left so an identity frame faces
+world +Y. Here the frame's orientation goes straight onto the chassis link, so
+**an identity frame faces world +X** (the Jetbot and Jackal drive along their
+link's +x; the spawn is unchanged so existing configs keep working), and the
+`GetGeometries` box is served in those same axes.
+When moving a MuJoCo config:
+
+1. **Heading.** To face the way the MuJoCo config did, add a 90 degree yaw to
+   the base's frame: `"orientation": {"type": "ov_degrees", "value": {"x": 0, "y": 0, "z": 1, "th": 90}}`.
+   The children's frames compose with it, so they turn with the base.
+2. **Children (lidars, cameras).** A child's frame is read in the chassis
+   link's axes (x forward, y left, z up), not the MuJoCo base's (x right, y
+   forward): a MuJoCo offset `(x, y, z)` is `(y, -x, z)` here, and an
+   orientation is turned by -90 degrees about z first. A camera that sets
+   `parent_prim` can instead keep its MuJoCo frame and set
+   `"parent_prim_rpy_deg": [0, 0, -90]` (the sim then mounts it right, but the
+   frame system still reads the frame in the base's axes); a lidar has no such
+   attribute, so give it the converted frame. `parent_prim` is the chassis link
+   (`/World/<base>/base_link` for `jackal`).
+3. **Heights.** MuJoCo's z is from the floor. The box and a child's z here are
+   from the chassis link's origin (Jackal `base_link`, near axle height), so
+   subtract that height from a MuJoCo z.
+4. **The box.** `GetGeometries` serves the chassis box in the frame's own axes
+   (the chassis link's, x forward), about the link's origin and not the floor,
+   so it matches the simulated chassis in the frame system. A MuJoCo box is
+   x right, y forward: a config that relied on that long side being along y
+   needs its length read along x here.
+5. **Attributes.** `max_angular_dps`, `wheel_radius_m` (wheeled bases),
+   `move_timeout_margin_sec`, `chassis`, `drive` and `mjcf` are refused at
+   validation rather than ignored: use `max_angular_rps`, `wheel_radius`,
+   nothing, `chassis_link`, `closed_loop` (`drive: "ideal"` has no equivalent)
+   and `asset`/`usd_path`.
+
+MuJoCo's `husky-lidar.json` (a base `husky` with `"asset": "clearpath_husky"`,
+`"drive": "wheels"` and a lidar at `{"x": 0, "y": 250, "z": 420}` mm under it)
+becomes, for a Jackal with its chassis origin 0.1 m up:
+
+```json
+{
+  "name": "husky", "api": "rdk:component:base", "model": "viam-labs:isaac-sim:base",
+  "frame": {
+    "parent": "world",
+    "orientation": {"type": "ov_degrees", "value": {"x": 0, "y": 0, "z": 1, "th": 90}}
+  },
+  "attributes": {"world": "sim-world", "asset": "jackal", "max_linear_mps": 1.0, "max_angular_rps": 1.5}
+},
+{
+  "name": "lidar", "api": "rdk:component:camera", "model": "viam-labs:isaac-sim:lidar",
+  "frame": {"parent": "husky", "translation": {"x": 250, "y": 0, "z": 320}},
+  "attributes": {
+    "world": "sim-world", "sensor": "rplidar_s2e",
+    "parent_prim": "/World/husky/base_link"
+  }
+}
+```
+
+(The lidar offset `(0, 250, 420)` becomes `(250, 0, 320)`: forward 250 mm,
+and 420 mm above the floor is 320 mm above the chassis origin.)
+
+A skid-steer slips when it turns, so wheel speed alone doesn't give the
+distance or angle commanded (a Jackal open loop moved 345 of 400 mm and turned
+26 of 90 degrees). With `closed_loop`, `MoveStraight` drives at the requested
+speed until the distance travelled along its starting heading reaches the
+target, and `Spin` until the (unwrapped) yaw change does, slowing over the last
+stretch; both then stop, and fail with a stall error if the base makes no
+progress for 3 s or with a timeout error if the sim is paused. `SetVelocity`
+and `SetPower` stay open loop: a skid-steer under-turns there, as MuJoCo notes
+for its Husky in `wheels` drive.
 
 `markers` adds visual-only colored squares (no collision) that ride on the
 base, e.g. fiducials a camera finds to place objects on it. Each is `{name,
@@ -688,7 +1358,7 @@ direction changes don't twist it.
 | `wheel_radius_m` | required |
 | `forward_axis` | the robot file's forward: `+x` (default, ROS), `-x`, `+y`, `-y` |
 | `chassis_link` | the link the modules are fixed to, under `prim_path`; its pose is the base's pose. Default `base_link` |
-| `max_linear_mps`, `max_angular_rps` | clamp `SetVelocity` (the linear part as one vector) and scale `SetPower`. Defaults 0.5, 2.0 |
+| `max_linear_mps`, `max_angular_rps` | clamp `SetVelocity` (the linear part as one vector) and scale `SetPower`. Defaults 0.5, 2.0; must be positive. A move asked to go faster runs at the limit and logs it once |
 | `wheel_drive_damping` | the wheels' velocity drive gain, N·m·s/rad (default 10): the torque per rad/s of speed error, up to the joint's effort limit |
 
 Same API as the other bases: `SetVelocity` takes `linear.y` forward mm/s,
@@ -847,6 +1517,102 @@ clockwise from north; `GetOrientation` is the body's world orientation.
 `position_noise_m`, `heading_noise_deg` and `velocity_noise_mps` add gaussian
 noise (`seed` fixes the stream). `GetReadings` returns all of it plus
 `sim_position_m`, `yaw_deg` and `speed_mps`.
+
+### spawner attributes
+
+Feeds box parcels onto an infeed spot, as a sensor. It mirrors
+`viam-labs:mujoco-sim:spawner` (same classes, draws, readings and commands) and
+answers `viam:workcell-components` `box-detect`'s readings and commands.
+
+```json
+{
+  "name": "feed", "api": "rdk:component:sensor", "model": "viam-labs:isaac-sim:spawner",
+  "attributes": {
+    "world": "sim-world",
+    "spawn_pose": {"position": [0.0, -0.6, 0.8], "yaw_deg": 0},
+    "interval_s": 5, "seed": 42,
+    "classes": [
+      {"name": "small", "weight": 2, "size_m": [0.1, 0.15], "mass_kg": [0.4, 0.8]},
+      {"name": "large", "size_m": [[0.22, 0.3], [0.18, 0.24], [0.14, 0.2]], "mass_kg": [2.5, 3.0],
+       "color": {"min": [0.55, 0.4, 0.25], "max": [0.8, 0.62, 0.42]}}
+    ],
+    "despawn": [{"center": [0.6, 1.5, 0.25], "size": [1.0, 1.0, 0.5]}]
+  }
+}
+```
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `spawn_pose` | object | Yes | | The infeed spot: `{"position": [x, y, z], "yaw_deg": 0}`, meters. `position` is the surface under the parcel; a parcel's underside rests on it. |
+| `classes` | list | Yes | | Parcel classes (at least one): `name`, `weight` (1), `size_m` (`[low, high]` for every side or one range per axis), `mass_kg` `[low, high]`, `color` (`[r, g, b]` or `{"min", "max"}`; default `[0.6, 0.45, 0.3]`), `friction` (1). |
+| `interval_s` | float | No | `4` | Sim seconds between parcels. The first comes at once. |
+| `pool_size` | int | No | `12` | The most parcels live at once. |
+| `seed` | int | No | random | The same seed gives the same parcels, again after a world `reset`. Unseeded, one seed is drawn per spawner name and kept across reconfigures. |
+| `start_paused` | bool | No | `false` | Wait for `resume`. |
+| `despawn` | list | No | `[]` | Boxes `{"center", "size"}` in world meters. A parcel whose centre enters one, or that falls below z = -0.5 m, returns to the pool. A box that contains `spawn_pose` is refused. |
+
+Differences from the MuJoCo spawner: there is no conveyor component in this
+module yet, so `conveyor` is refused ("conveyor components aren't available in
+this module yet; use spawn_pose") and the infeed spot is `spawn_pose`. A class
+never "does not fit", so `spawn` never returns that reason. Parcels are named
+`<spawner>_<i>`.
+
+The pool is `pool_size` dynamic cube props authored when the spawner is
+created (one internal world reset, like any late-authored prim), registered
+like world props, so `set_prop_pose`, `get_prop_pose`, the world state store
+and rays see them. Isaac invalidates its live physics views when
+physics-relevant USD (scale, mass, friction, kinematic, collision) is edited
+while the simulation plays, so the spawner never does that at run time. Each
+pool slot draws its class, size, mass, colour and friction once, when the pool
+is authored and again on a user world `reset` (inside the reset, so its
+`world.reset()` rebuilds the views). A spawn takes the next free slot in a
+seeded order, so **a slot's size is fixed between user resets** (the MuJoCo
+spawner draws per spawn); the same seed gives the same slots, order and
+parcels. Successive spawns walk through that order (each slot in turn, so
+class weights hold across a pool, even when parcels leave one at a time). Parked parcels stay dynamic, at rest on the
+ground in a grid 50 m out in x (one 200 m lane in y per spawner, spaced wider
+than the largest parcel), so they never touch each other or another spawner's
+so a fixed cell sensor does not see them. They are real bodies on the ground, though, so a driving base or a long-range lidar in a default-environment world can reach them. The default ground plane is a collision
+half-space, so parcels are not parked below it; a world with no default ground
+plane (`isaac_default_environment: false`, a `usd_stage` or `water`) gets a
+static shelf (`<spawner>_shelf`) at z = -50 m instead (a `usd_stage` world that
+brings its own ground plane gets the shelf too: the module only knows about its
+own default plane). Slots left over when
+`pool_size` shrinks stay parked in their own grid cells. Spawning and
+despawning teleport the cube (pose and zero velocities through the tensor
+API) and drop it on the spot at rest, turned up to 10 degrees. Time is sim
+time, advanced in a physics callback. Parcels appear in the world state store
+only while live. Creating a spawner, or reconfiguring it so its slots change (classes, sizes,
+mass, friction, seed, or a larger pool size), resets the world: arms and props go back to
+their defaults (live parcels of other spawners are kept). A colour-only change
+is applied without a reset, and so are an `interval_s` change and a smaller `pool_size` (the park grid keeps its size). A reconfigure that fails (for example, a bigger pool whose new prop names clash with an existing world prop) leaves the running spawner as it was.
+A scale, or a Lite6 gripper, weighs or feels only the props that existed when
+it was created, so list the spawner in its `depends_on` (or create the spawner
+first). A parcel held by a suction gripper is released before it is parked
+(`set_prop_pose` does this for any teleport).
+
+A user `reset` of the world returns every parcel to the pool and restarts the
+timer and the random stream. The slots are fixed per seed, so a user reset
+re-parks and restarts with the same parcels; it redraws them only if the seed
+changed. An internal reset (another component spawning) keeps live parcels
+where they were (their last physics-step pose) and the timer running, but
+zeroes their velocities. Reconfiguring the spawner returns its parcels to the pool and
+reuses the authored prims. Readings and commands:
+
+| `GetReadings` key | Meaning |
+|---|---|
+| `spawned`, `active`, `paused`, `pool_exhausted`, `seconds_until_next` | Spawns since the last reset, live parcels, paused, no free parcel, sim seconds to the next. |
+| `enabled`, `box_present`, `interval_seconds` | `box-detect`'s: not paused, a parcel on the spot, `interval_s`. |
+
+| `DoCommand` | Returns |
+|---|---|
+| `{"command": "spawn", "force": false}` | `{"spawned": name}`, or `{"spawned": null, "reason": "infeed occupied" \| "pool exhausted"}`. `force` spawns onto an occupied spot, as in the MuJoCo spawner (the new parcel lands in the occupant). |
+| `{"command": "pause"}` / `{"command": "resume"}` | `{"paused": bool}` |
+| `{"command": "clear"}` | `{"cleared": n}` |
+| `{"command": "get_parcels"}` | `{"parcels": [{name, class, pose: {position, orientation_wxyz}, size, mass_kg}]}` |
+| `{"take": true}` | `{"taken": bool}`: the parcel on the spot returns to the pool. |
+| `{"reset": true}` | Spawns one now, as `spawn`. |
 
 ## Pick-and-place fragment
 
@@ -1150,8 +1916,8 @@ when first installed, viam-server runs `first_run.sh`, which installs the
 system libraries kit needs (vulkan/GL), the right python (via deadsnakes on
 24.04), an NVIDIA driver if none is present (the validated 580 branch - newer
 is not better here, see below), and Isaac Sim itself
-(pip-installed into a venv under the module's data directory - 4.5.0 on
-22.04, 5.0.0 on 24.04). `run.sh` finds that install automatically; the EULA
+(pip-installed into a venv under the module's data directory; the version
+is pinned in `pyproject.toml`, currently 5.0.0). `run.sh` finds that install automatically; the EULA
 is accepted via environment variable.
 
 Isaac Sim is isolated in the `full` project extra. Module setup and launch use
