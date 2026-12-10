@@ -30,6 +30,11 @@
       "short_description": "A cone of PhysX raycasts read as one distance, like an ultrasonic sensor"
     },
     {
+      "model": "viam-labs:isaac-sim:photo_eye",
+      "api": "rdk:component:sensor",
+      "short_description": "A through-beam photo-eye: a PhysX ray every step, counting each beam break"
+    },
+    {
       "model": "viam-labs:isaac-sim:gripper",
       "api": "rdk:component:gripper",
       "short_description": "A simulated UR-mounted Robotiq 2F-85 gripper"
@@ -53,6 +58,16 @@
       "model": "viam-labs:isaac-sim:spawner",
       "api": "rdk:component:sensor",
       "short_description": "Feeds randomised box parcels onto an infeed spot from a pool of physics cubes"
+    },
+    {
+      "model": "viam-labs:isaac-sim:scale",
+      "api": "rdk:component:sensor",
+      "short_description": "A platform scale: weighs what presses on its platform, with tare"
+    },
+    {
+      "model": "viam-labs:isaac-sim:force_torque",
+      "api": "rdk:component:sensor",
+      "short_description": "A wrist force-torque sensor on a simulated arm, like the MuJoCo model"
     },
     {
       "model": "viam-labs:isaac-sim:obstacle",
