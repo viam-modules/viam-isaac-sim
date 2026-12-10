@@ -619,3 +619,21 @@ def test_mount_robot_without_joint_names_warns_when_an_arm_mounts(env, monkeypat
     env.manager._handles["rail"] = ({"usd_path": "/rail.urdf"}, object())
     _mount(env)
     assert len(warnings) == 1 and "joint_names" in warnings[0][0]
+
+
+def test_mounted_arm_seeds_its_target_from_the_clamped_initial_pose(env, monkeypatch):
+    """_author_initial_joint_state clamps values within the tolerance of a
+    limit (#62); the mounted arm's handle must start from what was authored."""
+    import math
+
+    from isaac_module import sim_manager
+
+    authored = sim_manager._author_initial_joint_state
+
+    def clamping(prim, joints, values):
+        authored(prim, joints, values)
+        return [179.9] + list(values[1:])
+
+    monkeypatch.setattr(sim_manager, "_author_initial_joint_state", clamping)
+    handle = _mount(env, initial_joint_positions_deg=[180.4, -90.0, 90.0, -90.0, -90.0, 0.0])
+    assert handle._target[0] == pytest.approx(math.radians(179.9))

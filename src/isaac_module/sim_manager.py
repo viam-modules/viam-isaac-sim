@@ -3902,9 +3902,12 @@ class SimManager:
                 LOGGER.info("arm %r deactivated world-anchoring joints: %s", name, pinned)
 
             if initial_deg is not None:
-                _author_initial_joint_state(
-                    asset_prim, joint_order, [float(v) for v in initial_deg]
-                )
+                attrs = {  # the handle seeds from the values as clamped to the limits
+                    **attrs,
+                    "initial_joint_positions_deg": _author_initial_joint_state(
+                        asset_prim, joint_order, [float(v) for v in initial_deg]
+                    ),
+                }
         except BaseException:
             # leave the stage as it was so a corrected config can retry
             if stage is not None:
