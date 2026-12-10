@@ -780,11 +780,14 @@ The scale weighs the world's **dynamic props**, not every contact: a fixed prop,
 a `usd` prop with no dynamic rigid body (on its root or a descendant), a body added
 with `add_usd`, or anything else that isn't a configured world prop adds nothing,
 where `viam-labs:mujoco-sim:scale` weighs any contact. The list of props is read
-when the scale is created. The module sets a zero sleep threshold on the weighed
-bodies so that a parcel left on the platform keeps reading its weight.
-Adding or removing an `obstacle` component resets the world when a scale is
-present (a changed collider leaves the scale's contact view stale), which puts
-every prop back at its spawn pose. If the physics
+when the scale is created. The module sets a zero sleep threshold on those bodies only, so that a parcel
+left on the platform keeps reading its weight, and puts back the threshold
+authored before (or clears it) when the last scale weighing a body is removed.
+Adding, editing or removing an `obstacle` component while a scale exists marks
+the scale's contact view stale and the scale re-initializes it on its next read;
+the world is not reset, so arms, props and suction are untouched. If that
+re-initialize fails, the obstacle edit still succeeds and the scale retries on
+each step. If the physics
 view goes stale, `GetReadings` returns an error after 30 consecutive physics
 steps without a contact reading rather than the last weight.
 

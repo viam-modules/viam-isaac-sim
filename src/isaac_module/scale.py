@@ -7,11 +7,14 @@ with a 0.1 s time constant (the same numbers as the MuJoCo module). `stable`
 means the filtered weight moved less than 5 g over the last 0.3 s.
 """
 
+import logging
 import math
 import threading
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
+
+LOGGER = logging.getLogger(__name__)
 
 GRAVITY = 9.81
 SCALE_TAU_S = 0.1
@@ -131,23 +134,26 @@ class ScaleFilter:
 class ScaleHandle:
     """What the scale component holds. `load` returns the kilograms pressing
     on the platform right now (None: no reading this step; it may also raise,
-    e.g. on a stale physics view). `reinitialize(user)` rebuilds the physics
-    view after a world reset (user: the world `reset` DoCommand, not an
-    internal reset); `detach` removes the physics callback."""
+    e.g. on a stale physics view). `reinitialize()` rebuilds the physics
+    view after a world reset; `invalidate()` marks it stale so that the next
+    read rebuilds it (a collider edit); `detach` removes the physics
+    callback."""
 
     def __init__(
         self,
         name: str,
         spec: ScaleSpec,
         load: Callable[[], Optional[float]],
-        reinitialize: Optional[Callable[[bool], None]] = None,
+        reinitialize: Optional[Callable[[], None]] = None,
         detach: Optional[Callable[[], None]] = None,
+        invalidate: Optional[Callable[[], None]] = None,
     ) -> None:
         self.name = name
         self.spec = spec
         self._load = load
         self._reinitialize = reinitialize
         self._detach = detach
+        self._invalidate = invalidate
         self._filter = ScaleFilter()
         self._lock = threading.Lock()
         self.tare_kg = 0.0
@@ -185,7 +191,16 @@ class ScaleHandle:
             self._filter.reset()
             self.missed_steps = 0
         if self._reinitialize is not None:
-            self._reinitialize(user)
+            self._reinitialize()
+
+    def invalidate(self) -> None:
+        """The physics view may be stale (a collider was added or removed):
+        the next read re-initializes it. Never raises."""
+        if self._invalidate is not None:
+            try:
+                self._invalidate()
+            except Exception:
+                LOGGER.exception("scale %s: could not mark its view stale", self.name)
 
     def readings(self) -> dict[str, Any]:
         with self._lock:
@@ -221,4 +236,7 @@ class MockScaleHandle(ScaleHandle):
         pass
 
     def on_world_reset(self, user: bool = False) -> None:
+        pass
+
+    def invalidate(self) -> None:
         pass

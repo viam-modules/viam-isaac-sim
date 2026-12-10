@@ -1153,6 +1153,8 @@ class SimManager:
         self._prop_specs: dict[str, dict[str, Any]] = {}
         # scale platforms by prim name: ((size, position, orientation), contact view)
         self._scale_platforms: dict[str, tuple[Any, Any, list[str]]] = {}
+        # path -> [sleep threshold authored before the scale (None: none), scales weighing it]
+        self._sleep_saved: dict[str, list[Any]] = {}
         self._mock_prop_poses: dict[str, dict[str, Any]] = {}
         # prims added with add_usd, by obstacle name: {"prim_path", "position",
         # "world_state", "collider"}
@@ -2933,13 +2935,15 @@ class SimManager:
 
     def _reset_for_collider_edit(self) -> None:
         """Sim thread. A collider added or removed while playing leaves tensor
-        views stale; a scale's contact view is one, so reset the world (which
-        re-initializes it) when a scale exists. Other configs are untouched."""
-        if self.mock or not any(
-            isinstance(handle, ScaleHandle) for _, handle in self._handles.values()
-        ):
+        views stale; a scale's contact view is one. Mark each scale's view
+        stale: the scale re-initializes it on its next read (the view builds
+        its own simulation view, so no world reset). Arms, props and suction
+        are untouched, and configs without a scale are unchanged."""
+        if self.mock:
             return
-        self._reset_world()
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, ScaleHandle):
+                handle.invalidate()
 
     def obstacle_specs(self) -> dict[str, Any]:
         """The obstacle components in the stage, by name."""
@@ -4780,7 +4784,7 @@ class SimManager:
         if not paths:
             LOGGER.warning("scale %s: there are no dynamic props to weigh", name)
         try:
-            self._keep_bodies_awake(paths)
+            self._keep_bodies_awake(name, paths)
         except Exception:
             LOGGER.exception("scale %s: could not disable sleeping on the props", name)
         cached_view = cached[1] if cached is not None and cached[0] == key else None
@@ -4802,7 +4806,7 @@ class SimManager:
             # tensor views go stale
             self._reset_world()
         self._scale_platforms[prim_name] = (key, state["view"], state["paths"])
-        return self._attach_scale(name, spec, prim_name, prim_path, key, state)
+        return self._attach_scale(name, spec, prim_name, prim_path, state)
 
     def _scale_filter_paths(self) -> list[str]:
         """The rigid bodies a scale weighs: those of the world's non-fixed
@@ -4844,21 +4848,59 @@ class SimManager:
             if not UsdPhysics.RigidBodyAPI(p).GetKinematicEnabledAttr().Get()
         ]
 
-    def _keep_bodies_awake(self, paths: list[str]) -> None:
+    def _keep_bodies_awake(
+        self, owner: str, paths: list[str], apply_api: Callable[[Any], Any] | None = None
+    ) -> None:
         """Sim thread. PhysX stops reporting contacts for a sleeping body, so a
         parcel left on the platform would drift to 0 kg. A zero sleep threshold
-        keeps the weighed bodies awake. Edits physics USD: callers follow it
-        with a world reset."""
-        from pxr import PhysxSchema
+        keeps the bodies a scale weighs (and only those) awake; the threshold
+        authored before is saved and put back by `_release_bodies`. Edits
+        physics USD: callers follow it with a world reset. `apply_api` maps a
+        prim to its PhysxRigidBodyAPI (injected in tests)."""
+        if apply_api is None:
+            from pxr import PhysxSchema
 
+            apply_api = PhysxSchema.PhysxRigidBodyAPI.Apply
         stage = self.world.stage
         for path in paths:
             prim = stage.GetPrimAtPath(path)
             if not prim or not prim.IsValid():
                 continue
-            attr = PhysxSchema.PhysxRigidBodyAPI.Apply(prim).CreateSleepThresholdAttr()
+            api = apply_api(prim)
+            saved = self._sleep_saved.get(path)
+            if saved is None:
+                attr = api.GetSleepThresholdAttr()
+                previous = (
+                    attr.Get() if attr and attr.IsValid() and attr.HasAuthoredValue() else None
+                )
+                saved = self._sleep_saved[path] = [previous, set()]
+            saved[1].add(owner)
+            attr = api.CreateSleepThresholdAttr()
             if attr.Get() != 0.0:
                 attr.Set(0.0)
+
+    def _release_bodies(
+        self, owner: str, apply_api: Callable[[Any], Any] | None = None
+    ) -> None:
+        """Sim thread. Put back the sleep threshold each body had before the
+        scales weighing it, once the last of them is gone."""
+        if apply_api is None:
+            from pxr import PhysxSchema
+
+            apply_api = PhysxSchema.PhysxRigidBodyAPI.Apply
+        for path, (previous, owners) in list(self._sleep_saved.items()):
+            owners.discard(owner)
+            if owners:
+                continue
+            del self._sleep_saved[path]
+            prim = self.world.stage.GetPrimAtPath(path)
+            if not prim or not prim.IsValid():
+                continue
+            attr = apply_api(prim).GetSleepThresholdAttr()
+            if previous is None:
+                attr.Clear()
+            else:
+                attr.Set(previous)
 
     def _make_scale_view(self, prim_name: str, prim_path: str, paths: list[str]) -> Any:
         """Sim thread. A contact view over `paths`, not yet initialized (None
@@ -4893,7 +4935,6 @@ class SimManager:
         spec: ScaleSpec,
         prim_name: str,
         prim_path: str,
-        key: Any,
         state: dict[str, Any],
     ) -> ScaleHandle:
         """Sim thread. Build the handle and register its physics callback."""
@@ -4904,6 +4945,11 @@ class SimManager:
             view = state["view"]
             if view is None:
                 return 0.0
+            if state.get("stale"):
+                # a collider edit: re-initialize before reading; a failure
+                # raises (a missed step) and is retried on the next step
+                view.initialize()
+                state["stale"] = False
             import numpy as np
 
             forces = view.get_contact_force_matrix(dt=float(self.world.get_physics_dt()))
@@ -4921,15 +4967,19 @@ class SimManager:
             # verified Isaac result, +0.03 kg, was obtained with abs).
             return abs(float(np.dot(total, up))) / GRAVITY
 
-        def reinitialize(user: bool) -> None:
+        def reinitialize() -> None:
             # on_world_reset: world.reset() leaves the view stale
             if state["view"] is not None:
                 state["view"].initialize()
+                state["stale"] = False
+
+        def invalidate() -> None:
+            state["stale"] = True
 
         def detach() -> None:
             self.run(lambda: self.world.remove_physics_callback(callback))
 
-        handle = ScaleHandle(name, spec, load, reinitialize, detach)
+        handle = ScaleHandle(name, spec, load, reinitialize, detach, invalidate)
         self.world.add_physics_callback(callback, handle.on_step)
         return handle
 
@@ -4952,6 +5002,11 @@ class SimManager:
             if spec is not None and spec.get("scale_platform"):
                 del self._prop_specs[prim_name]
                 self._mock_prop_poses.pop(prim_name, None)
+            if not self.mock:
+                try:
+                    self._release_bodies(name)
+                except Exception:
+                    LOGGER.exception("scale %s: could not restore the sleep thresholds", name)
 
         self.run(drop)
 

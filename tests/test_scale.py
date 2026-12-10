@@ -204,7 +204,7 @@ def test_world_reset_reinitializes_view_via_hook(manager):
 
     view = View()
     load = [1.0]
-    h = make(load, reinitialize=lambda user: view.initialize())
+    h = make(load, reinitialize=view.initialize)
     run_steps(h, load, 1.0)
     manager._handles["scale"] = ({}, h)
     manager.world = SimpleNamespace(reset=lambda: None)
@@ -214,7 +214,7 @@ def test_world_reset_reinitializes_view_via_hook(manager):
 
 
 def test_reset_hook_failure_does_not_break_reset(manager):
-    def boom(user):
+    def boom():
         raise RuntimeError("stale")
 
     h = make([0.0], reinitialize=boom)
@@ -337,12 +337,16 @@ def test_stale_view_counts_misses_then_readings_raise():
     assert h.readings()["weight_kg"] > 0
 
 
-def test_reset_hook_gets_user_flag():
+def test_invalidate_calls_the_hook_and_never_raises():
     seen = []
-    h = make([0.0], reinitialize=seen.append)
-    h.on_world_reset()
-    h.on_world_reset(user=True)
-    assert seen == [False, True]
+    h = make([0.0], invalidate=lambda: seen.append(1))
+    h.invalidate()
+    assert seen == [1]
+
+    def boom():
+        raise RuntimeError("no")
+
+    make([0.0], invalidate=boom).invalidate()
 
 
 class FakeView:
@@ -468,14 +472,14 @@ def test_weighed_bodies_are_kept_awake_before_the_view_is_built(isaac, monkeypat
     monkeypatch.setattr(
         isaac,
         "_keep_bodies_awake",
-        lambda paths: seen.append((list(paths), len(isaac.views))),
+        lambda owner, paths: seen.append((list(paths), len(isaac.views))),
     )
     isaac.create_scale("scale", ATTRS)
     assert seen == [(["/World/block"], 0)]
 
 
 def test_a_sleep_guard_failure_does_not_stop_the_scale(isaac, monkeypatch):
-    def boom(paths):
+    def boom(owner, paths):
         raise RuntimeError("no PhysxSchema")
 
     monkeypatch.setattr(isaac, "_keep_bodies_awake", boom)
@@ -514,20 +518,123 @@ def test_rigid_bodies_under_resolves_root_descendants_and_kinematic():
     assert m._rigid_bodies_under("/World/missing") == []
 
 
-def test_obstacle_edits_reset_the_world_when_a_scale_exists(isaac, monkeypatch):
+def _obstacle_manager(isaac, monkeypatch):
     monkeypatch.setattr(isaac, "_author_obstacle", lambda spec: None)
     monkeypatch.setattr(isaac, "_remove_obstacle_prim", lambda name: None)
-    spec = SimpleNamespace(name="table")
+    return SimpleNamespace(name="table")
+
+
+def test_obstacle_edits_reinitialize_the_scale_view_without_a_reset(isaac, monkeypatch):
+    spec = _obstacle_manager(isaac, monkeypatch)
     token = isaac.add_obstacle(spec)
     assert isaac.world.resets == 0  # no scale: nothing changes for other configs
     handle = isaac.create_scale("scale", ATTRS)
     isaac._handles["scale"] = ({}, handle)
-    resets = isaac.world.resets
+    resets, view = isaac.world.resets, isaac.views[0]
+    assert view.inits == 1
     token = isaac.add_obstacle(spec)
-    assert isaac.world.resets == resets + 1
-    assert isaac.views[0].inits == 2  # the reset re-initialized the contact view
+    assert view.inits == 1  # marked stale, rebuilt lazily on the next read
+    handle.on_step(DT)
+    assert view.inits == 2
+    handle.on_step(DT)
+    assert view.inits == 2  # once per edit
     isaac.remove_obstacle("table", token)
-    assert isaac.world.resets == resets + 2
+    handle.on_step(DT)
+    assert view.inits == 3
+    assert isaac.world.resets == resets  # no world reset on any obstacle edit
+
+
+def test_a_failing_view_reinitialize_does_not_fail_the_obstacle_edit(isaac, monkeypatch):
+    spec = _obstacle_manager(isaac, monkeypatch)
+    handle = isaac.create_scale("scale", ATTRS)
+    isaac._handles["scale"] = ({}, handle)
+    view = isaac.views[0]
+    view.fail_init = True
+    token = isaac.add_obstacle(spec)  # does not raise
+    handle.on_step(DT)  # the read fails: a missed step, not an exception
+    assert handle.missed_steps == 1
+    view.fail_init = False
+    handle.on_step(DT)  # the stale flag stayed set, so it retries and recovers
+    assert handle.missed_steps == 0
+    isaac.remove_obstacle("table", token)
+
+
+def test_marking_the_view_stale_failing_does_not_fail_the_obstacle_edit(isaac, monkeypatch):
+    spec = _obstacle_manager(isaac, monkeypatch)
+
+    def boom():
+        raise RuntimeError("no")
+
+    isaac._handles["scale"] = ({}, make([0.0], invalidate=boom))
+    token = isaac.add_obstacle(spec)
+    isaac.remove_obstacle("table", token)
+    assert "table" not in isaac._obstacles
+
+
+class FakeAttr:
+    def __init__(self, value=None):
+        self.value = value
+
+    def IsValid(self):
+        return True
+
+    def HasAuthoredValue(self):
+        return self.value is not None
+
+    def Get(self):
+        return 0.005 if self.value is None else self.value
+
+    def Set(self, v):
+        self.value = v
+
+    def Clear(self):
+        self.value = None
+
+
+def _sleep_stage(authored):
+    attrs = {path: FakeAttr(v) for path, v in authored.items()}
+    prims = {
+        path: SimpleNamespace(IsValid=lambda: True, attr=attrs[path]) for path in attrs
+    }
+    stage = SimpleNamespace(GetPrimAtPath=lambda p: prims.get(p))
+
+    def apply_api(prim):
+        return SimpleNamespace(
+            GetSleepThresholdAttr=lambda: prim.attr, CreateSleepThresholdAttr=lambda: prim.attr
+        )
+
+    return stage, attrs, apply_api
+
+
+def test_sleep_threshold_is_zeroed_on_weighed_bodies_and_restored(isaac):
+    stage, attrs, api = _sleep_stage({"/World/a": None, "/World/b": 0.5, "/World/other": 0.5})
+    isaac.world.stage = stage
+    isaac._keep_bodies_awake("s1", ["/World/a", "/World/b"], api)
+    assert attrs["/World/a"].value == 0.0 and attrs["/World/b"].value == 0.0
+    assert attrs["/World/other"].value == 0.5  # not weighed: untouched
+    isaac._release_bodies("s1", api)
+    assert attrs["/World/a"].value is None  # nothing authored before: cleared
+    assert attrs["/World/b"].value == 0.5  # the user's value is back
+    assert isaac._sleep_saved == {}
+
+
+def test_sleep_threshold_is_restored_after_the_last_scale_only(isaac):
+    stage, attrs, api = _sleep_stage({"/World/a": 0.5})
+    isaac.world.stage = stage
+    isaac._keep_bodies_awake("s1", ["/World/a"], api)
+    isaac._keep_bodies_awake("s2", ["/World/a"], api)  # saves the user's value once
+    isaac._release_bodies("s1", api)
+    assert attrs["/World/a"].value == 0.0  # s2 still weighs it
+    isaac._release_bodies("s2", api)
+    assert attrs["/World/a"].value == 0.5
+
+
+def test_remove_scale_restores_the_sleep_thresholds(isaac, monkeypatch):
+    released = []
+    monkeypatch.setattr(isaac, "_release_bodies", lambda owner: released.append(owner))
+    isaac.create_scale("scale", ATTRS)
+    isaac.remove_scale("scale")
+    assert released == ["scale"]
 
 
 def test_platform_pose_is_kept_and_refused(manager):
