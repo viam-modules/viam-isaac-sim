@@ -1337,15 +1337,15 @@ def test_suction_sensorless_holding_follows_the_attachment(manager):
     asyncio.run(scenario())
 
 
-def test_suction_reconfigure_applies_reach_and_keeps_the_authored_cup(manager):
+def test_suction_reconfigure_applies_reach_and_refuses_a_new_cup(manager):
     gripper = _suction(manager, {"cup_radius_m": 0.03})
     far = [{"name": "box", "size": 0.1, "position": [0.3, 0.0, 0.2]}]
     manager._register_props(far)
     assert asyncio.run(gripper.grab()) is False
-    gripper = _gripper({**SUCTION_DOWN, "cup_radius_m": 0.05, "reach_m": 0.04})
+    gripper = _gripper({**SUCTION_DOWN, "cup_radius_m": 0.03, "reach_m": 0.04})
     assert asyncio.run(gripper.grab()) is True
-    geometry = asyncio.run(gripper.get_geometries())[0]
-    assert geometry.box.dims_mm.x == pytest.approx(60.0)  # still the authored cup
+    with pytest.raises(ValueError, match="restart to change: cup_radius_m"):
+        _gripper({**SUCTION_DOWN, "cup_radius_m": 0.05})
 
 
 def test_suction_policy_metadata_is_binary(manager):
@@ -1473,25 +1473,6 @@ def test_isaac_suction_weld_reads_nested_body_without_rewriting_xform_ops(
     ]
 
 
-def test_obstacle_pose_fallback_reads_without_rewriting_xform_ops():
-    """A usd prop is not a scene object; the fallback prim read must not
-    reset its xform ops (a stage edit while playing)."""
-    calls = []
-    stub = SimpleNamespace(
-        mock=False,
-        _prop_specs={"carton": {}},
-        world=SimpleNamespace(
-            scene=SimpleNamespace(get_object=lambda name: None)
-        ),
-        _isaac=SimpleNamespace(SingleXFormPrim=_recording_xform(calls)),
-    )
-    position, _orientation = sim_manager.SimManager._obstacle_pose(
-        stub, "carton", "/World/carton"
-    )
-    assert position == pytest.approx((0.0, 0.0, 0.5))
-    assert calls == [("/World/carton", {"reset_xform_properties": False})]
-
-
 def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
     """get_prop_pose on a usd prop (not a scene object) must not reset its
     xform ops either: it is called while playing, e.g. to check a suction target."""
@@ -1529,3 +1510,39 @@ def test_set_prop_pose_fallback_writes_without_rewriting_xform_ops():
     sim_manager.SimManager._set_prop_pose(stub, "carton", (0.1, 0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
     assert calls == [("/World/carton", {"reset_xform_properties": False})]
     assert writes == [([0.1, 0.2, 0.3], [1.0, 0.0, 0.0, 0.0])]
+
+
+def test_drive_gains_apply_live_and_other_changes_need_a_restart(manager):
+    import threading
+
+    manager._sim_thread_id = threading.get_ident()  # run() inline
+    _arm()
+    # a joint-name hand takes its gains from config (an asset uses its own)
+    fingers = {
+        "joint_names": ["finger_left", "finger_right"],
+        "open_position": 0.05,
+        "closed_position": 0.0,
+    }
+    gripper = _gripper({**fingers, "drive_stiffness": 2000.0})
+    handle = gripper._handle
+    seen = []
+    handle.set_drive_gains = lambda stiffness, damping: seen.append((stiffness, damping))
+
+    gripper = _gripper({**fingers, "drive_stiffness": 500.0, "drive_damping": 20.0})
+
+    assert gripper._handle is handle
+    assert seen == [(500.0, 20.0)]
+    with pytest.raises(ValueError, match="restart to change: open_position"):
+        _gripper({**fingers, "open_position": 0.04, "drive_stiffness": 500.0, "drive_damping": 20.0})
+
+
+def test_preset_gripper_gains_are_not_reported_as_applied_live(manager):
+    """A preset takes its gains from KNOWN_ASSETS, never from config, so a
+    gains edit can't apply live: it needs the restart it always did."""
+    import threading
+
+    manager._sim_thread_id = threading.get_ident()
+    _arm()
+    _gripper({"drive_stiffness": 2000.0})
+    with pytest.raises(ValueError, match="restart to change: drive_stiffness"):
+        _gripper({"drive_stiffness": 500.0})

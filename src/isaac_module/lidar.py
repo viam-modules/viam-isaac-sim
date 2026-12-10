@@ -60,6 +60,10 @@ class LidarHandle:
     def close(self) -> None:
         pass
 
+    def release(self) -> None:
+        """Sim thread, before a stage rebuild."""
+        self.close()
+
 
 def _mock_points(planar: bool) -> np.ndarray:
     az = np.radians(np.arange(360, dtype=np.float32))

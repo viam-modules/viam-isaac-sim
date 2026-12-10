@@ -135,6 +135,7 @@ class IsaacPhotoEye(Sensor, EasyResource):
             msg = str(e)
             raise ValueError(msg if msg.startswith(f"{config.name}:") else f"{config.name}: {msg}") from None
         self._handle = manager.create_photo_eye(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     def _h(self) -> PhotoEyeHandle:
         if self._handle is None:

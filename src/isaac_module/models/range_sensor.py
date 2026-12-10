@@ -120,6 +120,7 @@ class IsaacRangeSensor(Sensor, EasyResource):
             msg = str(e)
             raise ValueError(msg if msg.startswith(f"{config.name}:") else f"{config.name}: {msg}") from None
         self._handle = manager.create_range_sensor(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     def _h(self) -> RangeSensorHandle:
         if self._handle is None:

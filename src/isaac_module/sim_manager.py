@@ -11,7 +11,10 @@ handle interfaces with plain python so the module can run and be tested on
 machines without Isaac Sim installed.
 """
 
+import dataclasses
+import weakref
 import hashlib
+import logging
 import math
 import os
 import queue
@@ -29,6 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
+import viam.logging
 from viam.logging import getLogger
 
 from .bodies import (
@@ -586,8 +590,8 @@ class StepStats:
         self._window_s = window_s
         self._clock = clock
         self._lock = threading.Lock()
-        # (recorded_at, step_s, loop_s, sim_dt)
-        self._samples: deque[tuple[float, float, float, float]] = deque()
+        # (recorded_at, step_s, loop_s, sim_dt, tasks_s)
+        self._samples: deque[tuple[float, float, float, float, float]] = deque()
         # cumulative since boot; never pruned
         self._loops = 0
         self._loop_s = 0.0
@@ -597,10 +601,12 @@ class StepStats:
         self._playing_loops = 0
         self._playing_step_s = 0.0
 
-    def record(self, step_s: float, loop_s: float, sim_dt: float) -> None:
+    def record(
+        self, step_s: float, loop_s: float, sim_dt: float, tasks_s: float = 0.0
+    ) -> None:
         now = self._clock()
         with self._lock:
-            self._samples.append((now, step_s, loop_s, sim_dt))
+            self._samples.append((now, step_s, loop_s, sim_dt, tasks_s))
             self._loops += 1
             self._loop_s += loop_s
             self._step_s += step_s
@@ -634,12 +640,15 @@ class StepStats:
                 "real_time_factor": 0.0,
                 "step_ms": 0.0,
                 "loop_ms": 0.0,
+                "tasks_ms": 0.0,
                 "render_hz": 0.0,
             }
         return {
             "real_time_factor": sum(s[3] for s in samples) / wall,
             "step_ms": 1000.0 * sum(s[1] for s in samples) / n,
             "loop_ms": 1000.0 * wall / n,
+            # sim-thread work queued by viam calls (camera reads, world state)
+            "tasks_ms": 1000.0 * sum(s[4] for s in samples) / n,
             "render_hz": n / wall,
         }
 
@@ -1538,11 +1547,19 @@ class SimManager:
         self._loop_index = 0  # main_loop iterations started
         self._mock_sim_time_s = 0.0
         self._stats = StepStats()
+        # queued-task qualname -> [calls, seconds] since boot
+        self._task_totals: dict[str, list] = {}
         # component name -> (spawn attrs, handle). viam-server rebuilds
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
         self._reset_epoch = 0  # bumped by every world reset
+        # component name -> (model, its config, its dependencies), in attach
+        # order, so a stage rebuild can re-run each one's reconfigure
+        self._attached: dict[str, tuple[weakref.ref, Any, Any]] = {}
+        # a stage rebuild failed part way: the next world reconfigure rebuilds
+        # again, even with a config equal to the one recorded
+        self._rebuild_failed = False
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -1550,6 +1567,9 @@ class SimManager:
         # renamed or replacement arm can attach to the articulation left in the stage
         self._arm_usd_owners: dict[str, str] = {}
         self._arm_gain_attrs: dict[str, dict[str, Any]] = {}
+        # prim path -> what loaded its USD, so an arm taking it over with a
+        # different usd or base pose is refused instead of silently ignored
+        self._arm_usd_spawns: dict[str, dict[str, Any]] = {}
         # Bases that share an articulation with arms. WheeledRobot switches its whole
         # articulation to velocity control (stiffness 0) whenever it initializes, which
         # turns every non-wheel joint into a damper; re-apply their USD gains after resets.
@@ -1607,13 +1627,11 @@ class SimManager:
     # ------------------------------------------------------------------
 
     def ensure_booted(self, cfg: SimConfig) -> None:
-        """Boot the simulator once; later world changes require a restart."""
+        """Boot the simulator once. Later, apply what a running sim can take
+        (props, timing, lighting, kit settings); the rest needs a restart."""
         if self._booted.is_set():
-            if self.cfg != cfg:
-                LOGGER.warning(
-                    "isaac sim is already running; world config changes require "
-                    "restarting the module"
-                )
+            if self.cfg is not None and (self.cfg != cfg or self._rebuild_failed):
+                self._reconfigure_world(self.cfg, cfg)
             return
         if self._boot_error is not None:
             raise RuntimeError(
@@ -1627,7 +1645,201 @@ class SimManager:
         if self._boot_error is not None:
             raise RuntimeError(f"isaac sim failed to boot: {self._boot_error}")
 
+    # world settings fixed when kit launches or the stage is built
+    _WORLD_RESTART_KEYS = frozenset(
+        {
+            "mock",
+            "headless",
+            "livestream",
+            "livestream_width",
+            "livestream_height",
+            "livestream_public_ip",
+            "capture_after_render",
+        }
+    )
+    # world settings that need a new stage: rebuilt inside the running kit
+    _WORLD_REBUILD_KEYS = frozenset({"usd_stage", "water", "isaac_default_environment"})
+    _WORLD_TIMING_KEYS = frozenset({"physics_dt", "rendering_dt", "capture_rate_hz"})
+
+    def _reconfigure_world(self, old: SimConfig, new: SimConfig) -> None:
+        changed = {
+            f.name
+            for f in dataclasses.fields(new)
+            if f.name != "props" and getattr(new, f.name) != getattr(old, f.name)
+        }
+        restart = changed & self._WORLD_RESTART_KEYS
+        old_kit = kit_settings_for(old.render_quality, old.kit_settings)
+        new_kit = kit_settings_for(new.render_quality, new.kit_settings)
+        if set(old_kit) - set(new_kit):
+            # carb has no "unset": a dropped setting would keep its value
+            restart |= changed & {"kit_settings", "render_quality"}
+        if restart:
+            raise ValueError(
+                "the isaac sim world requires a module restart to change: "
+                + ", ".join(sorted(restart))
+            )
+        if changed & self._WORLD_TIMING_KEYS and self._episode_id is not None:
+            raise RuntimeError("world timing cannot change during episode capture")
+        if changed & self._WORLD_REBUILD_KEYS or self._rebuild_failed:
+            self._rebuild_world(old, new)
+            return
+        self.update_props(new.props)
+        if changed:
+            if not self.mock:
+                self.run(lambda: self._apply_world_settings(old, new, new_kit))
+            LOGGER.info("world settings applied live: %s", ", ".join(sorted(changed)))
+        self.cfg = new
+
+    def attached(self, model: Any, config: Any, dependencies: Any) -> None:
+        """A component model attached to the sim with this config; a stage
+        rebuild re-runs its reconfigure with it."""
+        # ponytail: a weakref, since cameras, grippers and bases have no
+        # close() to forget them by; a removed one lingers until collected.
+        self._attached[model.name] = (weakref.ref(model), config, dependencies)
+
+    def detached(self, model: Any) -> None:
+        """viam-server removed this component: a rebuild must not re-attach
+        it. (Most models have no close() to say so themselves.)"""
+        entry = self._attached.get(model.name)
+        if entry is not None and entry[0]() is model:
+            del self._attached[model.name]
+
+    def _rebuild_world(self, old: SimConfig, new: SimConfig) -> None:
+        """Build a new stage in the running kit (no ~40 s kit restart), then
+        re-attach every component in the order it first attached, so an arm
+        is back before the gripper or camera mounted on it."""
+        if self._episode_id is not None:
+            raise RuntimeError("the stage cannot be rebuilt during episode capture")
+        start = time.perf_counter()
+        self._parse_props(new.props)  # refuse bad props before tearing down
+        models = []
+        for model_ref, config, dependencies in self._attached.values():
+            model = model_ref()
+            if model is not None:
+                model._handle = None  # "not attached" until it is again
+                models.append((model, config, dependencies))
+        self._rebuild_failed = True  # until the new stage is built
+        self.run(lambda: self._replace_stage(new), timeout=300.0)
+        self._rebuild_failed = False
+        self.cfg = new
+        if not self.mock:
+            new_kit = kit_settings_for(new.render_quality, new.kit_settings)
+            self.run(lambda: self._apply_world_settings(old, new, new_kit))
+        # Attach order alone can't be trusted (a re-created arm attaches after
+        # its gripper), so retry what failed while each pass gets one more on.
+        pending: list[tuple[Any, Any, Any]] = models
+        errors: dict[str, Exception] = {}
+        while pending:
+            errors, retry = {}, []
+            for model, config, dependencies in pending:
+                try:
+                    model.reconfigure(config, dependencies)
+                except Exception as e:
+                    errors[model.name] = e
+                    retry.append((model, config, dependencies))
+            if len(retry) == len(pending):
+                break
+            pending = retry
+        LOGGER.info(
+            "stage rebuilt in %.1fs with %d props and %d of %d components",
+            time.perf_counter() - start,
+            len(self._prop_specs),
+            len(models) - len(errors),
+            len(models),
+        )
+        if errors:
+            raise RuntimeError(
+                "the stage was rebuilt, but these components could not re-attach: "
+                + "; ".join(f"{name}: {e}" for name, e in sorted(errors.items()))
+            )
+
+    def _replace_stage(self, cfg: SimConfig) -> None:
+        """Sim thread: drop everything bound to the current stage and build
+        this one."""
+        if not self.mock:
+            self.world.stop()
+            for _, handle in self._handles.values():
+                release = getattr(handle, "release", None)
+                if release is not None:
+                    try:
+                        release()
+                    except Exception:
+                        LOGGER.exception("could not release a handle before the rebuild")
+            self.world.clear_all_callbacks()
+            self._isaac.World.clear_instance()
+            if not cfg.usd_stage:
+                self._isaac.create_new_stage()
+        self._step_callbacks.clear()
+        self._render_callbacks.clear()
+        for _, _, future in self._after_step:
+            if not future.done():
+                future.set_exception(RuntimeError("the stage was rebuilt"))
+        self._after_step.clear()
+        if self._added_usd:
+            LOGGER.warning(
+                "add_usd prims are not in the rebuilt stage: %s",
+                ", ".join(sorted(self._added_usd)),
+            )
+        for state in (
+            self._handles,
+            self._arm_articulations,
+            self._arm_usd_owners,
+            self._arm_usd_spawns,
+            self._added_usd,
+            self._obstacle_colliders,
+            self._obstacle_meshes,
+            self._obstacle_errors,
+            self._bodies,
+            # obstacle, spawner and scale components author these again as
+            # they re-attach
+            self._obstacles,
+            self._spawner_pools,
+            self._scale_platforms,
+            self._sleep_saved,
+        ):
+            state.clear()
+        self._shared_bases.clear()
+        self._lighting = None  # the world's reconfigure authors it again
+        self._register_props(cfg.props)
+        if self.mock:
+            for prop in self._prop_specs.values():
+                self._mock_body_for_prop(prop)
+        else:
+            self._build_stage(cfg)
+
+    def _apply_world_settings(
+        self, old: SimConfig, new: SimConfig, kit_settings: Mapping[str, KitValue]
+    ) -> None:
+        """Sim thread: push changed world settings into the running sim."""
+        rendering_dt = new.resolved_rendering_dt()
+        if (new.physics_dt, rendering_dt) != (old.physics_dt, old.resolved_rendering_dt()):
+            self.world.set_simulation_dt(physics_dt=new.physics_dt, rendering_dt=rendering_dt)
+        if new.dome_light != old.dome_light:
+            import omni.usd
+            from pxr import Sdf, UsdLux
+
+            stage = omni.usd.get_context().get_stage()
+            if new.dome_light:
+                light = UsdLux.DomeLight.Define(stage, Sdf.Path("/World/DomeLight"))
+                light.CreateIntensityAttr(1000.0)
+            else:
+                stage.RemovePrim("/World/DomeLight")
+        if kit_settings != kit_settings_for(old.render_quality, old.kit_settings):
+            self._apply_kit_settings(kit_settings)
+        if new.kit_log_level != old.kit_log_level:
+            import carb.settings
+
+            carb.settings.get_settings().set(
+                "/log/outputStreamLevel", new.kit_log_level.capitalize()
+            )
+
     def _register_props(self, raw_props: Sequence[dict[str, Any]]) -> None:
+        self._prop_specs, self._mock_prop_poses = self._parse_props(raw_props)
+
+    def _parse_props(
+        self, raw_props: Sequence[dict[str, Any]]
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Validate props and return (spec, spawn pose) by prim name."""
         specs: dict[str, dict[str, Any]] = {}
         poses: dict[str, dict[str, Any]] = {}
         for raw_prop in raw_props:
@@ -1659,8 +1871,96 @@ class SimManager:
                 "position": position,
                 "orientation_wxyz": orientation,
             }
-        self._prop_specs = specs
-        self._mock_prop_poses = poses
+        return specs, poses
+
+    def update_props(self, raw_props: Sequence[dict[str, Any]]) -> None:
+        """Apply a changed props list without restarting kit: remove, add and
+        respawn props by name, then reset the world so physics takes the new
+        bodies (everything returns to its spawn pose, as on a reset)."""
+        self._require_booted()
+        specs, poses = self._parse_props(raw_props)
+        # _prop_specs also holds spawner parcels and scale platforms: only
+        # the configured props are this list's to change
+        configured = self._parse_props(self.cfg.props)[0] if self.cfg else {}
+        old = {name: self._prop_specs[name] for name in configured if name in self._prop_specs}
+        removed = set(old) - set(specs)
+        added = set(specs) - set(old)
+        changed = {name for name in set(old) & set(specs) if old[name] != specs[name]}
+        if not (removed or added or changed):
+            return
+        taken = sorted(added & set(self._prop_specs))
+        if taken:
+            raise ValueError(f"props {taken} are already in use by a spawner or scale")
+        if self._episode_id is not None:
+            raise RuntimeError("props cannot change during episode capture")
+        blocked = sorted(name for name in removed | changed if self._prop_body_in_use(name))
+        if blocked:
+            raise ValueError(
+                f"props {blocked} drive a rigid body (a motor, movement sensor or "
+                "buoyancy); changing them requires a module restart"
+            )
+
+        def apply() -> None:
+            # ponytail: a spawn that fails part way leaves the props applied so
+            # far; the error names the prop, and a restart rebuilds from config
+            for name in removed | changed:
+                self._remove_prop(name)
+                self._prop_specs.pop(name, None)
+                self._mock_prop_poses.pop(name, None)
+            for name in added | changed:
+                self._prop_specs[name], self._mock_prop_poses[name] = specs[name], poses[name]
+            for name in sorted(added | changed):
+                if self.mock:
+                    self._mock_body_for_prop(specs[name])
+                else:
+                    self._spawn_prop(specs[name])
+            if not self.mock:
+                self._reset_world()
+
+        start = time.perf_counter()
+        self.run(apply, timeout=120.0)
+        LOGGER.info(
+            "props updated in %.1fs: added %s, removed %s, respawned %s",
+            time.perf_counter() - start,
+            sorted(added),
+            sorted(removed),
+            sorted(changed),
+        )
+
+    def _prop_body_in_use(self, name: str) -> bool:
+        """Whether removing a prop would strand a rigid body something drives.
+        Isaac only builds one for buoyancy or a motor or movement sensor; the
+        mock gives every prop one, so there only a component holding it counts."""
+        body = self._bodies.get(name)
+        if body is None:
+            return False
+        if not self.mock:
+            return True
+        return any(
+            getattr(handle, "body", None) is body for _, handle in self._handles.values()
+        )
+
+    def _remove_prop(self, name: str) -> None:
+        """Sim thread: take a prop out of the scene and forget what was
+        derived from it."""
+        for _, handle in list(self._handles.values()):
+            if isinstance(handle, SuctionGripperHandle):
+                handle.release_prop(name)
+        self._bodies.pop(name, None)
+        self._bodies.pop(f"/World/{name}", None)
+        self._obstacle_colliders.pop(name, None)
+        self._obstacle_meshes.pop(name, None)
+        self._obstacle_errors.discard(name)
+        if self.mock:
+            return
+        import omni.usd
+
+        if self.world.scene.get_object(name) is not None:
+            self.world.scene.remove_object(name, registry_only=True)
+        stage = omni.usd.get_context().get_stage()
+        for path in (f"/World/{name}", f"/World/Physics_Materials/{name}"):
+            if stage.GetPrimAtPath(path).IsValid():
+                stage.RemovePrim(path)
 
     def request_stop(self) -> None:
         self._stop.set()
@@ -1687,12 +1987,24 @@ class SimManager:
         self._booted.set()
 
         last = time.monotonic()
-        pacer = RealTimePacer() if self.cfg and self.cfg.real_time and not self.mock else None
-        step_dt = self.cfg.resolved_rendering_dt() if pacer else 0.0
+        pacer: RealTimePacer | None = None
         while not self._stop.is_set():
             loop_start = time.perf_counter()
+            # re-read each loop: real_time and the step can change live
+            if self.cfg and self.cfg.real_time and not self.mock:
+                pacer = pacer or RealTimePacer()
+            else:
+                pacer = None
             self._loop_index += 1
+            tasks_start = time.perf_counter()
             self._drain_tasks()
+            tasks_s = time.perf_counter() - tasks_start
+            if self._rebuild_failed and not self.mock:
+                # the old World is cleared and no new one was built: nothing
+                # to step until a rebuild succeeds, but keep draining tasks
+                time.sleep(0.01)
+                last = time.monotonic()
+                continue
             now = time.monotonic()
             dt = now - last
             last = now
@@ -1724,8 +2036,8 @@ class SimManager:
                 if self._capture_after_render_active:
                     self._capture_after_render()
                 if pacer is not None:
-                    pacer.after_step(step_dt)
-            self._stats.record(step_s, time.perf_counter() - loop_start, sim_dt)
+                    pacer.after_step(self.cfg.resolved_rendering_dt())
+            self._stats.record(step_s, time.perf_counter() - loop_start, sim_dt, tasks_s)
 
         if self._episode_id is not None:
             try:
@@ -1746,10 +2058,17 @@ class SimManager:
             except queue.Empty:
                 return
             if fut.set_running_or_notify_cancel():
+                start = time.perf_counter()
                 try:
                     fut.set_result(fn())
                 except BaseException as e:
                     fut.set_exception(e)
+                # which callers cost the loop: status()["task_totals"]
+                total = self._task_totals.setdefault(
+                    getattr(fn, "__qualname__", "?"), [0, 0.0]
+                )
+                total[0] += 1
+                total[1] += time.perf_counter() - start
 
     def run_after_next_step(self, fn: Callable[[], Any], steps: int = 1) -> Future:
         """Sim thread only: run fn after `steps` more world.steps and resolve
@@ -2554,6 +2873,8 @@ class SimManager:
             return
 
         LOGGER.info("booting isaac sim (headless=%s)...", cfg.headless)
+        logging_before = _logging_snapshot()
+        boot_start = time.perf_counter()
         try:
             from isaacsim import SimulationApp  # isaac sim >= 4.5
         except ImportError:
@@ -2599,6 +2920,8 @@ class SimManager:
             )
 
         self._sim_app = SimulationApp(launch)
+        _restore_logging_safely(logging_before)
+        kit_s = time.perf_counter() - boot_start
 
         try:
             import carb.settings
@@ -2643,10 +2966,31 @@ class SimManager:
                 LOGGER.exception("could not enable livestream; continuing without it")
 
         self._isaac = _import_isaac()
+        streaming_s = time.perf_counter() - boot_start - kit_s
 
+        self._build_stage(cfg)
+        if cfg.headless and not cfg.livestream:
+            self._disable_viewport()
+        _restore_logging_safely(logging_before)
+        self._log_physics_settings()
+        total_s = time.perf_counter() - boot_start
+        LOGGER.info(
+            "isaac sim world ready in %.1fs: kit %.1fs, livestream and imports %.1fs, "
+            "stage and %d props %.1fs",
+            total_s,
+            kit_s,
+            streaming_s,
+            len(self._prop_specs),
+            total_s - kit_s - streaming_s,
+        )
+
+    def _build_stage(self, cfg: SimConfig) -> None:
+        """Sim thread: open or fill the stage, make the World and spawn props."""
+        kit_settings = kit_settings_for(cfg.render_quality, cfg.kit_settings)
         if cfg.usd_stage:
             LOGGER.info("opening stage %s", cfg.usd_stage)
-            self._isaac.open_stage(cfg.usd_stage)
+            if not self._isaac.open_stage(cfg.usd_stage):
+                raise RuntimeError(f"could not open usd_stage {cfg.usd_stage!r}")
 
         rendering_dt = cfg.resolved_rendering_dt()
         LOGGER.info(
@@ -2681,11 +3025,7 @@ class SimManager:
                 self._add_fallback_lighting()
         for prop in self._prop_specs.values():
             self._spawn_prop(prop)
-        if cfg.headless and not cfg.livestream:
-            self._disable_viewport()
         self.world.reset()
-        self._log_physics_settings()
-        LOGGER.info("isaac sim world ready")
 
     def apply_lighting(self, spec: Any) -> None:
         """Make the stage's lights match the world's `lighting` (a
@@ -3156,6 +3496,12 @@ class SimManager:
             "error": str(self._boot_error) if self._boot_error else "",
             "perf": self._stats.snapshot(),
             "perf_totals": self._stats.totals(),
+            "task_totals": {
+                name: {"calls": calls, "s": round(seconds, 3)}
+                for name, (calls, seconds) in sorted(
+                    self._task_totals.items(), key=lambda kv: -kv[1][1]
+                )[:10]
+            },
         }
         if self.cfg is not None:
             out["settings"] = {
@@ -3569,19 +3915,33 @@ class SimManager:
             return _vector3(pose["position"], "position"), _quaternion(
                 pose["orientation_wxyz"], "orientation_wxyz"
             )
+        spec = self._prop_specs.get(name)
+        # a dynamic cube's pose comes from physics; everything else is in USD
         scene_object = (
-            self.world.scene.get_object(name) if name in self._prop_specs else None
+            self.world.scene.get_object(name)
+            if spec is not None and not spec.get("fixed")
+            else None
         )
-        target = (
-            scene_object
-            if scene_object is not None
-            else self._isaac.SingleXFormPrim(
-                prim_path, reset_xform_properties=False
+        if scene_object is not None:
+            position, orientation = scene_object.get_world_pose()
+            return _vector3(position, "position"), _quaternion(
+                orientation, "orientation_wxyz"
             )
+        # Read USD directly: building a SingleXFormPrim per prim per tick
+        # dominated the world state sync. Same source: that wrapper and a
+        # fixed cube read the prim's USD transform too.
+        import omni.usd
+        from pxr import Gf, Usd, UsdGeom
+
+        prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
+        if not prim.IsValid():
+            raise ValueError(f"prim not found: {prim_path}")
+        transform = Gf.Transform(
+            UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
         )
-        position, orientation = target.get_world_pose()
-        return _vector3(position, "position"), _quaternion(
-            orientation, "orientation_wxyz"
+        quat = transform.GetRotation().GetQuat()
+        return _vector3(transform.GetTranslation(), "position"), _quaternion(
+            (quat.GetReal(), *quat.GetImaginary()), "orientation_wxyz"
         )
 
     def _obstacle_collider(
@@ -3743,6 +4103,13 @@ class SimManager:
             "max_payload_kg",
             "coaxial_force_limit_n",
             "shear_force_limit_n",
+            # an arm's planning and path settings live on the viam side
+            "kinematics_url",
+            "planning_geometry",
+            "visual_models",
+            "path_tolerance_delta_deg",
+            "path_max_step_deg",
+            "robot_control_freq_hz",
         }
     )
 
@@ -3762,6 +4129,8 @@ class SimManager:
             "camera_axes",
             "fov_deg",
             "near_clip_m",
+            "width",
+            "height",
         }
     )
 
@@ -3770,21 +4139,30 @@ class SimManager:
     ) -> Any:
         if name in self._handles:
             old_attrs, handle = self._handles[name]
-            runtime = self._RUNTIME_KEYS | (
-                self._ARM_RUNTIME_KEYS if kind == "arm" else frozenset()
-            )
-            strip = lambda a: {k: v for k, v in a.items() if k not in runtime}
-            if strip(old_attrs) != strip(attrs):
-                LOGGER.warning(
-                    "%s %r: spawn config changed but the prim is already in the "
-                    "stage; restart the module to apply",
-                    kind,
-                    name,
-                )
+            changed = self._spawn_changes(old_attrs, attrs)
+            if kind == "arm":
+                changed -= self._ARM_RUNTIME_KEYS
+            if changed:
+                # the prim keeps its spawn config until kit restarts: fail
+                # the resource instead of running on what it replaced
+                raise _restart_required(kind, name, changed)
             return handle
+        start = time.perf_counter()
         handle = factory()
+        LOGGER.info("%s %r spawned in %.1fs", kind, name, time.perf_counter() - start)
         self._handles[name] = (dict(attrs), handle)
         return handle
+
+    def _spawn_changes(
+        self, old: Mapping[str, Any], new: Mapping[str, Any]
+    ) -> set[str]:
+        """Attributes that differ between two spawn configs, runtime-only
+        keys aside."""
+        return {
+            key
+            for key in set(old) | set(new)
+            if key not in self._RUNTIME_KEYS and old.get(key) != new.get(key)
+        }
 
     def _usd_exists(self, path: str) -> bool | None:
         """True/False if we can check, None if omni.client is unavailable."""
@@ -3843,8 +4221,21 @@ class SimManager:
             self.run(lambda: self._resolve_usd(attrs), timeout=URDF_IMPORT_TIMEOUT_S)
         return self.run(create, timeout=120.0)
 
+    # arm attributes a spawned handle takes without a restart
+    _ARM_LIVE_KEYS = frozenset(
+        {"max_joint_deg_s", "max_joint_deg_s2", "is_moving_velocity_threshold_rad_s"}
+    )
+
     def create_arm(self, name: str, attrs: dict[str, Any]) -> "ArmHandle":
         self._require_booted()
+        entry = self._handles.get(name)
+        if entry is not None:
+            old_attrs, handle = entry
+            changed = self._spawn_changes(old_attrs, attrs)
+            if changed and changed <= self._ARM_LIVE_KEYS:
+                self.run(lambda: handle.apply_live_attrs(attrs))
+                self._handles[name] = (dict(attrs), handle)
+                return handle
         if self.mock:
             factory = lambda: MockArmHandle(self, name, attrs)
         else:
@@ -3945,6 +4336,11 @@ class SimManager:
                 # the stage, so take over the articulation instead of re-loading.
                 # The robot is live and not ours to disturb: author the USD
                 # and default state only, no joint writes.
+                loaded = self._arm_usd_spawns.get(prim_path)
+                if loaded is not None:
+                    changed = self._spawn_changes(loaded, _arm_usd_spawn(usd, attrs))
+                    if changed:
+                        raise _restart_required("arm", name, changed)
                 pose = self._check_shared_initial_pose(name, attrs, meta, prim_path)
                 if pose is not None:  # seed the handle from the clamped values
                     attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
@@ -4056,6 +4452,7 @@ class SimManager:
         self._arm_articulations[prim_path] = art
         if usd:
             self._arm_usd_owners[prim_path] = name
+            self._arm_usd_spawns[prim_path] = _arm_usd_spawn(usd, attrs)
         return handle
 
     @staticmethod
@@ -4594,6 +4991,22 @@ class SimManager:
         if "joint_names" not in gripper_attrs:
             gripper_attrs.setdefault("asset", "robotiq_2f_85")
         meta = gripper_meta(gripper_attrs)
+        cached = self._handles.get(name)
+        if cached is not None:
+            changed = self._spawn_changes(cached[0], gripper_attrs)
+            # only a joint_names gripper reads its gains from attrs; a
+            # preset's come from KNOWN_ASSETS
+            if (
+                changed
+                and changed <= {"drive_stiffness", "drive_damping"}
+                and "joint_names" in gripper_attrs
+            ):
+                handle = cached[1]
+                stiffness = float(meta.get("drive_stiffness", GRIPPER_DRIVE_STIFFNESS))
+                damping = float(meta.get("drive_damping", GRIPPER_DRIVE_DAMPING))
+                self.run(lambda: handle.set_drive_gains(stiffness, damping))
+                self._handles[name] = (dict(gripper_attrs), handle)
+                return handle
 
         arm_name = str(gripper_attrs.get("arm", ""))
         arm_entry = self._handles.get(arm_name)
@@ -5222,12 +5635,7 @@ class SimManager:
         existing = self._handles.get(name)
         if existing is not None:
             old_attrs, handle = existing
-            changed = {
-                key
-                for key in set(old_attrs) | set(attrs)
-                if key not in self._RUNTIME_KEYS
-                and old_attrs.get(key) != attrs.get(key)
-            }
+            changed = self._spawn_changes(old_attrs, attrs)
             if not changed:
                 return handle
             restart_required = changed - self._CAMERA_MUTABLE_KEYS
@@ -5265,10 +5673,7 @@ class SimManager:
             ):
                 restart_required.add("fov_deg")
             if restart_required:
-                fields = ", ".join(sorted(restart_required))
-                raise ValueError(
-                    f"camera {name!r} requires a module restart to change: {fields}"
-                )
+                raise _restart_required("camera", name, restart_required)
             if not isinstance(handle, CameraHandle):
                 raise TypeError(f"cached resource {name!r} is not a camera")
 
@@ -5383,6 +5788,7 @@ class SimManager:
         """Tear down a closed lidar so a rename or re-add with new settings
         builds a fresh sensor instead of being refused."""
         entry = self._handles.pop(name, None)
+        self._attached.pop(name, None)
         if entry is None or self.mock:
             return
 
@@ -5860,6 +6266,7 @@ class SimManager:
         """Forget a component's handle when viam-server closes it, so a
         renamed or removed resource does not leave a stale entry behind."""
         self._handles.pop(name, None)
+        self._attached.pop(name, None)
 
     def remove_arm(self, name: str) -> None:
         """Forget a closed arm's handle and release any USD it loaded. The
@@ -6433,6 +6840,71 @@ def _prim_name(name: str) -> str:
     return "".join(c if c.isalnum() or c == "_" else "_" for c in name)
 
 
+def _logging_snapshot() -> tuple[int, dict[str, tuple[bool, int, list]]]:
+    """The global logging.disable level and each viam logger's state."""
+    return logging.root.manager.disable, {
+        name: (logger.disabled, logger.level, list(logger.handlers))
+        for name, logger in viam.logging.LOGGERS.items()
+    }
+
+
+def _restore_logging_safely(snapshot: tuple[int, dict[str, tuple[bool, int, list]]]) -> None:
+    """_restore_logging, which reaches into viam.logging internals: an SDK
+    change there costs the log fix, never the boot."""
+    try:
+        _restore_logging(snapshot)
+    except Exception:
+        LOGGER.exception("could not restore Python logging after kit boot")
+
+
+def _restore_logging(snapshot: tuple[int, dict[str, tuple[bool, int, list]]]) -> None:
+    """Undo what kit's boot did to Python logging. Without this the module's
+    own logs stop reaching viam-server once SimulationApp starts. Logs what
+    it had to undo, so the cause shows up in the machine's logs."""
+    disable, loggers = snapshot
+    changed = []
+    if logging.root.manager.disable != disable:
+        changed.append(f"logging.disable({logging.root.manager.disable})")
+        logging.disable(disable)
+    for name, (disabled, level, handlers) in loggers.items():
+        logger = viam.logging.LOGGERS[name]
+        if (logger.disabled, logger.level, logger.handlers) != (disabled, level, handlers):
+            changed.append(f"{name} (disabled={logger.disabled}, level={logger.level}, "
+                           f"{len(logger.handlers)} handlers)")
+            logger.disabled = disabled
+            logger.setLevel(level)
+            logger.handlers[:] = handlers
+    module_handler = next(
+        (h for h in LOGGER.handlers if isinstance(h, viam.logging._ModuleHandler)), None
+    )
+    if module_handler is not None and not module_handler._worker._thread.is_alive():
+        # Something in kit's boot runs logging.shutdown() (dictConfig does),
+        # which closes viam's handler: its send thread stops but the handler
+        # stays attached, so every later record is dropped. Build new ones.
+        # ponytail: reaches into viam.logging internals; drop once the SDK
+        # survives a closed handler
+        viam.logging._SingletonEventLoopThread._instance = None
+        viam.logging._addHandlers(viam.logging.LOGGERS.values())
+        changed.append("viam's module log handler was closed")
+    if changed:
+        LOGGER.warning("restored Python logging changed by kit: %s", "; ".join(changed))
+
+
+def _restart_required(kind: str, name: str, fields: set[str]) -> ValueError:
+    return ValueError(
+        f"{kind} {name!r} requires a module restart to change: "
+        + ", ".join(sorted(fields))
+    )
+
+
+def _arm_usd_spawn(usd: str, attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """What an arm that loads a USD fixes in the stage: the resolved file
+    (a new package version is a new path) and the base it was posed on."""
+    spawn = {k: attrs.get(k) for k in ("position", "orientation_wxyz", "fixed_base_link")}
+    spawn["usd"] = usd
+    return spawn
+
+
 def _body_key(prim_path: str) -> str:
     """A name for a body attached by prim path that is unique per path:
     /World/A/hull -> World_A_hull."""
@@ -6455,10 +6927,19 @@ def _import_isaac():
     ns.World = World
 
     try:
-        from isaacsim.core.utils.stage import add_reference_to_stage, open_stage
+        from isaacsim.core.utils.stage import (
+            add_reference_to_stage,
+            create_new_stage,
+            open_stage,
+        )
     except ImportError:
-        from omni.isaac.core.utils.stage import add_reference_to_stage, open_stage
+        from omni.isaac.core.utils.stage import (
+            add_reference_to_stage,
+            create_new_stage,
+            open_stage,
+        )
     ns.add_reference_to_stage = add_reference_to_stage
+    ns.create_new_stage = create_new_stage
     ns.open_stage = open_stage
 
     try:
@@ -6571,6 +7052,21 @@ class ArmHandle:
 
     def get_joint_positions(self) -> list[float]:  # radians
         raise NotImplementedError
+
+    def apply_live_attrs(self, attrs: Mapping[str, Any]) -> None:
+        """Sim thread: take new velocity and acceleration limits."""
+        deg_s = attrs.get("max_joint_deg_s")
+        deg_s2 = attrs.get("max_joint_deg_s2")
+        self._max_joint_rad_s = math.radians(float(deg_s)) if deg_s is not None else None
+        self._max_joint_acceleration_rad_s2 = (
+            math.radians(float(deg_s2)) if deg_s2 is not None else None
+        )
+        self._is_moving_velocity_threshold_rad_s = float(
+            attrs.get(
+                "is_moving_velocity_threshold_rad_s",
+                DEFAULT_ARM_IS_MOVING_VELOCITY_THRESHOLD_RAD_S,
+            )
+        )
 
     def _positions_on_sim_thread(self) -> list[float]:
         """Read joint positions (radians) while already on the sim thread."""
@@ -7498,6 +7994,9 @@ class GripperHandle:
         """Return policy command and observation state in the gripper's mode."""
         raise NotImplementedError
 
+    def set_drive_gains(self, stiffness: float, damping: float) -> None:
+        """Sim thread: new finger drive gains. Grippers without drives ignore it."""
+
     def collision_pieces(
         self, position: Sequence[float], quat_wxyz: Sequence[float]
     ) -> list[tuple[str, Any, Any]]:
@@ -7608,6 +8107,12 @@ class IsaacGripperHandle(GripperHandle):
             controller.set_gains(kps=kps, kds=kds)
         except Exception as exc:
             raise RuntimeError("could not configure gripper joint drives") from exc
+
+    def set_drive_gains(self, stiffness: float, damping: float) -> None:
+        self._drive_stiffness = stiffness
+        self._drive_damping = damping
+        if not self._effort_closing:  # a hold re-applies them when it ends
+            self._set_drive_gains(stiffness, damping)
 
     def _set_drive_gains(self, stiffness: float, damping: float) -> None:
         import numpy as np
@@ -8683,7 +9188,27 @@ class IsaacCameraHandle(CameraHandle):
         self.last_read = time.monotonic()
 
     def reconfigure(self, attrs: dict[str, Any]) -> None:
+        resolution = (int(attrs.get("width", 640)), int(attrs.get("height", 480)))
+        if tuple(self._cam.get_resolution()) != resolution:
+            # resizes the render product; its annotators hold old-size
+            # frames until the frames in flight render out
+            self._cam.set_resolution(resolution)
+            self.fresh_from = self._sim._loop_index + self.RESUME_STEPS
         _apply_camera_configuration(self._cam, attrs)
+
+    def release(self) -> None:
+        """Sim thread, before a stage rebuild: free the render product."""
+        try:
+            self._cam.destroy()
+        except Exception:
+            # Isaac Sim 5.0: once one camera is destroyed, the others'
+            # annotators point into a torn-down synthetic data graph and
+            # detach raises before their render product is freed.
+            # ponytail: reaches into Camera._render_product; no public accessor.
+            product = getattr(self._cam, "_render_product", None)
+            if product is None:
+                raise
+            product.destroy()
 
     # Steps to wait after resume before reading. With the render product
     # switched off while paused, its annotators still hold the pre-pause
@@ -8760,6 +9285,8 @@ class MockCameraHandle(CameraHandle):
 
     def reconfigure(self, attrs: dict[str, Any]) -> None:
         self._attrs = dict(attrs)
+        self._w = int(attrs.get("width", 640))
+        self._h = int(attrs.get("height", 480))
 
     def get_rgb(self):
         import numpy as np

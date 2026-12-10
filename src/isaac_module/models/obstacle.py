@@ -201,6 +201,7 @@ class IsaacObstacle(Generic, EasyResource):
     ) -> None:
         spec = parse_obstacle(config)
         self._token = SimManager.get().add_obstacle(spec)
+        SimManager.get().attached(self, config, dependencies)
         geometry = Geometry()
         geometry.CopyFrom(config.frame.geometry)
         geometry.label = self.name

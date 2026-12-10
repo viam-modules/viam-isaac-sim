@@ -186,6 +186,7 @@ class IsaacGripper(Gripper, EasyResource):
             position, quat = frame_pose(config)
             self._stage_frame = (position or (0.0, 0.0, 0.0), quat or (1.0, 0.0, 0.0, 0.0))
         self._handle = SimManager.get().create_gripper(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
         if meta.get("suction"):
             # the box is the cup as authored (a changed size needs a restart),
             # behind the gripper frame, which the Viam frame puts at the cup tip

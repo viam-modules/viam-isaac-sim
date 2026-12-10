@@ -453,6 +453,7 @@ class IsaacArm(Arm, EasyResource):
         self._kinematics, self._chain, self._models = None, None, None
         self._generation += 1
         self._handle = SimManager.get().create_arm(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     async def close(self) -> None:
         """viam-server removed or renamed this arm: stop it, drop its cached

@@ -337,6 +337,8 @@ def _spawn(monkeypatch, attrs, author=None):
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
+    manager._attached = {}
     manager._shared_bases = []
     manager._resolve_usd = lambda a: ("/fake/arm.usd", KNOWN_ASSETS.get(a.get("asset"), {}))
     manager._require_prim = lambda path: None
@@ -549,6 +551,7 @@ def test_shared_spawn_seeds_the_handle_and_applies_the_clamped_pose(monkeypatch,
     manager = object.__new__(SimManager)
     manager._arm_articulations = {"/World/arm": object()}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
     manager._resolve_usd = lambda a: ("/fake/arm.usd" if takeover else None, {})
     manager._check_shared_initial_pose = lambda name, attrs, meta, path: clamped
     seen = {}

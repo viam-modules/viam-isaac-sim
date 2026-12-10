@@ -65,6 +65,8 @@ def _manager():
     calls = []
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
+    manager._attached = {}
     manager._handles = {}
     manager._shared_bases = []
     manager.world = SimpleNamespace(
