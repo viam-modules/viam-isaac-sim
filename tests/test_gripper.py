@@ -1534,3 +1534,15 @@ def test_drive_gains_apply_live_and_other_changes_need_a_restart(manager):
     assert seen == [(500.0, 20.0)]
     with pytest.raises(ValueError, match="restart to change: open_position"):
         _gripper({**fingers, "open_position": 0.04, "drive_stiffness": 500.0, "drive_damping": 20.0})
+
+
+def test_preset_gripper_gains_are_not_reported_as_applied_live(manager):
+    """A preset takes its gains from KNOWN_ASSETS, never from config, so a
+    gains edit can't apply live: it needs the restart it always did."""
+    import threading
+
+    manager._sim_thread_id = threading.get_ident()
+    _arm()
+    _gripper({"drive_stiffness": 2000.0})
+    with pytest.raises(ValueError, match="restart to change: drive_stiffness"):
+        _gripper({"drive_stiffness": 500.0})

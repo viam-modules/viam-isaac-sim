@@ -1557,6 +1557,9 @@ class SimManager:
         # component name -> (model, its config, its dependencies), in attach
         # order, so a stage rebuild can re-run each one's reconfigure
         self._attached: dict[str, tuple[weakref.ref, Any, Any]] = {}
+        # a stage rebuild failed part way: the next world reconfigure rebuilds
+        # again, even with a config equal to the one recorded
+        self._rebuild_failed = False
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -1627,7 +1630,7 @@ class SimManager:
         """Boot the simulator once. Later, apply what a running sim can take
         (props, timing, lighting, kit settings); the rest needs a restart."""
         if self._booted.is_set():
-            if self.cfg is not None and self.cfg != cfg:
+            if self.cfg is not None and (self.cfg != cfg or self._rebuild_failed):
                 self._reconfigure_world(self.cfg, cfg)
             return
         if self._boot_error is not None:
@@ -1677,7 +1680,7 @@ class SimManager:
             )
         if changed & self._WORLD_TIMING_KEYS and self._episode_id is not None:
             raise RuntimeError("world timing cannot change during episode capture")
-        if changed & self._WORLD_REBUILD_KEYS:
+        if changed & self._WORLD_REBUILD_KEYS or self._rebuild_failed:
             self._rebuild_world(old, new)
             return
         self.update_props(new.props)
@@ -1708,31 +1711,44 @@ class SimManager:
             if model is not None:
                 model._handle = None  # "not attached" until it is again
                 models.append((model, config, dependencies))
+        self._rebuild_failed = True  # until the new stage is built
+        self.run(lambda: self._replace_stage(new), timeout=300.0)
+        self._rebuild_failed = False
         self.cfg = new
-        self.run(self._replace_stage, timeout=300.0)
         if not self.mock:
             new_kit = kit_settings_for(new.render_quality, new.kit_settings)
             self.run(lambda: self._apply_world_settings(old, new, new_kit))
-        failed = []
-        for model, config, dependencies in models:
-            try:
-                model.reconfigure(config, dependencies)
-            except Exception:
-                LOGGER.exception("%s could not re-attach to the rebuilt stage", model.name)
-                failed.append(model.name)
+        # Attach order alone can't be trusted (a re-created arm attaches after
+        # its gripper), so retry what failed while each pass gets one more on.
+        pending: list[tuple[Any, Any, Any]] = models
+        errors: dict[str, Exception] = {}
+        while pending:
+            errors, retry = {}, []
+            for model, config, dependencies in pending:
+                try:
+                    model.reconfigure(config, dependencies)
+                except Exception as e:
+                    errors[model.name] = e
+                    retry.append((model, config, dependencies))
+            if len(retry) == len(pending):
+                break
+            pending = retry
         LOGGER.info(
-            "stage rebuilt in %.1fs with %d props and %d components%s",
+            "stage rebuilt in %.1fs with %d props and %d of %d components",
             time.perf_counter() - start,
             len(self._prop_specs),
-            len(models) - len(failed),
-            f"; failed to re-attach: {', '.join(failed)}" if failed else "",
+            len(models) - len(errors),
+            len(models),
         )
+        if errors:
+            raise RuntimeError(
+                "the stage was rebuilt, but these components could not re-attach: "
+                + "; ".join(f"{name}: {e}" for name, e in sorted(errors.items()))
+            )
 
-    def _replace_stage(self) -> None:
+    def _replace_stage(self, cfg: SimConfig) -> None:
         """Sim thread: drop everything bound to the current stage and build
-        the configured one."""
-        cfg = self.cfg
-        assert cfg is not None
+        this one."""
         if not self.mock:
             self.world.stop()
             for _, handle in self._handles.values():
@@ -1767,9 +1783,16 @@ class SimManager:
             self._obstacle_meshes,
             self._obstacle_errors,
             self._bodies,
+            # obstacle, spawner and scale components author these again as
+            # they re-attach
+            self._obstacles,
+            self._spawner_pools,
+            self._scale_platforms,
+            self._sleep_saved,
         ):
             state.clear()
         self._shared_bases.clear()
+        self._lighting = None  # the world's reconfigure authors it again
         self._register_props(cfg.props)
         if self.mock:
             for prop in self._prop_specs.values():
@@ -1849,12 +1872,18 @@ class SimManager:
         bodies (everything returns to its spawn pose, as on a reset)."""
         self._require_booted()
         specs, poses = self._parse_props(raw_props)
-        old = self._prop_specs
+        # _prop_specs also holds spawner parcels and scale platforms: only
+        # the configured props are this list's to change
+        configured = self._parse_props(self.cfg.props)[0] if self.cfg else {}
+        old = {name: self._prop_specs[name] for name in configured if name in self._prop_specs}
         removed = set(old) - set(specs)
         added = set(specs) - set(old)
         changed = {name for name in set(old) & set(specs) if old[name] != specs[name]}
         if not (removed or added or changed):
             return
+        taken = sorted(added & set(self._prop_specs))
+        if taken:
+            raise ValueError(f"props {taken} are already in use by a spawner or scale")
         if self._episode_id is not None:
             raise RuntimeError("props cannot change during episode capture")
         blocked = sorted(name for name in removed | changed if self._prop_body_in_use(name))
@@ -1869,7 +1898,10 @@ class SimManager:
             # far; the error names the prop, and a restart rebuilds from config
             for name in removed | changed:
                 self._remove_prop(name)
-            self._prop_specs, self._mock_prop_poses = specs, poses
+                self._prop_specs.pop(name, None)
+                self._mock_prop_poses.pop(name, None)
+            for name in added | changed:
+                self._prop_specs[name], self._mock_prop_poses[name] = specs[name], poses[name]
             for name in sorted(added | changed):
                 if self.mock:
                     self._mock_body_for_prop(specs[name])
@@ -2875,7 +2907,7 @@ class SimManager:
             )
 
         self._sim_app = SimulationApp(launch)
-        _restore_logging(logging_before)
+        _restore_logging_safely(logging_before)
         kit_s = time.perf_counter() - boot_start
 
         try:
@@ -2926,7 +2958,7 @@ class SimManager:
         self._build_stage(cfg)
         if cfg.headless and not cfg.livestream:
             self._disable_viewport()
-        _restore_logging(logging_before)
+        _restore_logging_safely(logging_before)
         self._log_physics_settings()
         total_s = time.perf_counter() - boot_start
         LOGGER.info(
@@ -2944,7 +2976,8 @@ class SimManager:
         kit_settings = kit_settings_for(cfg.render_quality, cfg.kit_settings)
         if cfg.usd_stage:
             LOGGER.info("opening stage %s", cfg.usd_stage)
-            self._isaac.open_stage(cfg.usd_stage)
+            if not self._isaac.open_stage(cfg.usd_stage):
+                raise RuntimeError(f"could not open usd_stage {cfg.usd_stage!r}")
 
         rendering_dt = cfg.resolved_rendering_dt()
         LOGGER.info(
@@ -4948,7 +4981,13 @@ class SimManager:
         cached = self._handles.get(name)
         if cached is not None:
             changed = self._spawn_changes(cached[0], gripper_attrs)
-            if changed and changed <= {"drive_stiffness", "drive_damping"}:
+            # only a joint_names gripper reads its gains from attrs; a
+            # preset's come from KNOWN_ASSETS
+            if (
+                changed
+                and changed <= {"drive_stiffness", "drive_damping"}
+                and "joint_names" in gripper_attrs
+            ):
                 handle = cached[1]
                 stiffness = float(meta.get("drive_stiffness", GRIPPER_DRIVE_STIFFNESS))
                 damping = float(meta.get("drive_damping", GRIPPER_DRIVE_DAMPING))
@@ -6794,6 +6833,15 @@ def _logging_snapshot() -> tuple[int, dict[str, tuple[bool, int, list]]]:
         name: (logger.disabled, logger.level, list(logger.handlers))
         for name, logger in viam.logging.LOGGERS.items()
     }
+
+
+def _restore_logging_safely(snapshot: tuple[int, dict[str, tuple[bool, int, list]]]) -> None:
+    """_restore_logging, which reaches into viam.logging internals: an SDK
+    change there costs the log fix, never the boot."""
+    try:
+        _restore_logging(snapshot)
+    except Exception:
+        LOGGER.exception("could not restore Python logging after kit boot")
 
 
 def _restore_logging(snapshot: tuple[int, dict[str, tuple[bool, int, list]]]) -> None:

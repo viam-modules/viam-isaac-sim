@@ -1,9 +1,16 @@
 """A changed props list applies to a running world without a restart."""
 
+import asyncio
 import threading
 
 import pytest
+from viam.proto.app.robot import ComponentConfig
+from viam.utils import dict_to_struct
 
+from isaac_module.lighting import parse_lighting
+from isaac_module.models.arm import IsaacArm
+from isaac_module.models.gripper import IsaacGripper
+from isaac_module.models.obstacle import IsaacObstacle
 from isaac_module.sim_manager import SimConfig, SimManager
 
 TRAY = {"name": "tray", "fixed": True, "position": [0.3, 0.0, 0.0]}
@@ -12,8 +19,9 @@ NUT = {"name": "nut", "mass": 0.03, "position": [0.2, 0.2, 0.02]}
 
 
 @pytest.fixture
-def sim():
+def sim(monkeypatch):
     manager = SimManager()
+    monkeypatch.setattr(SimManager, "_instance", manager)
     thread = threading.Thread(target=manager.main_loop, daemon=True)
     thread.start()
     manager.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
@@ -98,3 +106,116 @@ def test_a_prop_a_motor_pushes_is_not_pulled_out_from_under_it(sim):
         sim.ensure_booted(SimConfig(mock=True, props=[TRAY]))
 
     assert set(sim._prop_specs) == {"tray", "peg"}
+
+
+ROOM = SimConfig(mock=True, usd_stage="/room.usda", props=[TRAY, PEG])
+
+
+def test_a_failed_rebuild_is_retried_even_with_the_same_config(sim):
+    calls = []
+    thruster = _Thruster(sim, "thruster", calls)
+    thruster.reconfigure({"prop": "peg"}, {})
+    replace = sim._replace_stage
+
+    def broken(cfg):
+        raise RuntimeError("stage would not open")
+
+    sim._replace_stage = broken
+    with pytest.raises(RuntimeError, match="would not open"):
+        sim.ensure_booted(ROOM)
+    assert sim.cfg.usd_stage is None
+    assert thruster._handle is None
+
+    calls.clear()
+    sim._replace_stage = replace
+    sim.ensure_booted(ROOM)
+    assert sim.cfg.usd_stage == "/room.usda"
+    assert calls == ["thruster"]
+    assert thruster._handle is not None
+
+    calls.clear()
+    sim.ensure_booted(ROOM)  # a good rebuild is not repeated
+    assert calls == []
+
+
+def test_a_component_that_cannot_reattach_fails_the_rebuild(sim):
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+    calls = []
+    good = _Thruster(sim, "good", calls)
+    good.reconfigure({"prop": "peg"}, {})
+    bad = _Thruster(sim, "bad", calls)
+    bad.reconfigure({"prop": "nut"}, {})
+
+    with pytest.raises(RuntimeError, match="could not re-attach: bad:.*unknown prop"):
+        sim.ensure_booted(SimConfig(mock=True, usd_stage="/room.usda", props=[PEG]))
+    assert good._handle is not None
+    assert bad._handle is None
+
+
+def _config(name, attrs):
+    return ComponentConfig(
+        name=name, attributes=dict_to_struct({"world": "sim-world", **attrs})
+    )
+
+
+def test_a_recreated_arm_reattaches_before_the_gripper_on_it(sim):
+    arm_config = _config("arm", {"asset": "ur20", "mock_dof": 6})
+    arm = IsaacArm.new(arm_config, {})
+    gripper = IsaacGripper.new(_config("gripper", {"arm": "arm", "closed_deg": 10}), {})
+    asyncio.run(arm.close())
+    arm = IsaacArm.new(arm_config, {})  # now attached after its gripper
+    assert list(sim._attached) == ["gripper", "arm"]
+
+    sim.ensure_booted(ROOM)
+
+    assert arm._handle is not None
+    assert gripper._handle is not None
+
+
+def test_a_rebuild_authors_lighting_and_obstacles_again(sim):
+    sim.apply_lighting(parse_lighting({"lights": [{"type": "directional"}]}))
+    table_config = _config("table", {})
+    table_config.frame.parent = "world"
+    table_config.frame.geometry.box.dims_mm.x = 600
+    table_config.frame.geometry.box.dims_mm.y = 800
+    table_config.frame.geometry.box.dims_mm.z = 20
+    table = IsaacObstacle.new(table_config, {})
+    old_token = table._token
+
+    sim.ensure_booted(ROOM)
+
+    # the world's reconfigure applies its lighting after ensure_booted: a
+    # forgotten spec is authored into the new stage, not skipped as unchanged
+    assert sim._lighting is None
+    token, _ = sim._obstacles["table"]
+    assert token is table._token is not old_token
+
+
+def test_a_props_edit_keeps_spawner_and_scale_props(sim):
+    sim.create_scale("scale", {"world": "w", "size_m": [0.35, 0.35, 0.45]})
+    sim.create_spawner(
+        "feed",
+        {
+            "world": "w",
+            "spawn_pose": {"position": [1.0, 2.0, 0.5], "yaw_deg": 30},
+            "classes": [{"name": "box", "size_m": [0.1, 0.15], "mass_kg": [0.4, 0.8]}],
+            "pool_size": 2,
+            "seed": 7,
+        },
+    )
+    owned = set(sim._prop_specs) - {"tray", "peg"}
+    assert owned
+
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+
+    assert set(sim._prop_specs) == owned | {"tray", "peg", "nut"}
+    with pytest.raises(ValueError, match="already in use"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, {"name": "scale"}]))
+
+
+def test_a_usd_stage_that_does_not_open_fails_the_build():
+    from types import SimpleNamespace
+
+    stub = SimpleNamespace(_isaac=SimpleNamespace(open_stage=lambda path: False))
+    with pytest.raises(RuntimeError, match="could not open usd_stage '/missing.usda'"):
+        SimManager._build_stage(stub, SimConfig(usd_stage="/missing.usda"))
