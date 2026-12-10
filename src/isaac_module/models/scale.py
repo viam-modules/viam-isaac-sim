@@ -94,7 +94,7 @@ class IsaacScale(Sensor, EasyResource):
     async def close(self) -> None:
         handle, self._handle = self._handle, None
         if handle is not None:
-            await asyncio.to_thread(SimManager.get().remove_scale, self.name)
+            await asyncio.to_thread(SimManager.get().remove_scale, self.name, handle)
 
     def _h(self) -> ScaleHandle:
         if self._handle is None:

@@ -2909,6 +2909,7 @@ class SimManager:
                     self._remove_obstacle_prim(spec.name)
                 self._author_obstacle(spec)
             self._obstacles[spec.name] = (token, spec)
+            self._reset_for_collider_edit()
 
         self.run(_add, timeout=60.0)
         return token
@@ -2926,8 +2927,19 @@ class SimManager:
             del self._obstacles[name]
             if not self.mock:
                 self._remove_obstacle_prim(name)
+                self._reset_for_collider_edit()
 
         self.run(_remove, timeout=60.0)
+
+    def _reset_for_collider_edit(self) -> None:
+        """Sim thread. A collider added or removed while playing leaves tensor
+        views stale; a scale's contact view is one, so reset the world (which
+        re-initializes it) when a scale exists. Other configs are untouched."""
+        if self.mock or not any(
+            isinstance(handle, ScaleHandle) for _, handle in self._handles.values()
+        ):
+            return
+        self._reset_world()
 
     def obstacle_specs(self) -> dict[str, Any]:
         """The obstacle components in the stage, by name."""
@@ -4767,6 +4779,10 @@ class SimManager:
         paths = self._scale_filter_paths()
         if not paths:
             LOGGER.warning("scale %s: there are no dynamic props to weigh", name)
+        try:
+            self._keep_bodies_awake(paths)
+        except Exception:
+            LOGGER.exception("scale %s: could not disable sleeping on the props", name)
         cached_view = cached[1] if cached is not None and cached[0] == key else None
         state: dict[str, Any] = {"view": cached_view, "paths": cached[2] if cached else []}
         if cached_view is not None and state["paths"] == paths:
@@ -4789,13 +4805,60 @@ class SimManager:
         return self._attach_scale(name, spec, prim_name, prim_path, key, state)
 
     def _scale_filter_paths(self) -> list[str]:
-        """The props a scale weighs: the world's non-fixed props at /World/<name>
-        (unlike MuJoCo, which weighs any contact)."""
+        """The rigid bodies a scale weighs: those of the world's non-fixed
+        props (unlike MuJoCo, which weighs any contact). A cube prop is the
+        body at /World/<name>; a usd prop contributes the dynamic rigid body on
+        its root or on its descendants, and nothing when it has none (scenery:
+        the contact view only reads rigid bodies, and one bad path fails it for
+        every prop)."""
+        paths: list[str] = []
+        for prop_name, prop in self._prop_specs.items():
+            if prop.get("fixed"):
+                continue
+            if str(prop.get("type", "cube")) == "cube":
+                paths.append(f"/World/{prop_name}")
+            else:
+                paths.extend(self._rigid_bodies_under(f"/World/{prop_name}"))
+        return paths
+
+    def _rigid_bodies_under(self, prim_path: str) -> list[str]:
+        """Sim thread: the dynamic (non-kinematic) rigid bodies at `prim_path`,
+        or, if it is not one itself, on its descendants."""
+        from pxr import Usd, UsdPhysics
+
+        root = self.world.stage.GetPrimAtPath(prim_path)
+        if not root or not root.IsValid():
+            return []
+        candidates = (
+            [root]
+            if root.HasAPI(UsdPhysics.RigidBodyAPI)
+            else [
+                p
+                for p in Usd.PrimRange(root)
+                if p != root and p.HasAPI(UsdPhysics.RigidBodyAPI)
+            ]
+        )
         return [
-            f"/World/{prop_name}"
-            for prop_name, prop in self._prop_specs.items()
-            if not prop.get("fixed")
+            str(p.GetPath())
+            for p in candidates
+            if not UsdPhysics.RigidBodyAPI(p).GetKinematicEnabledAttr().Get()
         ]
+
+    def _keep_bodies_awake(self, paths: list[str]) -> None:
+        """Sim thread. PhysX stops reporting contacts for a sleeping body, so a
+        parcel left on the platform would drift to 0 kg. A zero sleep threshold
+        keeps the weighed bodies awake. Edits physics USD: callers follow it
+        with a world reset."""
+        from pxr import PhysxSchema
+
+        stage = self.world.stage
+        for path in paths:
+            prim = stage.GetPrimAtPath(path)
+            if not prim or not prim.IsValid():
+                continue
+            attr = PhysxSchema.PhysxRigidBodyAPI.Apply(prim).CreateSleepThresholdAttr()
+            if attr.Get() != 0.0:
+                attr.Set(0.0)
 
     def _make_scale_view(self, prim_name: str, prim_path: str, paths: list[str]) -> Any:
         """Sim thread. A contact view over `paths`, not yet initialized (None
@@ -4858,40 +4921,27 @@ class SimManager:
             # verified Isaac result, +0.03 kg, was obtained with abs).
             return abs(float(np.dot(total, up))) / GRAVITY
 
-        pending: dict[str, Any] = {}
-
-        def prepare(user: bool) -> None:
-            # before_world_reset: a user reset picks up props added or removed
-            # since the filter list was built. Build the new view now; the
-            # reset that follows covers it, and reinitialize() initializes it.
-            paths = self._scale_filter_paths()
-            if user and paths != state["paths"]:
-                # build first: a constructor failure leaves `pending` untouched
-                view = self._make_scale_view(prim_name, prim_path, paths)
-                pending["paths"] = paths
-                pending["view"] = view
-
         def reinitialize(user: bool) -> None:
             # on_world_reset: world.reset() leaves the view stale
-            if "paths" in pending:
-                state["paths"] = pending.pop("paths")
-                state["view"] = pending.pop("view")
-                self._scale_platforms[prim_name] = (key, state["view"], state["paths"])
             if state["view"] is not None:
                 state["view"].initialize()
 
         def detach() -> None:
             self.run(lambda: self.world.remove_physics_callback(callback))
 
-        handle = ScaleHandle(name, spec, load, reinitialize, detach, prepare)
+        handle = ScaleHandle(name, spec, load, reinitialize, detach)
         self.world.add_physics_callback(callback, handle.on_step)
         return handle
 
-    def remove_scale(self, name: str) -> None:
+    def remove_scale(self, name: str, handle: ScaleHandle | None = None) -> None:
         """Forget a closed scale and stop its physics callback. The platform
         prim stays in the stage (it can't be re-spawned without a restart), so
-        it keeps colliding; a re-added scale of the same shape reuses it."""
-        entry = self._handles.pop(name, None)
+        it keeps colliding; a re-added scale of the same shape reuses it. With
+        `handle`, do nothing if a newer scale of that name has replaced it."""
+        entry = self._handles.get(name)
+        if handle is not None and (entry is None or entry[1] is not handle):
+            return
+        self._handles.pop(name, None)
         if entry is not None and not self.mock:
             entry[1].close()
         prim_name = _prim_name(name)

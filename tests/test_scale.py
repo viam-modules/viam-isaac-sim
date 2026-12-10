@@ -456,44 +456,78 @@ def test_stale_cached_view_is_rebuilt(isaac):
     assert len(isaac.views) == 2
 
 
-def test_user_reset_rebuilds_the_filter_list(isaac):
+def test_internal_reset_reinitializes_the_view(isaac):
     handle = isaac.create_scale("scale", ATTRS)
     isaac._handles["scale"] = ({}, handle)
-    isaac._prop_specs["parcel"] = {"name": "parcel", "type": "cube"}
+    isaac._reset_world()
+    assert len(isaac.views) == 1 and isaac.views[0].inits == 2
+
+
+def test_weighed_bodies_are_kept_awake_before_the_view_is_built(isaac, monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        isaac,
+        "_keep_bodies_awake",
+        lambda paths: seen.append((list(paths), len(isaac.views))),
+    )
+    isaac.create_scale("scale", ATTRS)
+    assert seen == [(["/World/block"], 0)]
+
+
+def test_a_sleep_guard_failure_does_not_stop_the_scale(isaac, monkeypatch):
+    def boom(paths):
+        raise RuntimeError("no PhysxSchema")
+
+    monkeypatch.setattr(isaac, "_keep_bodies_awake", boom)
+    assert isaac.create_scale("scale", ATTRS) is not None
+
+
+def test_filter_paths_only_list_rigid_bodies(isaac, monkeypatch):
+    bodies = {"/World/crate": ["/World/crate/body"], "/World/scenery": []}
+    monkeypatch.setattr(isaac, "_rigid_bodies_under", lambda path: bodies[path])
+    isaac._prop_specs = {
+        "block": {"name": "block", "type": "cube"},
+        "wall": {"name": "wall", "type": "cube", "fixed": True},
+        "crate": {"name": "crate", "type": "usd"},
+        "scenery": {"name": "scenery", "type": "usd"},
+    }
+    assert isaac._scale_filter_paths() == ["/World/block", "/World/crate/body"]
+
+
+def test_rigid_bodies_under_resolves_root_descendants_and_kinematic():
+    pytest.importorskip("pxr.Usd")
+    from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+    stage = Usd.Stage.CreateInMemory()
+    for path in ("/World/root", "/World/nested/a", "/World/nested/b", "/World/kin", "/World/none"):
+        UsdGeom.Xform.Define(stage, Sdf.Path(path))
+    UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath("/World/root"))
+    UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath("/World/nested/a"))
+    UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath("/World/nested/b"))
+    UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath("/World/kin")).CreateKinematicEnabledAttr(True)
+    m = SimManager()
+    m.world = SimpleNamespace(stage=stage)
+    assert m._rigid_bodies_under("/World/root") == ["/World/root"]
+    assert m._rigid_bodies_under("/World/nested") == ["/World/nested/a", "/World/nested/b"]
+    assert m._rigid_bodies_under("/World/kin") == []
+    assert m._rigid_bodies_under("/World/none") == []
+    assert m._rigid_bodies_under("/World/missing") == []
+
+
+def test_obstacle_edits_reset_the_world_when_a_scale_exists(isaac, monkeypatch):
+    monkeypatch.setattr(isaac, "_author_obstacle", lambda spec: None)
+    monkeypatch.setattr(isaac, "_remove_obstacle_prim", lambda name: None)
+    spec = SimpleNamespace(name="table")
+    token = isaac.add_obstacle(spec)
+    assert isaac.world.resets == 0  # no scale: nothing changes for other configs
+    handle = isaac.create_scale("scale", ATTRS)
+    isaac._handles["scale"] = ({}, handle)
     resets = isaac.world.resets
-    isaac._reset_world()  # internal: re-initialize only
-    assert len(isaac.views) == 1
-    isaac._reset_world(user=True)
-    assert len(isaac.views) == 2
+    token = isaac.add_obstacle(spec)
+    assert isaac.world.resets == resets + 1
+    assert isaac.views[0].inits == 2  # the reset re-initialized the contact view
+    isaac.remove_obstacle("table", token)
     assert isaac.world.resets == resets + 2
-    # the new view is initialized after a world reset that followed its
-    # creation (a nested, skipped reset would leave it on a stale physics view)
-    assert isaac.views[1].init_after_reset == [True]
-    assert isaac.views[0].inits == 2  # create + the internal reset; not the user reset
-
-
-def test_a_view_constructor_failure_in_prepare_leaves_the_old_view_in_place(isaac):
-    handle = isaac.create_scale("scale", ATTRS)
-    isaac._handles["scale"] = ({}, handle)
-    isaac._prop_specs["parcel"] = {"name": "parcel", "type": "cube"}
-    original = isaac._isaac.RigidContactView
-    broken = True
-
-    def flaky(**kw):
-        if broken:
-            raise RuntimeError("view build failed")
-        return original(**kw)
-
-    isaac._isaac.RigidContactView = flaky
-    isaac._reset_world(user=True)  # the failing hook is isolated; the reset runs
-    assert len(isaac.views) == 1  # nothing new was built
-    # the old view was re-initialized on its own, with no half-applied update
-    assert isaac.views[0].inits == 2
-    assert isaac._scale_platforms["scale"][1] is isaac.views[0]
-    broken = False
-    isaac._reset_world(user=True)  # the next user reset retries and succeeds
-    assert len(isaac.views) == 2
-    assert isaac._scale_platforms["scale"][1] is isaac.views[1]
 
 
 def test_platform_pose_is_kept_and_refused(manager):
@@ -513,3 +547,14 @@ def test_remove_scale_drops_the_world_state_entry(manager):
     assert len(manager.world_state_obstacles()) == 1
     asyncio.run(scale.close())
     assert manager.world_state_obstacles() == []
+
+
+def test_a_stale_close_does_not_remove_a_newer_scale(isaac):
+    old = isaac.create_scale("scale", ATTRS)
+    new = isaac.create_scale("scale", ATTRS)
+    isaac.remove_scale("scale", old)  # the old instance closing late
+    assert isaac._handles["scale"][1] is new
+    assert "scale" in isaac._prop_specs
+    assert list(isaac.world.callbacks) == ["scale:scale"]
+    isaac.remove_scale("scale", new)
+    assert "scale" not in isaac._handles and "scale" not in isaac._prop_specs

@@ -776,18 +776,22 @@ platform box or the motion planner can't see the scale. When the frame has no
 geometry the module logs the one to paste. The platform is also published to the
 [world state store](#world-state-store), so the 3D scene shows it.
 
-The scale weighs the world's **dynamic props** (non-fixed props at
-`/World/<name>`), not every contact: a body that isn't a world prop, or a fixed
-prop, adds nothing, where `viam-labs:mujoco-sim:scale` weighs any contact. The
-list of props is read when the scale is created and again on each world `reset`
-DoCommand, so props added later are weighed after the next reset. If the physics
+The scale weighs the world's **dynamic props**, not every contact: a fixed prop,
+a `usd` prop with no dynamic rigid body (on its root or a descendant), a body added
+with `add_usd`, or anything else that isn't a configured world prop adds nothing,
+where `viam-labs:mujoco-sim:scale` weighs any contact. The list of props is read
+when the scale is created. The module sets a zero sleep threshold on the weighed
+bodies so that a parcel left on the platform keeps reading its weight.
+Adding or removing an `obstacle` component resets the world when a scale is
+present (a changed collider leaves the scale's contact view stale), which puts
+every prop back at its spawn pose. If the physics
 view goes stale, `GetReadings` returns an error after 30 consecutive physics
 steps without a contact reading rather than the last weight.
 
 The platform is a kinematic box, so adding a scale (or changing its size or
 frame) re-authors it and resets the world, which puts every prop back at its
-spawn pose. A `color` change applies on the next restart of viam-server, not on
-reconfigure. A reconfigure creates a new scale, so it zeroes the tare. The prim
+spawn pose. A `color` change shows in the 3D scene (the world state store) at once, but
+the platform's Isaac prim keeps its colour until viam-server restarts. A reconfigure creates a new scale, so it zeroes the tare. The prim
 stays in the stage after the scale is removed: it still collides with props but
 is no longer in the motion planner's world. The
 platform can't be moved with `set_prop_pose` or `park_props` (they refuse it);
