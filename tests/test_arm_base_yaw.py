@@ -50,12 +50,13 @@ def test_offset_is_applied_in_the_base_frame_after_the_frame_orientation():
     assert _rotate(yawed, (1, 0, 0)) == pytest.approx((0, -1, 0), abs=1e-9)
 
 
-def _spawn(monkeypatch, attrs):
+def _spawn(monkeypatch, attrs, nested=False):
     """Run _create_arm_isaac against fakes; return the USD base pose and the
     pose handed to the articulation reset."""
     poses = []
     resets = []
     manager = object.__new__(SimManager)
+    manager._in_reset = nested
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
     manager._shared_bases = []
@@ -76,8 +77,9 @@ def _spawn(monkeypatch, attrs):
     monkeypatch.setattr(
         sim_manager,
         "_reset_articulation_at_pose",
-        lambda world, art, position, orientation: resets.append(
-            (position, orientation)
+        lambda reset, art, position, orientation: (
+            resets.append((position, orientation)),
+            reset() if nested else None,
         ),
     )
     monkeypatch.setattr(
@@ -113,3 +115,9 @@ def test_frame_orientation_composes_with_the_asset_offset(monkeypatch):
     assert _rotate(usd_pose["orientation"], (1, 0, 0)) == pytest.approx(
         (0, -1, 0), abs=1e-9
     )
+
+
+def test_urdf_arm_spawn_reset_skipped_when_nested_is_warned(monkeypatch, caplog):
+    with caplog.at_level("WARNING"):
+        _spawn(monkeypatch, {"asset": "ur3e"}, nested=True)
+    assert "URDF arm spawn: the world reset it needs was skipped" in caplog.text

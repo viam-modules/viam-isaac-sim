@@ -1,5 +1,5 @@
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from viam.proto.app.robot import ComponentConfig
 from viam.logging import getLogger
@@ -143,6 +143,98 @@ def apply_lidar_frame_to_attrs(
         attrs[f"{prefix}position"] = list(position)
     if quat is not None:
         attrs[f"{prefix}orientation_wxyz"] = list(quat)
+    return attrs
+
+
+def frame_parent(config: ComponentConfig) -> Optional[str]:
+    """The component the frame hangs off, or None for world / no frame."""
+    if config.HasField("frame") and config.frame.parent not in ("", "world"):
+        return config.frame.parent
+    return None
+
+
+WORLD_PRIM = "/World"
+
+
+def has_world_frame(config: ComponentConfig) -> bool:
+    """True when the component has a frame placed in the world (not under
+    another component)."""
+    return config.HasField("frame") and config.frame.parent in ("", "world")
+
+
+def apply_range_sensor_frame_to_attrs(
+    config: ComponentConfig,
+    attrs: Dict[str, Any],
+    base_mount_prim: Callable[[str], Optional[str]],
+    component_prim: Optional[Callable[[str], Optional[str]]] = None,
+) -> Dict[str, Any]:
+    """Fold a Viam frame into the range sensor's mount. The frame's parent
+    must be what the sensor rides on; its pose is in the mount prim's axes
+    (for a base, the chassis link's: +X forward, +Y left, +Z up).
+    `parent_prim_rpy_deg` rotates the frame into the prim's axes first (e.g.
+    [0,0,-90] to keep a MuJoCo frame, whose base axes are +Y forward).
+    Explicit parent_prim / local_position / local_orientation_wxyz /
+    local_orientation_rpy_deg win over the frame; parent_prim defaults to the
+    base's mount prim, else (when given) the prim component_prim(parent) names,
+    taking that prim's axes as the frame's. A frame whose parent is the world is the sensor's world
+    pose (as in MuJoCo): parent_prim defaults to "/World" and the pose is taken
+    in that prim's frame (the world's, unless you moved it). With a world frame
+    and an explicit parent_prim the frame is ignored (with a warning): it is a
+    world pose, not an offset in that prim's frame."""
+    attrs = dict(attrs)
+    offset = attrs.pop("parent_prim_rpy_deg", None)
+    parent = frame_parent(config)
+    base_prim: Optional[str] = None
+    if parent is None:
+        if not has_world_frame(config):
+            return attrs
+        explicit = str(attrs.get("parent_prim") or "").rstrip("/")
+        if explicit and explicit != WORLD_PRIM:
+            # The frame is a world pose; an explicit parent_prim is some other
+            # prim's frame, so the world pose can't be applied there.
+            LOGGER.warning(
+                "%s: frame.parent is the world but parent_prim is set; the frame "
+                "is ignored (use local_position / local_orientation_* to place "
+                "the sensor on parent_prim)%s",
+                config.name,
+                "; parent_prim_rpy_deg is ignored too" if offset is not None else "",
+            )
+            return attrs
+        attrs["parent_prim"] = WORLD_PRIM
+    else:
+        try:
+            base_prim = base_mount_prim(parent)
+        except ValueError:
+            if not attrs.get("parent_prim"):
+                raise
+            # a base, but the sensor names its own prim
+            base_prim = attrs["parent_prim"]
+        if not attrs.get("parent_prim"):
+            mount = base_prim or (component_prim(parent) if component_prim else None)
+            if mount is None:
+                raise ValueError(
+                    f'{config.name}: frame parent "{parent}" is not a configured '
+                    'base, so set "parent_prim" to the prim the sensor is mounted on'
+                )
+            attrs["parent_prim"] = mount
+    if offset is not None:
+        rpy = tuple(float(v) for v in offset)
+        if len(rpy) != 3 or not all(math.isfinite(v) for v in rpy):
+            raise ValueError(f"{config.name}: parent_prim_rpy_deg must be 3 finite numbers")
+    else:
+        rpy = (0.0, 0.0, 0.0)
+    r = quat_from_euler_deg(*rpy)
+    position, quat = frame_pose(config)
+    if position is not None and attrs.get("local_position") is None:
+        attrs["local_position"] = list(quat_rotate(r, position))
+    has_orientation = (
+        attrs.get("local_orientation_rpy_deg") is not None
+        or attrs.get("local_orientation_wxyz") is not None
+    )
+    if not has_orientation:
+        attrs["local_orientation_wxyz"] = list(
+            quat_mul(r, quat if quat is not None else (1.0, 0.0, 0.0, 0.0))
+        )
     return attrs
 
 
