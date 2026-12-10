@@ -240,6 +240,36 @@ Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
 
+A parallel gripper's physics grip does not always hold a prop while the arm
+moves. `attach_prop` welds a prop to the link that carries a gripper, the
+gripper's arm's end-effector link, with a PhysX fixed joint at the prop's
+current pose relative to that link, so the prop moves with the jaws on every
+physics step:
+
+| `DoCommand` | Returns |
+|---|---|
+| `{"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper"}` | `{"prop", "gripper", "link", "offset": {"position", "orientation_wxyz"}}`: the link's prim path and the prop's pose in the link's frame, in meters. |
+| `{"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper", "position": [x, y, z], "orientation_wxyz": [w, x, y, z]}` | The same. The module first moves the prop to this world pose, in meters, at rest, as `set_prop_pose` does, and welds it there. |
+| `{"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper", "frame": "end", "position": [x, y, z], "orientation_wxyz": [w, x, y, z]}` | The same, with the pose in the frame of the gripper's arm's end effector, the pose that the arm's `GetEndPosition` reports. The module places the prop from the end's pose at the weld. |
+| `{"command": "detach_prop", "prop": "pick_block"}` | `{"prop", "detached", "gripper", "pose": {"position", "orientation_wxyz"}}`. `detached` is false when the prop was not attached. |
+
+The move and the weld with a pose run in one call on the sim thread, so no
+physics step runs between them. A prop moved between open jaws by
+`set_prop_pose` falls during the steps before a separate `attach_prop`, and the
+weld then holds it below the jaws. `position` and `orientation_wxyz` are given
+together or not at all. `frame` is `"world"` by default. A pose in the
+`"end"` frame suits a caller that places the prop between jaws while the arm
+moves: the gripper is mounted rigidly on the end, so the jaws' pose in the end
+frame doesn't change, while a world pose that the caller read is stale by a
+round trip when the module welds the prop.
+
+The prop stays attached until `detach_prop`, the gripper's `open`, a
+`set_prop_pose` or `park_props` of the prop, or a world reset. Each of these
+removes the joint and zeroes the prop's velocity, so the prop is released
+where it is, at rest, and physics moves it from there. A prop must have one
+dynamic rigid body, and a fixed prop is refused. `status` lists the attached
+props and their grippers in `attached_props`.
+
 ### World-reset hooks
 
 A handle can define `before_world_reset(self, user=False)` (called before
