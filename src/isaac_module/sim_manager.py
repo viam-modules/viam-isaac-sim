@@ -3961,7 +3961,8 @@ class SimManager:
                 if pose is not None:  # seed the handle from the clamped values
                     attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
                 handle = self._isaac_arm_handle(
-                    name, attrs, meta, shared, prim_path, link_base=True
+                    name, attrs, meta, shared, prim_path,
+                    link_base=_arm_base_is_link(attrs),
                 )
                 self._apply_shared_initial_pose(
                     handle, prim_path, pose, live=False
@@ -3972,7 +3973,8 @@ class SimManager:
             if pose is not None:  # seed the handle from the clamped values
                 attrs = {**attrs, "initial_joint_positions_deg": pose[1]}
             handle = self._isaac_arm_handle(
-                name, attrs, meta, shared, prim_path, link_base=True
+                name, attrs, meta, shared, prim_path,
+                link_base=_arm_base_is_link(attrs),
             )
             self._apply_shared_initial_pose(handle, prim_path, pose, live=True)
             return handle

@@ -152,11 +152,13 @@ def test_no_parent_link_found_falls_back_to_the_spawn_pose():
 
 
 def _spawn_recording_link_base(monkeypatch):
-    """A manager whose _create_arm_isaac records the link_base each arm gets."""
+    """A manager whose _create_arm_isaac records the link_base each arm gets,
+    once per create, so a close and re-create shows both."""
     calls = {}
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._handles = {}
     manager._shared_bases = []
     manager._require_prim = lambda path: None
     manager._isaac = SimpleNamespace(
@@ -169,7 +171,7 @@ def _spawn_recording_link_base(monkeypatch):
     manager._restore_shared_base_gains = lambda: None
     monkeypatch.setattr(sim_manager, "_reset_articulation_at_pose", lambda *a: None)
     manager._isaac_arm_handle = lambda name, attrs, meta, art, path, link_base=False: (
-        calls.setdefault(name, link_base)
+        calls.setdefault(name, []).append(link_base)
     )
     manager._resolve_usd = lambda a: (a.get("usd_path") and "/cache/x.usd", {})
     return manager, calls
@@ -179,8 +181,8 @@ def test_create_arm_wires_link_base_for_urdf_and_shared_arms(monkeypatch):
     manager, calls = _spawn_recording_link_base(monkeypatch)
     manager._create_arm_isaac("single", {"usd_path": "/r/arm.usd", "prim_path": "/World/a"})
     manager._create_arm_isaac("urdf", {"usd_path": "/r/bot.URDF", "prim_path": "/World/b"})
-    manager._create_arm_isaac("sibling", {"prim_path": "/World/b"})
-    assert calls == {"single": False, "urdf": True, "sibling": True}
+    manager._create_arm_isaac("sibling", {"prim_path": "/World/b", "joint_names": ["j2"]})
+    assert calls == {"single": [False], "urdf": [True], "sibling": [True]}
 
 
 def test_usd_loader_with_joint_names_gets_link_base_like_its_siblings(monkeypatch):
@@ -193,7 +195,7 @@ def test_usd_loader_with_joint_names_gets_link_base_like_its_siblings(monkeypatc
         {"usd_path": "/r/robot.usda", "prim_path": "/World/g2", "joint_names": ["j1"]},
     )
     manager._create_arm_isaac("left", {"prim_path": "/World/g2", "joint_names": ["j2"]})
-    assert calls == {"torso": True, "left": True}
+    assert calls == {"torso": [True], "left": [True]}
 
 
 @pytest.mark.parametrize("joint_names", [None, []])
@@ -205,7 +207,7 @@ def test_usd_loader_without_joint_names_keeps_the_spawn_pose_base(
     if joint_names is not None:
         attrs["joint_names"] = joint_names
     manager._create_arm_isaac("single", attrs)
-    assert calls == {"single": False}
+    assert calls == {"single": [False]}
 
 
 def test_first_arm_on_a_staged_articulation_with_joint_names_gets_link_base(monkeypatch):
@@ -214,10 +216,45 @@ def test_first_arm_on_a_staged_articulation_with_joint_names_gets_link_base(monk
     manager, calls = _spawn_recording_link_base(monkeypatch)
     manager._create_arm_isaac("staged", {"prim_path": "/World/g2", "joint_names": ["j1"]})
     manager._create_arm_isaac("left", {"prim_path": "/World/g2", "joint_names": ["j2"]})
-    assert calls == {"staged": True, "left": True}
+    assert calls == {"staged": [True], "left": [True]}
 
 
 def test_staged_arm_without_joint_names_keeps_the_spawn_pose_base(monkeypatch):
     manager, calls = _spawn_recording_link_base(monkeypatch)
     manager._create_arm_isaac("staged", {"prim_path": "/World/a"})
-    assert calls == {"staged": False}
+    assert calls == {"staged": [False]}
+
+
+def _close_and_recreate(manager, name, attrs):
+    manager._create_arm_isaac(name, attrs)
+    manager.remove_arm(name)  # what IsaacArm.close does; the articulation stays
+    manager._create_arm_isaac(name, attrs)
+
+
+def test_closed_and_recreated_lone_usd_arm_keeps_the_spawn_pose_base(monkeypatch):
+    # the re-create takes over the articulation still in the stage; its base
+    # must not flip to the first joint's link
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    _close_and_recreate(manager, "single", {"usd_path": "/r/arm.usd", "prim_path": "/World/a"})
+    assert calls == {"single": [False, False]}
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"usd_path": "/r/robot.usda", "joint_names": ["j1"]},
+        {"usd_path": "/r/bot.urdf"},
+    ],
+)
+def test_closed_and_recreated_link_base_loader_keeps_its_link_base(monkeypatch, attrs):
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    _close_and_recreate(manager, "torso", {**attrs, "prim_path": "/World/g2"})
+    assert calls == {"torso": [True, True]}
+
+
+def test_attaching_arm_without_joint_names_keeps_the_spawn_pose_base(monkeypatch):
+    # the same rule as every other create path: no joint subset, no link base
+    manager, calls = _spawn_recording_link_base(monkeypatch)
+    manager._create_arm_isaac("urdf", {"usd_path": "/r/bot.urdf", "prim_path": "/World/b"})
+    manager._create_arm_isaac("sibling", {"prim_path": "/World/b"})
+    assert calls == {"urdf": [True], "sibling": [False]}
