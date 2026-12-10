@@ -215,9 +215,12 @@ class ForceTorqueHandle:
             return
         self._ingest(raw, t)
 
-    def on_world_reset(self) -> None:
+    def on_world_reset(self, user: bool = False) -> None:
         """world.reset() rewinds sim time and moves the arm: drop the filter
-        state so the next read starts from a fresh sample. The tare stays."""
+        state so the next read starts from a fresh sample. The tare stays.
+        `user` says whether the reset was requested by the user; it makes no
+        difference here, and is accepted so the hook works with callers that
+        pass it."""
         with self._lock:
             self._filtered = None
             self._error = None
@@ -225,32 +228,40 @@ class ForceTorqueHandle:
     def _ingest(self, raw: Wrench, t: float) -> None:
         with self._lock:
             self._error = None
-            tau = self.spec.filter_s
-            # time going backwards means the sim was reset: restart the filter
-            if self._filtered is None or tau <= 0.0 or t < self._filtered_t:
-                self._filtered = list(raw)
-            else:
-                alpha = 1.0 - math.exp(-(t - self._filtered_t) / tau)
-                self._filtered = [
-                    old + alpha * (new - old)
-                    for old, new in zip(self._filtered, raw)
-                ]
-            self._filtered_t = t
+            self._ingest_locked(raw, t)
+
+    def _ingest_locked(self, raw: Wrench, t: float) -> None:
+        tau = self.spec.filter_s
+        # time going backwards means the sim was reset: restart the filter
+        if self._filtered is None or tau <= 0.0 or t < self._filtered_t:
+            self._filtered = list(raw)
+        else:
+            alpha = 1.0 - math.exp(-(t - self._filtered_t) / tau)
+            self._filtered = [
+                old + alpha * (new - old)
+                for old, new in zip(self._filtered, raw)
+            ]
+        self._filtered_t = t
 
     def _latest(self) -> list[float]:
-        with self._lock:
-            ready = self._attached and self._filtered is not None
-            if ready and self._error is not None:
-                raise RuntimeError(f"force_torque sampling failed: {self._error}")
-        if not ready:
+        while True:
+            with self._lock:
+                ready = self._attached and self._filtered is not None
+                if ready and self._error is not None:
+                    raise RuntimeError(f"force_torque sampling failed: {self._error}")
+                if ready:
+                    # copy under the lock: a reset between the check and the
+                    # copy must not yield an empty wrench
+                    return list(self._filtered)  # type: ignore[arg-type]
             # mock mode has no sim thread to hop to
             if getattr(self._sim, "mock", False):
                 raw, t = self._source()
             else:
                 raw, t = self._sim.run(self._source)
-            self._ingest(raw, t)
-        with self._lock:
-            return list(self._filtered or [])
+            with self._lock:
+                self._error = None
+                self._ingest_locked(raw, t)
+                return list(self._filtered)  # type: ignore[arg-type]
 
     # -- readings ---------------------------------------------------------
 
@@ -347,8 +358,17 @@ def isaac_source(
         paths = link_paths(art._articulation_view)
         key = tuple(paths)
         if cached.get("key") != key:
-            cached["frame"] = resolve(arm, spec.joint, paths)
             cached["key"] = key
+            cached.pop("frame", None)
+            cached.pop("error", None)
+            try:
+                cached["frame"] = resolve(arm, spec.joint, paths)
+            except Exception as exc:
+                # cache the failure: retrying walks the stage on every physics
+                # step. It clears when the link paths change or on reconfigure.
+                cached["error"] = exc
+        if "error" in cached:
+            raise cached["error"]
         frame = cached["frame"]
         row = link_row(paths, frame.link)
         forces = art.get_measured_joint_forces()

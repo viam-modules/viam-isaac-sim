@@ -846,3 +846,73 @@ def test_falling_back_to_the_last_joint_is_logged(fake_pxr, monkeypatch):
     monkeypatch.setattr(ft.LOGGER, "info", lambda msg, *args: infos.append(msg % args))
     assert ft.usd_joint_frame(arm, None, [*PATHS, "/World/x/b"]).link == WRIST
     assert any("last arm joint" in m for m in infos)
+
+
+# --- review fixes ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("user", [True, False])
+def test_on_world_reset_accepts_the_user_keyword(user):
+    sim = _Sim()
+    sim.wrench = (0, 0, 10.0, 0, 0, 0)
+    handle = _handle(sim, filter_s=0.1)
+    handle.readings()
+    handle.on_world_reset(user=user)
+    assert handle._filtered is None
+    handle.on_world_reset()
+
+
+def test_reset_between_the_ready_check_and_the_copy_does_not_empty_the_read():
+    sim = _Sim()
+    sim.wrench = (0, 0, 10.0, 0, 0, 0)
+    handle = _handle(sim, filter_s=0.1)
+    handle.readings()
+    handle._attached = True
+    real_lock = handle._lock
+
+    class RacingLock:
+        """Fires a world reset right after the first lock release."""
+
+        fired = False
+
+        def __enter__(self):
+            real_lock.acquire()
+
+        def __exit__(self, *exc):
+            real_lock.release()
+            if not RacingLock.fired:
+                RacingLock.fired = True
+                handle.on_world_reset()
+
+    handle._lock = RacingLock()
+    assert handle.readings()["force"]["z"] == pytest.approx(10.0)
+    handle._lock = real_lock
+    handle.tare()
+    assert handle._tare is not None and len(handle._tare) == 6
+
+
+def test_a_failed_joint_lookup_is_resolved_once_until_the_links_change():
+    art = _FakeArticulation((0,) * 6)
+    sim = _isaac_sim(art)
+    spec = ForceTorqueSpec.from_attrs({"arm": "pick-arm", "filter_s": 0})
+    calls = []
+
+    def resolve(arm, joint, paths):
+        calls.append(len(paths))
+        raise ValueError("joint 'nope' not found")
+
+    read = isaac_source(sim, spec, resolve)
+    for _ in range(5):
+        with pytest.raises(ValueError, match="not found"):
+            read()
+    assert calls == [7]
+    art._articulation_view.link_paths = PATHS + ["/World/gripper/base_link"]
+    with pytest.raises(ValueError, match="not found"):
+        read()
+    assert calls == [7, 8]
+
+
+def test_get_geometries_is_empty(manager):
+    _arm()
+    sensor = _sensor()
+    assert asyncio.run(sensor.get_geometries()) == []

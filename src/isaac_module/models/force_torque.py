@@ -24,6 +24,10 @@ Attributes:
   mock_mass_kg (float)       - mock mode only: a tool of this mass hangs from
                                the flange (default 0, a zero wrench)
 
+A `joint` that moves relative to the end effector (a finger or wrist joint
+rather than a fixed mount) is not supported: the frame is resolved once per
+set of articulation links, so the wrench frame would go stale as it moves.
+
 GetReadings: force {x,y,z} N and torque {x,y,z} N*m of the tool on the flange,
 in the arm's end-effector frame about its origin, minus any tare, and tared.
 DoCommand: tare -> {"tared": true}; untare -> {"tared": false}.
@@ -35,7 +39,7 @@ from typing import Any, ClassVar, Mapping, Optional, Sequence, Tuple
 from typing_extensions import Self
 from viam.components.sensor import Sensor
 from viam.proto.app.robot import ComponentConfig
-from viam.proto.common import ResourceName
+from viam.proto.common import Geometry, ResourceName
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
@@ -144,6 +148,9 @@ class IsaacForceTorque(Sensor, EasyResource):
             await asyncio.to_thread(self._h().untare)
             return {"tared": False}
         raise ValueError(f"unknown command: {command}")
+
+    async def get_geometries(self, **kwargs) -> list[Geometry]:
+        return []
 
     async def close(self) -> None:
         handle, self._handle = self._handle, None

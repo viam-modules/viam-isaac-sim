@@ -679,7 +679,7 @@ carries the last arm link's weight. It adds no mass or geometry. The arm needs
 | `force_noise_n` | float | No | `0` | Force noise, a standard deviation in N on each axis. |
 | `torque_noise_nm` | float | No | `0` | Torque noise, a standard deviation in N·m on each axis. |
 | `seed` | int | No | `0` | Seeds the noise so a run repeats. |
-| `joint` | string | No | the gripper mount joint, else the arm's last joint | Measure the incoming force of this joint's child link instead. |
+| `joint` | string | No | the gripper mount joint, else the arm's last joint | Measure the incoming force of this joint's child link instead. The end effector must be fixed to that link: a joint that moves relative to the end effector (a finger or wrist joint) is not supported. |
 | `mock_mass_kg` | float | No | `0` | Mock mode only: a tool of this mass hangs from the flange. |
 
 `GetReadings` returns `force` `{x, y, z}` in N and `torque` `{x, y, z}` in N·m
