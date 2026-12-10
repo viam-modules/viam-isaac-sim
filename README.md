@@ -782,7 +782,14 @@ planner TCP Y offset. The real-robot frame remains unchanged.
 
 For direct `DoCommand` callers, `set_input` accepts only `0` or `1` on Lite6;
 position-capable grippers accept any finite value in `[0,1]`. Both forms latch
-the target without waiting for settlement.
+the target without waiting for settlement. `set_input` is deprecated in favour
+of `SetPercentOpen` and logs a warning on its first use; it still works.
+
+Position-capable grippers also implement `SetPercentOpen` / `GetPercentOpen`
+(`0` = closed, `1` = open, the inverse of the input scale). `SetPercentOpen`
+waits for the jaw like `GoToInputs`, and `IsMoving` is true meanwhile; a newer
+`SetPercentOpen` or `Stop` ends the one in flight. `GetProperties` reports
+`percent_open_supported: false` for the binary `lite6_gripper` and `suction`.
 
 A hand whose fingers are already joints of the arm's USD (e.g. the Franka hand
 on RidgebackFranka) needs no preset: replace `asset` with `joint_names`

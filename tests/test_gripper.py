@@ -776,6 +776,83 @@ def test_set_input_command_latches_without_waiting(manager, monkeypatch):
     asyncio.run(scenario())
 
 
+def test_percent_open_is_the_inverse_of_the_input(manager):
+    _arm()
+    gripper = _gripper()
+
+    async def scenario():
+        assert (await gripper.get_properties()).percent_open_supported is True
+        await gripper.set_percent_open(0.25)
+        assert await gripper.is_moving() is False
+        assert await gripper.get_current_inputs() == pytest.approx([0.75], abs=1e-3)
+        assert await gripper.get_percent_open() == pytest.approx(0.25, abs=1e-3)
+        await gripper.set_percent_open(1.0)
+        assert await gripper.get_percent_open() == pytest.approx(1.0)
+        for bad in (-0.1, 1.1, float("nan")):
+            with pytest.raises(Exception) as error:
+                await gripper.set_percent_open(bad)
+            assert error.value.grpc_code == Status.INVALID_ARGUMENT
+
+    asyncio.run(scenario())
+
+
+def test_a_new_percent_open_or_stop_ends_the_one_in_flight(manager):
+    _arm()
+    gripper = _gripper()
+
+    async def scenario():
+        first = asyncio.ensure_future(gripper.set_percent_open(0.0))
+        await asyncio.sleep(0.05)
+        assert await gripper.is_moving()
+        second = asyncio.ensure_future(gripper.set_percent_open(1.0))
+        await asyncio.wait_for(first, 0.1)  # replaced: returns at once, no error
+        assert not second.done()
+        assert await gripper.is_moving()
+        await second
+        assert await gripper.is_moving() is False
+        assert await gripper.get_percent_open() == pytest.approx(1.0)
+
+        third = asyncio.ensure_future(gripper.set_percent_open(0.0))
+        await asyncio.sleep(0.05)
+        await gripper.stop()
+        await asyncio.wait_for(third, 0.1)
+        assert await gripper.is_moving() is False
+        assert 0.0 < await gripper.get_percent_open() < 1.0
+
+    asyncio.run(scenario())
+
+
+def test_set_input_command_warns_once_that_it_is_deprecated(manager, caplog):
+    _arm()
+    gripper = _gripper()
+
+    async def scenario():
+        for value in (0.4, 0.0):
+            assert await gripper.do_command({"command": "set_input", "value": value}) == {
+                "accepted": True
+            }
+
+    asyncio.run(scenario())
+    warnings = [r for r in caplog.records if "deprecated" in r.getMessage()]
+    assert len(warnings) == 1
+    assert "SetPercentOpen" in warnings[0].getMessage()
+
+
+@pytest.mark.parametrize("asset", ("lite6_gripper", "suction"))
+def test_binary_grippers_do_not_support_percent_open(manager, asset):
+    _arm("lite6" if asset == "lite6_gripper" else "ur20")
+    gripper = _gripper({"asset": asset})
+
+    async def scenario():
+        assert (await gripper.get_properties()).percent_open_supported is False
+        for call in (gripper.set_percent_open(0.5), gripper.get_percent_open()):
+            with pytest.raises(Exception) as error:
+                await call
+            assert error.value.grpc_code == Status.UNIMPLEMENTED
+
+    asyncio.run(scenario())
+
+
 def test_isaac_gripper_requires_no_progress_before_stall():
     position = [0.0]
 

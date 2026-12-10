@@ -92,6 +92,8 @@ class IsaacGripper(Gripper, EasyResource):
         self._active_grip = False
         # a joint-name gripper: its links' collision meshes, from its Viam frame
         self._stage_frame: Optional[tuple] = None
+        self._move: Optional[asyncio.Future] = None  # the set_percent_open in flight
+        self._warned_set_input = False
 
     @classmethod
     def new(
@@ -290,10 +292,14 @@ class IsaacGripper(Gripper, EasyResource):
         )
 
     async def stop(self, **kwargs) -> None:
+        if self._move is not None:
+            self._move.cancel()
         await asyncio.to_thread(self._h().stop)
         self._active_grip = False
 
     async def is_moving(self) -> bool:
+        if self._move is not None and not self._move.done():
+            return True
         return await asyncio.to_thread(self._h().is_moving)
 
     async def get_kinematics(
@@ -355,6 +361,41 @@ class IsaacGripper(Gripper, EasyResource):
         self._active_grip = value == 1.0
         await self._wait_stopped()
 
+    def _percent_open_supported(self) -> bool:
+        return self.policy_metadata()["gripper_mode"] == "position"
+
+    async def set_percent_open(self, percent_open: float, **kwargs) -> None:
+        if not self._percent_open_supported():
+            return await super().set_percent_open(percent_open, **kwargs)
+        value = float(percent_open)
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+            raise ViamGRPCError(
+                f"gripper {self.name}: percent_open must be in [0, 1], got {value}",
+                Status.INVALID_ARGUMENT,
+            )
+        if self._move is not None:
+            self._move.cancel()  # a new target replaces the one in flight
+        # inputs run 0 = open to 1 = closed; percent_open is the reverse
+        self._move = move = asyncio.ensure_future(self.go_to_inputs([1.0 - value]))
+        try:
+            await move
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not move.cancelled() or (current is not None and current.cancelling()):
+                raise  # this call itself was cancelled, not replaced or stopped
+        finally:
+            if self._move is move:
+                self._move = None
+
+    async def get_percent_open(self, **kwargs) -> float:
+        if not self._percent_open_supported():
+            return await super().get_percent_open(**kwargs)
+        (closure,) = await self.get_current_inputs()
+        return 1.0 - closure
+
+    async def get_properties(self, **kwargs) -> Gripper.Properties:
+        return Gripper.Properties(percent_open_supported=self._percent_open_supported())
+
     async def get_geometries(self, **kwargs) -> list[Geometry]:
         if self._stage_frame is not None:
             pieces = await asyncio.to_thread(
@@ -400,6 +441,11 @@ class IsaacGripper(Gripper, EasyResource):
         if command.get("command") == "policy_metadata":
             return self.policy_metadata()
         if command.get("command") == "set_input":
+            if not self._warned_set_input:
+                self._warned_set_input = True
+                self.logger.warning(
+                    "%s: the set_input DoCommand is deprecated; use SetPercentOpen", self.name
+                )
             raw_value = command.get("value")
             if not isinstance(raw_value, (int, float)):
                 raise ValueError("set_input value must be numeric")
