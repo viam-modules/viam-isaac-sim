@@ -50,7 +50,7 @@ from .wheeled import (
 )
 from .scale import GRAVITY, MockScaleHandle, ScaleHandle, ScaleSpec
 from .prop_attach import PropAttachments
-from .spatial import quat_rotate
+from .spatial import quat_mul, quat_rotate
 from .force_torque import ForceTorqueHandle
 from .world_state import (
     MAX_MESH_BYTES,
@@ -3283,17 +3283,27 @@ class SimManager:
         gripper: str,
         position: Optional[Sequence[float]] = None,
         orientation: Optional[Sequence[float]] = None,
+        frame: str = "world",
     ) -> dict[str, Any]:
         """Weld a prop to the link that carries a gripper, at its current
         pose relative to that link, until detach_prop, the gripper's open, a
-        teleport of the prop, or a world reset. Given a world pose, the prop
-        is first moved there at rest, in the same sim-thread call, so no
-        physics step runs between the move and the weld: a prop placed
-        between open jaws would otherwise fall before it is welded."""
+        teleport of the prop, or a world reset. Given a pose, the prop is
+        first moved there at rest, in the same sim-thread call, so no physics
+        step runs between the move and the weld: a prop placed between open
+        jaws would otherwise fall before it is welded. The pose is in the
+        world's frame, or with frame "end" in the frame of the gripper's
+        arm's end effector, the pose that the arm's GetEndPosition reports.
+        A pose in the end frame is placed from the end's pose at the weld,
+        so it stays right while the arm moves; a caller's world pose of the
+        jaws is already stale by a round trip when the weld happens."""
         self._require_booted()
         prim_name, spec = self._prop_spec(prop)
+        if frame not in ("world", "end"):
+            raise ValueError(f'attach_prop frame must be "world" or "end", not {frame!r}')
         if (position is None) != (orientation is None):
             raise ValueError("attach_prop takes position and orientation_wxyz together")
+        if frame == "end" and position is None:
+            raise ValueError('attach_prop with frame "end" requires position and orientation_wxyz')
         pose = (
             (_vector3(position, "position"), _quaternion(orientation, "orientation_wxyz"))
             if position is not None
@@ -3311,14 +3321,19 @@ class SimManager:
         arm = arm_entry[1]
 
         def apply() -> dict[str, Any]:
-            if pose is not None:
-                self._set_prop_pose(prim_name, *pose)
+            link_pose = arm.get_end_pose()
+            placed = pose
+            if pose is not None and frame == "end":
+                (lx, ly, lz), link_rotation = link_pose
+                dx, dy, dz = quat_rotate(link_rotation, pose[0])
+                placed = ((lx + dx, ly + dy, lz + dz), quat_mul(link_rotation, pose[1]))
+            if placed is not None:
+                self._set_prop_pose(prim_name, *placed)
                 if not self.mock:
                     self._prop_attachments.zero_velocity(prim_name)
-            link_pose = arm.get_end_pose()
             link_path = "" if self.mock else str(arm._ee.prim_path)
             return self._prop_attachments.attach(
-                prim_name, gripper, link_pose, link_path, prop_pose=pose
+                prim_name, gripper, link_pose, link_path, prop_pose=placed
             ).as_dict()
 
         return self.run(apply)

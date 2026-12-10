@@ -149,6 +149,57 @@ def test_attach_refuses_a_partial_pose(manager, gripper, pose):
     assert manager.get_prop_pose("box")["position"] == pytest.approx([0.3, 0.0, 0.2])
 
 
+def test_attach_with_a_pose_in_the_end_frame_places_the_prop_on_the_end_at_the_weld(
+    manager, gripper
+):
+    # the arm moves on between the caller's read and the weld; a pose in
+    # the end frame stays right because the module reads the end itself
+    turned = quat_from_euler_deg(0.0, 0.0, 90.0)
+    ends = iter(
+        [((0.3, 0.0, 0.3), turned), ((0.3, 0.0, 0.35), turned), ((0.3, 0.0, 0.4), turned)]
+    )
+    manager._handles["pick-arm"][1].get_end_pose = lambda: next(ends)
+    half_turn = list(quat_from_euler_deg(180.0, 0.0, 0.0))
+
+    result = asyncio.run(
+        IsaacWorld("sim-world").do_command(
+            {
+                "command": "attach_prop",
+                "prop": "box",
+                "gripper": "pick-gripper",
+                "frame": "end",
+                "position": [0.01, 0.0, 0.15],
+                "orientation_wxyz": half_turn,
+            }
+        )
+    )
+
+    assert result["offset"]["position"] == pytest.approx([0.01, 0.0, 0.15])
+    assert result["offset"]["orientation_wxyz"] == pytest.approx(half_turn)
+    # the end's x points along the world's y
+    assert manager.get_prop_pose("box")["position"] == pytest.approx([0.3, 0.01, 0.45])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"frame": "end"},
+        {"frame": "gripper", "position": [0.0, 0.0, 0.1], "orientation_wxyz": [1, 0, 0, 0]},
+    ],
+)
+def test_attach_refuses_an_end_frame_without_a_pose_and_an_unknown_frame(
+    manager, gripper, extra
+):
+    with pytest.raises(ValueError):
+        asyncio.run(
+            IsaacWorld("sim-world").do_command(
+                {"command": "attach_prop", "prop": "box", "gripper": "pick-gripper", **extra}
+            )
+        )
+
+    assert manager.status()["attached_props"] == {}
+
+
 def test_attach_refuses_unknown_and_fixed_props_and_unknown_grippers(manager, gripper):
     with pytest.raises(ValueError, match="unknown prop"):
         manager.attach_prop("nothing", "pick-gripper")

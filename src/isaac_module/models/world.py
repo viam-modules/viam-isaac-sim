@@ -115,7 +115,8 @@ DoCommand:
   {"command": "set_prop_pose", "prop": "pick_block", "position": [x, y, z],
    "orientation_wxyz": [w, x, y, z]} |
   {"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper",
-   "position": [x, y, z], "orientation_wxyz": [w, x, y, z]} (pose optional) |
+   "position": [x, y, z], "orientation_wxyz": [w, x, y, z],
+   "frame": "world" | "end"} (pose optional; "end" is the arm's end effector) |
   {"command": "detach_prop", "prop": "pick_block"} |
   {"command": "start_episode", "output_dir": "runs/demo/episodes",
    "cosmos_output_dir": "runs/demo/cosmos", "episode_id": "000042",
@@ -450,6 +451,7 @@ class IsaacWorld(Generic, EasyResource):
                 gripper,
                 command.get("position"),
                 command.get("orientation_wxyz"),
+                str(command.get("frame") or "world"),
             )
         if cmd == "detach_prop":
             prop = str(command.get("prop", ""))
