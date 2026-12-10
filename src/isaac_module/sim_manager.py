@@ -1697,6 +1697,13 @@ class SimManager:
         # close() to forget them by; a removed one lingers until collected.
         self._attached[model.name] = (weakref.ref(model), config, dependencies)
 
+    def detached(self, model: Any) -> None:
+        """viam-server removed this component: a rebuild must not re-attach
+        it. (Most models have no close() to say so themselves.)"""
+        entry = self._attached.get(model.name)
+        if entry is not None and entry[0]() is model:
+            del self._attached[model.name]
+
     def _rebuild_world(self, old: SimConfig, new: SimConfig) -> None:
         """Build a new stage in the running kit (no ~40 s kit restart), then
         re-attach every component in the order it first attached, so an arm
@@ -1992,6 +1999,12 @@ class SimManager:
             tasks_start = time.perf_counter()
             self._drain_tasks()
             tasks_s = time.perf_counter() - tasks_start
+            if self._rebuild_failed and not self.mock:
+                # the old World is cleared and no new one was built: nothing
+                # to step until a rebuild succeeds, but keep draining tasks
+                time.sleep(0.01)
+                last = time.monotonic()
+                continue
             now = time.monotonic()
             dt = now - last
             last = now

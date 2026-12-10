@@ -219,3 +219,29 @@ def test_a_usd_stage_that_does_not_open_fails_the_build():
     stub = SimpleNamespace(_isaac=SimpleNamespace(open_stage=lambda path: False))
     with pytest.raises(RuntimeError, match="could not open usd_stage '/missing.usda'"):
         SimManager._build_stage(stub, SimConfig(usd_stage="/missing.usda"))
+
+
+def test_a_component_viam_server_removed_is_not_reattached(sim):
+    from types import SimpleNamespace
+
+    from isaac_module import sdk_patches
+    from viam.module.module import Module
+
+    sdk_patches.apply()
+    calls = []
+    kept = _Thruster(sim, "kept", calls)
+    kept.reconfigure({"prop": "peg"}, {})
+    removed = _Thruster(sim, "removed", calls)
+    removed.reconfigure({"prop": "peg"}, {})
+
+    async def remove(name):
+        pass
+
+    server = SimpleNamespace(get_resource=lambda api, name: removed, remove_resource=remove)
+    request = SimpleNamespace(name="rdk:component:generic/removed")
+    asyncio.run(Module.remove_resource(SimpleNamespace(server=server), request))
+    calls.clear()
+
+    sim.ensure_booted(ROOM)
+
+    assert calls == ["kept"]
