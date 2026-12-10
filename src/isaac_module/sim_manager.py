@@ -885,8 +885,8 @@ def _validate_initial_joint_state(
 ) -> list[Any]:
     """Check an initial pose against the stage without writing anything: one
     value per joint, every joint present under the prim, every joint revolute
-    (degrees) or prismatic (mm, Viam's unit). Returns the joint prims in
-    joint_names order."""
+    (degrees) or prismatic (mm, Viam's unit), and every value within the
+    joint's limits. Returns the joint prims in joint_names order."""
     from pxr import Usd, UsdPhysics
 
     if len(positions_deg) != len(joint_names):
@@ -900,7 +900,7 @@ def _validate_initial_joint_state(
         if prim.IsA(UsdPhysics.Joint)
     }
     found = []
-    for name in joint_names:
+    for name, value in zip(joint_names, positions_deg):
         joint = joints.get(name)
         if joint is None:
             raise ValueError(
@@ -912,14 +912,43 @@ def _validate_initial_joint_state(
                 f"initial_joint_positions_deg: joint {name!r} is neither revolute "
                 "nor prismatic"
             )
+        _check_initial_value_in_limits(joint, name, float(value))
         found.append(joint)
     return found
+
+
+def _check_initial_value_in_limits(joint: Any, name: str, value: float) -> None:
+    """Raise if value (degrees, or mm for a prismatic joint) lies outside the
+    joint's USD limits. A joint with no finite limits, or with lower >= upper
+    (which USD reads as unlimited), accepts any value."""
+    from pxr import UsdPhysics
+
+    slide = joint.IsA(UsdPhysics.PrismaticJoint)
+    schema = UsdPhysics.PrismaticJoint(joint) if slide else UsdPhysics.RevoluteJoint(joint)
+    lower = schema.GetLowerLimitAttr().Get()
+    upper = schema.GetUpperLimitAttr().Get()
+    if lower is None or upper is None:
+        return
+    lower, upper = float(lower), float(upper)
+    if not (math.isfinite(lower) and math.isfinite(upper)) or lower >= upper:
+        return
+    scale = _stage_meters_per_unit(joint) * 1000.0 if slide else 1.0  # to mm / degrees
+    low, high = lower * scale, upper * scale
+    margin = 1e-6 * max(1.0, abs(low), abs(high))
+    if not (low - margin <= value <= high + margin):
+        unit = "mm" if slide else "deg"
+        raise ValueError(
+            f"initial_joint_positions_deg: joint {name!r} value {value:g} {unit} "
+            f"is outside its limits [{low:g}, {high:g}] {unit} "
+            "(prismatic joints take mm, revolute joints degrees)"
+        )
 
 
 def _author_initial_joint_state(
     asset_prim: Any, joint_names: Sequence[str], positions_deg: Sequence[float]
 ) -> None:
-    """Write each joint's start position and drive target (degrees) to USD.
+    """Write each joint's start position and drive target to USD (degrees for
+    a revolute joint, stage units for a prismatic one, from Viam's mm).
     PhysX starts the arm there, and Isaac derives the post-reset joint state
     from the drive targets, so world.reset() returns here too. Validates
     everything first, so a bad pose writes nothing."""
@@ -929,7 +958,8 @@ def _author_initial_joint_state(
     for joint, value in zip(joints, positions_deg):
         if joint.IsA(UsdPhysics.PrismaticJoint):
             # Viam mm -> stage units (USD linear drives and joint state use them)
-            kind, native = "linear", _mm_to_stage_units(joint, float(value))
+            kind = "linear"
+            native = float(value) / 1000.0 / _stage_meters_per_unit(joint)
         else:
             kind, native = "angular", float(value)  # USD angular units are degrees
         UsdPhysics.DriveAPI.Apply(joint, kind).CreateTargetPositionAttr(native)
@@ -938,20 +968,21 @@ def _author_initial_joint_state(
         state.CreateVelocityAttr(0.0)
 
 
-def _mm_to_stage_units(joint: Any, mm: float) -> float:
+def _stage_meters_per_unit(prim: Any) -> float:
     from pxr import UsdGeom
 
-    stage = joint.GetStage() if hasattr(joint, "GetStage") else None
-    meters_per_unit = UsdGeom.GetStageMetersPerUnit(stage) if stage is not None else 1.0
-    return mm / 1000.0 / (meters_per_unit or 1.0)
+    return float(UsdGeom.GetStageMetersPerUnit(prim.GetStage()) or 1.0)
 
 
-def _initial_native(values: Sequence[float], prismatic: Sequence[bool]) -> list[float]:
+def _initial_native(
+    values: Sequence[float], prismatic: Sequence[bool], meters_per_unit: float = 1.0
+) -> list[float]:
     """initial_joint_positions_deg in Viam units (deg, or mm for a prismatic
-    joint) as the articulation's native units (rad, or m)."""
+    joint) as the articulation's native units (rad, or stage units for a
+    prismatic joint, matching what _author_initial_joint_state writes)."""
     flags = list(prismatic) + [False] * (len(values) - len(prismatic))
     return [
-        float(v) / 1000.0 if slide else math.radians(float(v))
+        float(v) / 1000.0 / meters_per_unit if slide else math.radians(float(v))
         for v, slide in zip(values, flags)
     ]
 
@@ -3495,7 +3526,14 @@ class SimManager:
         )
         art = handle._art
         indices = list(handle._joint_indices)
-        radians = np.asarray(_initial_native(degrees, handle.prismatic), dtype=float)
+        native = np.asarray(
+            _initial_native(
+                degrees,
+                handle.prismatic,
+                _stage_meters_per_unit(self._isaac.get_prim_at_path(prim_path)),
+            ),
+            dtype=float,
+        )
         zeros = np.zeros(len(indices), dtype=float)
         default = art.get_joints_default_state()
         if default is not None and default.positions is not None:
@@ -3508,18 +3546,18 @@ class SimManager:
         else:
             default_positions = np.array(art.get_joint_positions(), dtype=float)
             default_velocities = np.zeros_like(default_positions)
-        default_positions[indices] = radians
+        default_positions[indices] = native
         default_velocities[indices] = 0.0
         art.set_joints_default_state(
             positions=default_positions, velocities=default_velocities
         )
         if not live:
             return
-        art.set_joint_positions(radians, joint_indices=indices)
+        art.set_joint_positions(native, joint_indices=indices)
         art.set_joint_velocities(zeros, joint_indices=indices)
         art.apply_action(
             self._isaac.ArticulationAction(
-                joint_positions=radians, joint_indices=indices
+                joint_positions=native, joint_indices=indices
             )
         )
 
@@ -3584,7 +3622,9 @@ class SimManager:
             handle.prismatic = tuple(joint in sliding for joint in handle.joint_names())
             if initial_deg is not None and any(handle.prismatic):
                 # the handle was seeded in radians before the joint kinds were known
-                handle._target = _initial_native(initial_deg, handle.prismatic)
+                handle._target = _initial_native(
+                    initial_deg, handle.prismatic, _stage_meters_per_unit(root)
+                )
                 handle._commanded = list(handle._target)
         # (stand-in roots in some unit tests have no prim API)
         if link_base and not meta and handle.joint_names() and hasattr(root, "GetChildren"):
@@ -5425,6 +5465,9 @@ class MockArmHandle(ArmHandle):
             raise ValueError(
                 f"initial_joint_positions_deg needs {dof} values, got {len(initial_deg)}"
             )
+        # The mock has no joint kinds, so every joint (a rail's too) is a
+        # revolute joint here: a rail value reads back unchanged through the
+        # degree scale, but the mm conversion is not exercised in mock mode.
         self._start = (
             [math.radians(float(v)) for v in initial_deg]
             if initial_deg is not None

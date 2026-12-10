@@ -285,6 +285,7 @@ class _LiveArt(_Art):
 
 def _stub_usd(monkeypatch):
     authored = []
+    monkeypatch.setattr(sim_manager, "_stage_meters_per_unit", lambda prim: 1.0)
     monkeypatch.setattr(
         sim_manager, "_validate_initial_joint_state", lambda prim, names, degrees: []
     )

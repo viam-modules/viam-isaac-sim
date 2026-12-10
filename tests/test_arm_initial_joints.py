@@ -22,8 +22,18 @@ from isaac_module.sim_manager import (
 HOME_DEG = [102.1, -158.65, -98.84, 77.35, 78.32, 90.47]
 
 
+STAGE = SimpleNamespace(meters_per_unit=1.0)
+
+
 class _Joint:
-    pass
+    def __init__(self, prim=None):
+        self.prim = prim
+
+    def GetLowerLimitAttr(self):
+        return SimpleNamespace(Get=lambda: self.prim.limits[0])
+
+    def GetUpperLimitAttr(self):
+        return SimpleNamespace(Get=lambda: self.prim.limits[1])
 
 
 class _RevoluteJoint(_Joint):
@@ -35,10 +45,14 @@ class _PrismaticJoint(_Joint):
 
 
 class _Prim:
-    def __init__(self, path, kind=None, children=()):
+    def __init__(self, path, kind=None, children=(), limits=(None, None)):
         self.path = path
         self.kind = kind
         self.children = list(children)
+        self.limits = limits  # USD units: degrees, or stage units for a slide
+
+    def GetStage(self):
+        return STAGE
 
     def GetName(self):
         return self.path.rsplit("/", 1)[-1]
@@ -54,6 +68,7 @@ class _Prim:
 def authored(monkeypatch):
     """Fake pxr recording what each joint's drive and joint state receive."""
     values = {}
+    monkeypatch.setattr(STAGE, "meters_per_unit", 1.0)
 
     def _recorder(prim, prefix):
         def create(attr):
@@ -87,7 +102,7 @@ def authored(monkeypatch):
                     Apply=lambda prim, axis: _recorder(prim, f"drive:{axis}")
                 ),
             ),
-            UsdGeom=SimpleNamespace(GetStageMetersPerUnit=lambda stage: 1.0),
+            UsdGeom=SimpleNamespace(GetStageMetersPerUnit=lambda stage: stage.meters_per_unit),
             PhysxSchema=SimpleNamespace(
                 JointStateAPI=SimpleNamespace(
                     Apply=lambda prim, axis: _recorder(prim, f"state:{axis}")
@@ -152,6 +167,65 @@ def test_initial_native_units():
         [math.pi / 2, 0.5]
     )
     assert sim_manager._initial_native([180.0], []) == pytest.approx([math.pi])
+
+
+def test_initial_native_divides_a_prismatic_value_by_the_stage_unit():
+    # a centimeter stage: 1300 mm is 130 stage units, as the USD authoring writes
+    assert sim_manager._initial_native(
+        [1300.0, 90.0], [True, False], meters_per_unit=0.01
+    ) == pytest.approx([130.0, math.pi / 2])
+
+
+def test_authoring_and_native_values_agree_on_a_non_meter_stage(authored):
+    STAGE.meters_per_unit = 0.01
+    root = _Prim("/World/rail", children=[_Prim("/World/rail/rail_joint", _PrismaticJoint)])
+    _author_initial_joint_state(root, ["rail_joint"], [1300.0])
+    native = sim_manager._initial_native([1300.0], [True], sim_manager._stage_meters_per_unit(root))
+    assert authored[("rail_joint", "state:linear.position")] == pytest.approx(130.0)
+    assert authored[("rail_joint", "drive:linear.target")] == pytest.approx(native[0])
+
+
+def _rail(limits, kind=None):
+    return _Prim(
+        "/World/rail",
+        children=[_Prim("/World/rail/rail_joint", kind or _PrismaticJoint, limits=limits)],
+    )
+
+
+def test_prismatic_value_outside_the_limits_is_rejected_with_nothing_written(authored):
+    root = _rail((0.0, 2.0))  # meters
+    _author_initial_joint_state(root, ["rail_joint"], [2000.0])  # the limit itself
+    authored.clear()
+    with pytest.raises(ValueError, match=r"rail_joint.*13000 mm.*limits \[0, 2000\] mm"):
+        _author_initial_joint_state(root, ["rail_joint"], [13000.0])
+    with pytest.raises(ValueError, match="rail_joint"):
+        _author_initial_joint_state(root, ["rail_joint"], [-1.0])
+    assert authored == {}
+
+
+def test_prismatic_limits_are_read_in_stage_units(authored):
+    STAGE.meters_per_unit = 0.01
+    root = _rail((0.0, 200.0))  # 2 m in centimeters
+    _author_initial_joint_state(root, ["rail_joint"], [1999.0])
+    with pytest.raises(ValueError, match=r"limits \[0, 2000\] mm"):
+        _author_initial_joint_state(root, ["rail_joint"], [2100.0])
+
+
+def test_revolute_value_outside_the_limits_is_rejected(authored):
+    root = _rail((-90.0, 90.0), _RevoluteJoint)
+    _author_initial_joint_state(root, ["rail_joint"], [90.0])
+    with pytest.raises(ValueError, match=r"rail_joint.*120 deg.*limits \[-90, 90\] deg"):
+        _author_initial_joint_state(root, ["rail_joint"], [120.0])
+    assert authored[("rail_joint", "drive:angular.target")] == 90.0
+
+
+@pytest.mark.parametrize(
+    "limits",
+    [(None, None), (float("-inf"), float("inf")), (0.0, 0.0), (5.0, -5.0)],
+)
+def test_unset_infinite_or_unlimited_limits_accept_any_value(authored, limits):
+    _author_initial_joint_state(_rail(limits), ["rail_joint"], [13000.0])
+    assert authored[("rail_joint", "state:linear.position")] == pytest.approx(13.0)
 
 
 def test_validation_alone_writes_nothing_and_returns_joints_in_order(authored):
@@ -274,8 +348,14 @@ def _rail_root():
     return SimpleNamespace(GetStage=lambda: None)
 
 
-def test_arm_handle_reseeds_the_target_in_native_units_for_a_prismatic_joint(monkeypatch):
+@pytest.mark.parametrize(
+    "meters_per_unit, rail_native", [(1.0, 1.3), (0.01, 130.0)]
+)
+def test_arm_handle_reseeds_the_target_in_native_units_for_a_prismatic_joint(
+    monkeypatch, meters_per_unit, rail_native
+):
     monkeypatch.setattr(sim_manager, "_prismatic_joint_names", lambda root: {"rail_joint"})
+    monkeypatch.setattr(sim_manager, "_stage_meters_per_unit", lambda prim: meters_per_unit)
     manager = object.__new__(SimManager)
     manager._isaac = SimpleNamespace(
         get_prim_at_path=lambda path: _rail_root(),
@@ -291,8 +371,8 @@ def test_arm_handle_reseeds_the_target_in_native_units_for_a_prismatic_joint(mon
     )
     assert handle.prismatic == (True, False)
     # the rail starts at 1.3 m, not 1300 "radians"; the shoulder in radians
-    assert handle._target == pytest.approx([1.3, math.pi / 2])
-    assert handle._commanded == pytest.approx([1.3, math.pi / 2])
+    assert handle._target == pytest.approx([rail_native, math.pi / 2])
+    assert handle._commanded == pytest.approx([rail_native, math.pi / 2])
 
 
 def test_arm_handle_without_a_prismatic_joint_keeps_the_radian_seed(monkeypatch):
@@ -310,7 +390,7 @@ def test_arm_handle_without_a_prismatic_joint_keeps_the_radian_seed(monkeypatch)
     assert handle._target == pytest.approx([math.pi / 2, math.pi])
 
 
-def test_shared_initial_pose_converts_a_prismatic_joint_to_meters(monkeypatch):
+def test_shared_initial_pose_converts_a_prismatic_joint_to_stage_units(monkeypatch):
     import numpy as np
 
     authored = []
@@ -332,10 +412,12 @@ def test_shared_initial_pose_converts_a_prismatic_joint_to_meters(monkeypatch):
         ArticulationAction=lambda joint_positions, joint_indices: list(joint_positions),
     )
     handle = SimpleNamespace(_art=art, _joint_indices=[0, 2], prismatic=(True, False))
+    monkeypatch.setattr(sim_manager, "_stage_meters_per_unit", lambda prim: 0.01)
     manager._apply_shared_initial_pose(
         handle, "/World/arm", (["rail_joint", "shoulder"], [500.0, 90.0]), live=True
     )
     assert authored == [[500.0, 90.0]]  # authoring keeps Viam units
-    assert written["live"] == pytest.approx([0.5, math.pi / 2])
-    assert list(written["default"]) == pytest.approx([0.5, 0.0, math.pi / 2])
-    assert written["action"] == pytest.approx([0.5, math.pi / 2])
+    # a centimeter stage: 500 mm is 50 stage units
+    assert written["live"] == pytest.approx([50.0, math.pi / 2])
+    assert list(written["default"]) == pytest.approx([50.0, 0.0, math.pi / 2])
+    assert written["action"] == pytest.approx([50.0, math.pi / 2])
