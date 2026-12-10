@@ -507,6 +507,37 @@ def test_the_base_rebuilds_physics_after_making_the_wheels_force_drives():
     assert seen == ["force"]
 
 
+def test_swerve_setup_reset_skipped_when_nested_is_warned(caplog):
+    pytest.importorskip("pxr")
+    import numpy as np
+
+    from isaac_module.sim_manager import SimManager
+
+    stage = _mabel_fl_stage()
+    controller = SimpleNamespace(
+        get_gains=lambda: (np.zeros(2), np.zeros(2)), set_gains=lambda kps, kds: None
+    )
+    manager = object.__new__(SimManager)
+    manager._in_reset = True  # a hook is spawning this base mid-reset
+    manager._arm_articulations = {
+        "/r": SimpleNamespace(dof_names=["fl_steer", "fl_drive"], get_articulation_controller=lambda: controller)
+    }
+    manager._isaac = SimpleNamespace(
+        get_prim_at_path=stage.GetPrimAtPath, SingleXFormPrim=lambda path: path
+    )
+    manager._require_prim = lambda path: None
+    manager.world = SimpleNamespace(add_physics_callback=lambda name, fn: None)
+    attrs = {
+        "prim_path": "/r",
+        "swerve_modules": [{"steer_joint": "fl_steer", "drive_joint": "fl_drive"}] * 2,
+        "wheel_radius_m": 0.038,
+        "forward_axis": "-x",
+    }
+    with caplog.at_level("WARNING"):
+        manager._create_swerve_base_isaac("base", attrs)
+    assert "swerve drive setup: the world reset it needs was skipped" in caplog.text
+
+
 def test_the_brake_sees_through_wheel_angles_wrapping_at_pi():
     # PhysX reports a continuous joint's position in (-pi, pi]
     import numpy as np
