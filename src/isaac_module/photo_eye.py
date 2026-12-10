@@ -193,9 +193,13 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
         if self._closed:  # a stale subscription Isaac re-added on play
             return
         if self._resetting:
-            # world.reset() steps physics with bodies at their default poses; a
-            # sample there would read as a blocked/clear edge
-            return
+            if getattr(self._sim, "_in_reset", False):
+                # world.reset() steps physics with bodies at their default poses; a
+                # sample there would read as a blocked/clear edge
+                return
+            # the reset is over but on_world_reset never ran (world.reset() raised
+            # and the after hooks are skipped): do not stay silenced forever
+            self._resetting = False
         try:
             hit = self._make_cast()((1.0, 0.0, 0.0))
         except Exception as e:
