@@ -3277,12 +3277,28 @@ class SimManager:
     # props attached to a gripper (see prop_attach.py)
     # ------------------------------------------------------------------
 
-    def attach_prop(self, prop: str, gripper: str) -> dict[str, Any]:
+    def attach_prop(
+        self,
+        prop: str,
+        gripper: str,
+        position: Optional[Sequence[float]] = None,
+        orientation: Optional[Sequence[float]] = None,
+    ) -> dict[str, Any]:
         """Weld a prop to the link that carries a gripper, at its current
         pose relative to that link, until detach_prop, the gripper's open, a
-        teleport of the prop, or a world reset."""
+        teleport of the prop, or a world reset. Given a world pose, the prop
+        is first moved there at rest, in the same sim-thread call, so no
+        physics step runs between the move and the weld: a prop placed
+        between open jaws would otherwise fall before it is welded."""
         self._require_booted()
         prim_name, spec = self._prop_spec(prop)
+        if (position is None) != (orientation is None):
+            raise ValueError("attach_prop takes position and orientation_wxyz together")
+        pose = (
+            (_vector3(position, "position"), _quaternion(orientation, "orientation_wxyz"))
+            if position is not None
+            else None
+        )
         if spec.get("fixed"):
             raise ValueError(f"prop {prop!r} is fixed and cannot be attached")
         entry = self._handles.get(gripper)
@@ -3295,10 +3311,14 @@ class SimManager:
         arm = arm_entry[1]
 
         def apply() -> dict[str, Any]:
+            if pose is not None:
+                self._set_prop_pose(prim_name, *pose)
+                if not self.mock:
+                    self._prop_attachments.zero_velocity(prim_name)
             link_pose = arm.get_end_pose()
             link_path = "" if self.mock else str(arm._ee.prim_path)
             return self._prop_attachments.attach(
-                prim_name, gripper, link_pose, link_path
+                prim_name, gripper, link_pose, link_path, prop_pose=pose
             ).as_dict()
 
         return self.run(apply)

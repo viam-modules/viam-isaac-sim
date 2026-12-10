@@ -249,7 +249,14 @@ physics step:
 | `DoCommand` | Returns |
 |---|---|
 | `{"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper"}` | `{"prop", "gripper", "link", "offset": {"position", "orientation_wxyz"}}`: the link's prim path and the prop's pose in the link's frame, in meters. |
+| `{"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper", "position": [x, y, z], "orientation_wxyz": [w, x, y, z]}` | The same. The module first moves the prop to this world pose, in meters, at rest, as `set_prop_pose` does, and welds it there. |
 | `{"command": "detach_prop", "prop": "pick_block"}` | `{"prop", "detached", "gripper", "pose": {"position", "orientation_wxyz"}}`. `detached` is false when the prop was not attached. |
+
+The move and the weld with a pose run in one call on the sim thread, so no
+physics step runs between them. A prop moved between open jaws by
+`set_prop_pose` falls during the steps before a separate `attach_prop`, and the
+weld then holds it below the jaws. `position` and `orientation_wxyz` are given
+together or not at all.
 
 The prop stays attached until `detach_prop`, the gripper's `open`, a
 `set_prop_pose` or `park_props` of the prop, or a world reset. Each of these

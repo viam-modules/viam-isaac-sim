@@ -10,6 +10,7 @@ from viam.utils import dict_to_struct
 
 from isaac_module.models.arm import IsaacArm
 from isaac_module.models.gripper import IsaacGripper
+from isaac_module.models.world import IsaacWorld
 from isaac_module.prop_attach import PropAttachments
 from isaac_module.sim_manager import SimManager
 from isaac_module.spatial import quat_from_euler_deg
@@ -99,6 +100,53 @@ def test_attaching_again_moves_the_attachment(manager, gripper):
     result = manager.attach_prop("box", "pick-gripper")
 
     assert result["offset"]["position"] == pytest.approx([0.0, 0.1, -0.05])
+
+
+def test_attach_with_a_pose_places_the_prop_and_welds_it_in_one_sim_step(manager, gripper):
+    # the prop is placed and welded in one sim-thread call, so no physics
+    # step can drop it out of the open jaws between the two
+    calls = []
+    manager.run = lambda fn, timeout=30.0: calls.append(fn) or fn()
+    yawed = list(quat_from_euler_deg(0.0, 0.0, 90.0))
+
+    result = asyncio.run(
+        IsaacWorld("sim-world").do_command(
+            {
+                "command": "attach_prop",
+                "prop": "box",
+                "gripper": "pick-gripper",
+                "position": [0.3, 0.0, 0.28],
+                "orientation_wxyz": yawed,
+            }
+        )
+    )
+
+    assert len(calls) == 1
+    # the mock arm's end effector is at (0.3, 0, 0.3) with identity rotation
+    assert result["offset"]["position"] == pytest.approx([0.0, 0.0, -0.02])
+    assert result["offset"]["orientation_wxyz"] == pytest.approx(yawed)
+    assert manager.status()["attached_props"] == {"box": "pick-gripper"}
+    assert manager.get_prop_pose("box")["position"] == pytest.approx([0.3, 0.0, 0.28])
+
+
+@pytest.mark.parametrize(
+    "pose",
+    [
+        {"position": [0.3, 0.0, 0.28]},
+        {"orientation_wxyz": [1.0, 0.0, 0.0, 0.0]},
+        {"position": [0.3, 0.0], "orientation_wxyz": [1.0, 0.0, 0.0, 0.0]},
+    ],
+)
+def test_attach_refuses_a_partial_pose(manager, gripper, pose):
+    with pytest.raises(ValueError):
+        asyncio.run(
+            IsaacWorld("sim-world").do_command(
+                {"command": "attach_prop", "prop": "box", "gripper": "pick-gripper", **pose}
+            )
+        )
+
+    assert manager.status()["attached_props"] == {}
+    assert manager.get_prop_pose("box")["position"] == pytest.approx([0.3, 0.0, 0.2])
 
 
 def test_attach_refuses_unknown_and_fixed_props_and_unknown_grippers(manager, gripper):
@@ -216,6 +264,74 @@ def test_isaac_attach_welds_the_body_at_its_pose_in_the_link_frame(monkeypatch):
         (math.sqrt(0.5), 0.0, 0.0, -math.sqrt(0.5))
     )
     assert joint.values["ExcludeFromArticulationAttr"] is True
+
+
+def test_isaac_attach_welds_at_a_given_pose_rather_than_reading_it_back(monkeypatch):
+    # PhysX may not report a teleport until the next step: the weld uses the
+    # pose the caller just set, not a stale read
+    joints = _fake_pxr(monkeypatch)
+    attachments = _isaac_attachments(
+        _Stage(), _Cube(), ((0.3, 0.0, 0.1), (1.0, 0.0, 0.0, 0.0))
+    )
+
+    attachment = attachments.attach(
+        "box",
+        "pick-gripper",
+        ((0.3, 0.0, 0.3), (1.0, 0.0, 0.0, 0.0)),
+        "/World/arm/wrist_3_link",
+        prop_pose=((0.3, 0.0, 0.28), (1.0, 0.0, 0.0, 0.0)),
+    )
+
+    joint = joints["/World/arm/wrist_3_link/attach_box"]
+    assert joint.values["LocalPos0Attr"] == pytest.approx((0.0, 0.0, -0.02))
+    assert attachment.offset_position == pytest.approx((0.0, 0.0, -0.02))
+
+
+def test_isaac_attach_welds_a_body_below_the_props_root_at_a_given_pose(monkeypatch):
+    joints = _fake_pxr(monkeypatch)
+    stage = _Stage()
+
+    def prim(path, rigid):
+        return SimpleNamespace(
+            IsValid=lambda: True,
+            IsPseudoRoot=lambda: False,
+            HasAPI=lambda api: rigid,
+            GetPath=lambda: path,
+            GetStage=lambda: stage,
+        )
+
+    root, body = prim("/World/box", False), prim("/World/box/body", True)
+    prims = {"/World/arm/link": prim("/World/arm/link", True), "/World/box": root,
+             "/World/box/body": body}
+    sys.modules["pxr"].Usd.PrimRange = lambda start: [root, body]
+    # the stage still has the prop where it was; its body sits 1 cm above its root
+    stale = {"/World/box": ((0.3, 0.0, 0.1), (1.0, 0.0, 0.0, 0.0)),
+             "/World/box/body": ((0.3, 0.0, 0.11), (1.0, 0.0, 0.0, 0.0))}
+    sim = SimpleNamespace(
+        mock=False,
+        _isaac=SimpleNamespace(
+            get_prim_at_path=prims.get,
+            SingleXFormPrim=lambda path, **kwargs: SimpleNamespace(
+                get_world_pose=lambda: stale[path]
+            ),
+        ),
+        world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: _Cube())),
+    )
+    attachments = PropAttachments(sim, lambda prop: stale["/World/box"])
+    turned = quat_from_euler_deg(0.0, 0.0, 90.0)
+
+    attachments.attach(
+        "box",
+        "pick-gripper",
+        ((0.3, 0.0, 0.3), (1.0, 0.0, 0.0, 0.0)),
+        "/World/arm/link",
+        prop_pose=((0.3, 0.0, 0.28), turned),
+    )
+
+    joint = joints["/World/arm/link/attach_box"]
+    assert joint.values["Body1Rel"] == ["/World/box/body"]
+    assert joint.values["LocalPos0Attr"] == pytest.approx((0.0, 0.0, -0.01))
+    assert joint.values["LocalRot0Attr"] == pytest.approx(turned)
 
 
 def test_isaac_detach_removes_the_joint_and_stops_the_prop(monkeypatch):
