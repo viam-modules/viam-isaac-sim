@@ -519,3 +519,80 @@ def test_world_mounted_sensor_reports_hits_under_world():
     )
     h._compute_links = lambda: own_link_paths("/World", None, lambda r: [], [], None)
     assert h.readings() == {"distance": 0.7}
+
+
+# ---- review fixes ----
+
+
+def test_ray_count_is_capped():
+    assert spec(rings=100, rays_per_ring=100)  # 10000: allowed
+    with pytest.raises(ValueError, match="at most 10000"):
+        spec(rings=100, rays_per_ring=101)
+    with pytest.raises(ValueError, match="at most 10000"):
+        IsaacRangeSensor.validate_config(config(rings=10000, rays_per_ring=10000))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"local_position": "123"},
+        {"local_position": [True, False, True]},
+        {"local_orientation_rpy_deg": "090"},
+        {"local_orientation_wxyz": "1000"},
+        {"local_position": {"x": 1, "y": 2, "z": 3}},
+    ],
+)
+def test_vectors_reject_strings_bools_and_mappings(bad):
+    with pytest.raises(ValueError):
+        spec(**bad)
+
+
+@pytest.mark.parametrize("bad", ["090", [True, False, True], ["0", "0", "0"], 5])
+def test_parent_prim_rpy_rejects_strings_and_bools(bad):
+    with pytest.raises(ValueError, match="parent_prim_rpy_deg"):
+        IsaacRangeSensor.validate_config(frame_config(parent_prim_rpy_deg=bad))
+
+
+def test_reset_world_bumps_reset_epoch():
+    mgr = SimManager()
+    mgr.world = SimpleNamespace(reset=lambda: None)
+    before = mgr._reset_epoch
+    mgr._reset_world()
+    assert mgr._reset_epoch == before + 1
+
+
+def test_base_mount_prim_through_create_base(manager):
+    manager.create_base("rover", {"asset": "jetbot"})
+    assert manager.base_mount_prim("rover").endswith("/rover/chassis")
+    manager.create_base("tank", {"prim_path": "/World/tank", "chassis_link": "body"})
+    assert manager.base_mount_prim("tank") == "/World/tank/body"
+    manager.create_base("bare", {"prim_path": "/World/bare"})
+    with pytest.raises(ValueError, match="chassis_link"):
+        manager.base_mount_prim("bare")
+
+
+def test_compute_links_on_an_in_memory_stage():
+    pytest.importorskip("pxr")
+    from pxr import Usd, UsdGeom, UsdPhysics
+    stage = Usd.Stage.CreateInMemory()
+    for path in ("/World", "/World/bot", "/World/bot/chassis", "/World/bot/wheel_l",
+                 "/World/bot/wheel_r", "/World/wall", "/World/other"):
+        UsdGeom.Xform.Define(stage, path)
+    UsdPhysics.ArticulationRootAPI.Apply(stage.GetPrimAtPath("/World/bot/chassis"))
+    for path in ("/World/bot/chassis", "/World/bot/wheel_l", "/World/bot/wheel_r",
+                 "/World/wall", "/World/other"):
+        UsdPhysics.RigidBodyAPI.Apply(stage.GetPrimAtPath(path))
+    for name, wheel in (("jl", "/World/bot/wheel_l"), ("jr", "/World/bot/wheel_r")):
+        joint = UsdPhysics.RevoluteJoint.Define(stage, f"/World/bot/{name}")
+        joint.GetBody0Rel().SetTargets(["/World/bot/chassis"])
+        joint.GetBody1Rel().SetTargets([wheel])
+    far = UsdPhysics.FixedJoint.Define(stage, "/World/fix")  # between two other bodies
+    far.GetBody0Rel().SetTargets(["/World/wall"])
+    far.GetBody1Rel().SetTargets(["/World/other"])
+    sim = SimpleNamespace(world=SimpleNamespace(stage=stage), _reset_epoch=0)
+    handle = IsaacRangeSensorHandle(sim, spec(parent_prim="/World/bot/chassis"), "bumper")
+    assert handle._compute_links() == {
+        "/World/bot/chassis",
+        "/World/bot/wheel_l",
+        "/World/bot/wheel_r",
+    }
