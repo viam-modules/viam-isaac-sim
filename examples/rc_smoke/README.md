@@ -52,8 +52,12 @@ failed. A failed check does not stop the run.
 9. A world `reset` returns the arm to its initial pose, the cube is on the scale again and the photo_eye sees it.
 10. The camera serves an image.
 
-The expected values (the wall distance, the cube mass, the scale position) are
-read from `rc_smoke.json`, so editing the cell changes what the script expects.
+The expected values (the wall face, the sensor's 60 mm mount offset, the cube
+mass, the scale position) are read from `rc_smoke.json`, so editing the cell
+changes what the script expects. The one exception is where the Jetbot's chassis
+link actually is: check 4 reads it from the `odo` movement sensor, because the
+link sits about 42 mm behind the base's root prim and the robot settles from its
+spawn height.
 
 ## Running it
 

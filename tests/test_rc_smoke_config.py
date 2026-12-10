@@ -263,3 +263,14 @@ def test_the_cell_builds_in_mock_mode_in_dependency_order(mock_sim):
     asyncio.run(probe())
     for component in reversed(list(built.values())):
         asyncio.run(component.close())
+
+
+def test_odo_reads_the_chassis_link_the_range_sensor_rides():
+    """Check 4 trusts odo for where the range sensor's mount is: it must read
+    the jetbot's chassis link, the prim the range sensor is mounted on."""
+    odo = COMPONENTS["odo"]
+    assert odo["model"] == "viam-labs:isaac-sim:movement_sensor"
+    assert COMPONENTS["range"]["frame"]["parent"] == "jetbot"
+    assert COMPONENTS["jetbot"]["attributes"]["asset"] == "jetbot"
+    # a base without prim_path spawns at /World/<name>; the jetbot asset's chassis link is "chassis"
+    assert odo["attributes"]["prim_path"] == "/World/jetbot/chassis"
