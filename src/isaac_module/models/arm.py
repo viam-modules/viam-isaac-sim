@@ -23,6 +23,16 @@ Attributes:
                                      overrides the known asset's joints (default:
                                      all DOFs). Lets several arms share one
                                      prim_path, each owning a joint subset.
+  mount_prim (string)              - mount this arm on a link of an articulation another
+                                     component already spawned (e.g. "/World/rail/carriage"):
+                                     the asset is spawned under that robot, fixed to the
+                                     link, and its joints join the robot's articulation.
+                                     Needs asset or usd_path; the mount robot's component
+                                     must be the frame parent (or in depends_on). Ignores
+                                     position/orientation (the link sets the pose).
+  mount_position ([x,y,z] meters)  - pose of the arm's base in the mount link's frame
+  mount_orientation_rpy_deg ([r,p,y]) - its orientation there (a known asset's
+                                     base_yaw_offset_deg is applied on top)
   move_timeout_sec (float)         - max time to wait for a move (default 30)
   max_joint_deg_s (float)          - optional positive per-joint velocity limit: latched
                                      joint targets ramp at this speed, and it is the
@@ -111,9 +121,9 @@ from ..sim_manager import (
     JointTrajectoryPoint,
     SimManager,
 )
-from ..spatial import quat_to_ov
+from ..spatial import quat_from_euler_deg, quat_to_ov
 from ..stage_geometry import build_urdf, visual_glbs
-from .utils import apply_frame_to_attrs, get_attrs, validate_sim_component
+from .utils import apply_frame_to_attrs, frame_pose, get_attrs, validate_sim_component
 
 _DEFAULT_TOLERANCE_DEG = 0.5
 _DEFAULT_CONTROL_FREQ_HZ = 50.0
@@ -244,6 +254,89 @@ def _scales(handle: Any, count: int) -> list[float]:
     return [1000.0 if flag else 180.0 / math.pi for flag in flags]
 
 
+def _warn_mount_frame_mismatch(
+    logger: Any, config: ComponentConfig, attrs: Mapping[str, Any]
+) -> None:
+    """Warn when the arm's Viam frame is not mount_position/mount_orientation.
+
+    Motion plans the combined chain from the frame, the simulator places the
+    arm from the mount attributes; the two have to describe the same pose."""
+    if not attrs.get("mount_prim") or not config.HasField("frame"):
+        return
+    if config.frame.parent in ("", "world"):
+        # a world pose (the mount robot came through depends_on), not a pose
+        # relative to the mount robot, so it is not comparable to mount_position
+        return
+    position, quat = frame_pose(config)
+    want_mm = tuple(float(v) * 1000.0 for v in (attrs.get("mount_position") or (0, 0, 0)))
+    r, p, y = (float(v) for v in (attrs.get("mount_orientation_rpy_deg") or (0, 0, 0)))
+    want_quat = quat_from_euler_deg(r, p, y)
+    have_mm = tuple(v * 1000.0 for v in (position or (0.0, 0.0, 0.0)))
+    have_quat = quat or (1.0, 0.0, 0.0, 0.0)
+    moved = any(abs(a - b) > 0.5 for a, b in zip(have_mm, want_mm))
+    dot = abs(sum(a * b for a, b in zip(have_quat, want_quat)))
+    turned = dot < math.cos(math.radians(0.25))
+    if not (moved or turned):
+        return
+    logger.warning(
+        "%s: frame (translation %s mm, orientation quaternion wxyz %s) differs from "
+        "mount_position/mount_orientation_rpy_deg (%s mm, rpy %s deg); the frame must "
+        "equal the mount pose relative to the mount robot's end frame, or motion "
+        "plans a chain that is not the one simulated",
+        config.name,
+        tuple(round(v, 3) for v in have_mm),
+        tuple(round(v, 4) for v in have_quat),
+        tuple(round(v, 3) for v in want_mm),
+        (r, p, y),
+    )
+
+
+def _mount_dependency(config: ComponentConfig, attrs: Mapping[str, Any]) -> str | None:
+    """Validate the mount_prim attributes; return the mount robot's component
+    name (the frame parent, else the one depends_on entry)."""
+    mount_prim = attrs.get("mount_prim")
+    if mount_prim is None:
+        for key in ("mount_position", "mount_orientation_rpy_deg"):
+            if key in attrs:
+                raise ValueError(f"{config.name}: {key} needs mount_prim")
+        return None
+    name = config.name
+    if not isinstance(mount_prim, str) or not mount_prim.startswith("/"):
+        raise ValueError(f"{name}: mount_prim must be an absolute prim path")
+    if not (attrs.get("asset") or attrs.get("usd_path")):
+        raise ValueError(f'{name}: mount_prim needs "asset" or "usd_path" to mount')
+    for key in ("prim_path", "fixed_base_link"):
+        if attrs.get(key):
+            raise ValueError(f"{name}: {key} cannot be combined with mount_prim")
+    for key in ("mount_position", "mount_orientation_rpy_deg"):
+        value = attrs.get(key)
+        if value is not None and (
+            not isinstance(value, (list, tuple))
+            or len(value) != 3
+            or not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v)
+                for v in value
+            )
+        ):
+            raise ValueError(f"{name}: {key} must be three finite numbers")
+    # The frame parent is taken to be the mount robot (the arm that owns
+    # mount_prim); a parent that is some other component, or the end of a
+    # different chain, is not detected and the dependency would be wrong.
+    # a remote part's component is "remote:name"; the mount robot is the last part
+    parent = config.frame.parent.rsplit(":", 1)[-1] if config.HasField("frame") else ""
+    if parent and parent != "world":
+        return parent
+    depends = [d for d in config.depends_on if d != attrs.get("world")]
+    if len(depends) == 1:
+        return depends[0]
+    raise ValueError(
+        f"{name}: mount_prim needs the mount robot's component as the frame parent "
+        "(so motion plans the combined chain) or as the one depends_on entry"
+    )
+
+
 class IsaacArm(Arm, EasyResource):
     MODEL: ClassVar[Model] = Model(ModelFamily(NAMESPACE, FAMILY), "arm")
 
@@ -280,6 +373,9 @@ class IsaacArm(Arm, EasyResource):
         _max_joint_deg_s2(attrs, config.name)
         _initial_joint_positions_deg(attrs, config.name)
         _joint_names(attrs, config.name)
+        mount = _mount_dependency(config, attrs)
+        if mount is not None and mount not in result[0]:
+            result = [*result[0], mount], result[1]
         if attrs.get("planning_geometry", "shapes") not in ("shapes", "mesh"):
             raise ValueError(f'{config.name}: planning_geometry must be "shapes" or "mesh"')
         if not isinstance(attrs.get("visual_models", False), bool):
@@ -314,6 +410,7 @@ class IsaacArm(Arm, EasyResource):
             )
         self._max_step_rad = math.radians(step_deg)
         self._attrs = attrs
+        _warn_mount_frame_mismatch(self.logger, config, attrs)
         max_joint_deg_s = _max_joint_deg_s(attrs, config.name)
         if max_joint_deg_s is not None:
             # Don't stream targets faster than the handle ramps them.

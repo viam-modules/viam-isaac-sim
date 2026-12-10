@@ -842,6 +842,15 @@ def _pose_floats(pose: Any) -> tuple[tuple[float, ...], tuple[float, ...]]:
     return tuple(float(v) for v in position[:3]), tuple(float(v) for v in rotation[:4])
 
 
+def _resolve_dofs(dof_names: Sequence[str], joints: Sequence[str]) -> list[int]:
+    """Indices of the named joints in dof_names; a missing joint is an error."""
+    names = list(dof_names)
+    missing = [joint for joint in joints if joint not in names]
+    if missing:
+        raise ValueError(f"joints {missing} not found in articulation dof_names: {names}")
+    return [names.index(joint) for joint in joints]
+
+
 def _joint_parent_link(root_prim: Any, joint_name: str) -> str | None:
     """Path of the link (body0) the named joint under root_prim hangs off."""
     stack = [root_prim]
@@ -854,6 +863,49 @@ def _joint_parent_link(root_prim: Any, joint_name: str) -> str | None:
                 return str(targets[0])
         stack.extend(prim.GetChildren())
     return None
+
+
+def _walk_up_to_root_link(usd: Any, asset_prim: Any, link: str) -> str:
+    """The link a mount should pin when `link` is the first configured joint's
+    parent: if movable joints inside the asset lead down to `link` (a joint_names
+    subset that starts mid-chain), climb to the parent of the topmost one, so the
+    whole chain rides the mount. Fixed joints above the first movable one stay
+    part of the root (a known asset's base_link_inertia is not climbed past)."""
+    from pxr import UsdPhysics
+
+    asset_path = str(asset_prim.GetPath())
+    parents: dict[str, tuple[str, bool]] = {}  # child link -> (parent link, movable)
+    for prim in _prim_range(usd, asset_prim):
+        if prim.IsInstanceProxy() or not prim.IsA(UsdPhysics.Joint):
+            continue
+        body0 = prim.GetRelationship("physics:body0")
+        body1 = prim.GetRelationship("physics:body1")
+        parent = [str(t) for t in body0.GetTargets()] if body0 else []
+        child = [str(t) for t in body1.GetTargets()] if body1 else []
+        if not parent or not child or not parent[0].startswith(asset_path + "/"):
+            continue
+        parents[child[0]] = (parent[0], not prim.IsA(UsdPhysics.FixedJoint))
+    root, current, seen = link, link, {link}
+    while current in parents:
+        above, movable = parents[current]
+        if above in seen:
+            break
+        seen.add(above)
+        if movable:
+            root = above
+        current = above
+    return root
+
+
+def _asset_dof_joint_names(usd: Any, usd_physics: Any, root_prim: Any) -> list[str]:
+    """Names of the movable joints under root_prim: its articulation DOF names."""
+    return [
+        prim.GetName()
+        for prim in _prim_range(usd, root_prim)
+        if not prim.IsInstanceProxy()
+        and prim.IsA(usd_physics.Joint)
+        and not prim.IsA(usd_physics.FixedJoint)
+    ]
 
 
 def _prismatic_joint_names(root_prim: Any) -> set[str]:
@@ -1273,6 +1325,8 @@ class SimManager:
         # Bases that share an articulation with arms. WheeledRobot switches its whole
         # articulation to velocity control (stiffness 0) whenever it initializes, which
         # turns every non-wheel joint into a damper; re-apply their USD gains after resets.
+        # (WheeledRobot, prim path, wheel joint names): every wheeled base, since
+        # an arm mounted on it later adds non-wheel DOFs the reset re-zeroes
         self._shared_bases: list[tuple[Any, str, tuple[str, ...]]] = []
         self._prop_specs: dict[str, dict[str, Any]] = {}
         # spawner name -> how many pool cube props are authored for it
@@ -2780,8 +2834,8 @@ class SimManager:
         """world.reset() returns joints to their defaults; clear arm ramp state
         first so no ramp step drives toward a pose that no longer exists. Then
         restore what it clobbers on shared articulations: a base's re-zeroed
-        arm gains, and every arm's DOF indices (a gripper can add DOFs ahead of
-        a sibling arm's joints).
+        arm gains, and the DOF indices of every arm, gripper and joint-driven
+        base (a mounted arm or gripper can add DOFs ahead of their joints).
 
         Handles may define ``before_world_reset(self, user=False)`` (called
         before world.reset()) and ``on_world_reset(self, user=False)`` (called
@@ -2805,7 +2859,15 @@ class SimManager:
             self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1
             self._restore_shared_base_gains()
             for _, handle in list(self._handles.values()):
-                if isinstance(handle, IsaacArmHandle):
+                if isinstance(
+                    handle,
+                    (
+                        IsaacArmHandle,
+                        PlanarJointBaseHandle,
+                        SwerveBaseHandle,
+                        IsaacGripperHandle,
+                    ),
+                ):
                     handle.refresh_dofs()
             self._reinitialize_contact_views()
 
@@ -3554,6 +3616,8 @@ class SimManager:
     def _create_arm_isaac(self, name: str, attrs: dict[str, Any]) -> "IsaacArmHandle":
         from .spatial import to_vec3
 
+        if attrs.get("mount_prim"):
+            return self._create_mounted_arm_isaac(name, attrs)
         usd, meta = self._resolve_usd(attrs)
         prim_path = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
         shared = self._arm_articulations.get(prim_path)
@@ -3678,6 +3742,335 @@ class SimManager:
         self._arm_articulations[prim_path] = art
         if usd:
             self._arm_usd_owners[prim_path] = name
+        return handle
+
+    def _mount_robot_path(self, mount_prim: str) -> str | None:
+        """Prim path of the spawned articulation that owns mount_prim: the
+        longest registered articulation prim containing it."""
+        owners = [
+            path
+            for path in self._arm_articulations
+            if mount_prim == path or mount_prim.startswith(path + "/")
+        ]
+        return max(owners, key=len) if owners else None
+
+    def _create_mounted_arm_isaac(
+        self, name: str, attrs: dict[str, Any]
+    ) -> "IsaacArmHandle":
+        """Mount a known asset (or usd_path) on a link of an articulation another
+        component already spawned, the way a gripper joins an arm: reference the
+        asset under that robot's prim, drop its own articulation roots, and fix
+        the mount link to the asset's root link. The asset's joints then appear
+        in the mount robot's articulation and this arm drives them."""
+        from pxr import Gf, PhysxSchema, Sdf, Usd, UsdPhysics
+
+        from .spatial import quat_from_euler_deg, to_vec3
+
+        mount_prim = str(attrs["mount_prim"])
+        usd, meta = self._resolve_usd(attrs)
+        if usd is None:
+            raise ValueError(f"arm {name!r}: mount_prim needs an asset or usd_path")
+        robot_path = self._mount_robot_path(mount_prim)
+        if robot_path is None:
+            raise ValueError(
+                f"arm {name!r}: mount_prim {mount_prim} is not in an articulation "
+                f"another component spawned (known: {sorted(self._arm_articulations)}); "
+                "list the mount robot's component in depends_on"
+            )
+        if any(path == robot_path for _robot, path, _joints in self._shared_bases):
+            # seen in Isaac 5.0 on a Jackal: after the mount's reset the base
+            # respawned turned 90 degrees and its wheel commands moved it the
+            # wrong way; until that is fixed, refuse rather than drive wrongly
+            raise ValueError(
+                f"arm {name!r}: mount_prim {mount_prim} is on a wheeled base; "
+                "mounting an arm on a viam-labs:isaac-sim:base isn't supported yet"
+            )
+        self._require_prim(mount_prim)
+        if not self._isaac.get_prim_at_path(mount_prim).HasAPI(UsdPhysics.RigidBodyAPI):
+            raise ValueError(
+                f"arm {name!r}: mount_prim {mount_prim} is not a rigid body (it has "
+                "no UsdPhysics.RigidBodyAPI), so a fixed joint cannot attach the arm "
+                "to it; name the link prim itself, such as the carriage link"
+            )
+        art = self._arm_articulations[robot_path]
+        prim_path = f"{robot_path}/{_prim_name(name)}"
+        owner_attrs = self._handles.get(self._arm_usd_owners.get(robot_path, ""), ({},))[0]
+        if owner_attrs and not owner_attrs.get("joint_names"):
+            LOGGER.warning(
+                "arm %r: the mount robot %r has no joint_names; once %r is mounted "
+                "its articulation also holds the mounted arm's joints, and the mount "
+                "robot would drive them when it is re-created. Set joint_names on the "
+                "mount robot",
+                name, self._arm_usd_owners[robot_path], name,
+            )
+
+        local_position = to_vec3(attrs.get("mount_position"))
+        r, p, y = to_vec3(attrs.get("mount_orientation_rpy_deg"))
+        # the same yaw spawn applies to a known asset's root prim, so the asset's
+        # base frame (the one its kinematics are served in) is the mount frame
+        local_quat = _arm_base_orientation(
+            quat_from_euler_deg(r, p, y), float(meta.get("base_yaw_offset_deg", 0.0))
+        )
+
+        if prim_path in self._arm_articulations:
+            # the arm was closed and is back: its prims are already mounted
+            self._warn_if_mount_differs(
+                name, mount_prim, prim_path, local_position, local_quat
+            )
+            handle = self._mounted_arm_handle(name, attrs, meta, art, prim_path)
+            self._arm_usd_owners[prim_path] = name
+            return handle
+
+        existing = self._isaac.get_prim_at_path(prim_path)
+        if existing is not None and existing.IsValid():
+            raise ValueError(
+                f"arm {name!r}: {prim_path} already exists in the stage and is not an "
+                "arm this module mounted; rename the arm so it does not replace that prim"
+            )
+
+        stale = self._stale_mount_joint(UsdPhysics, mount_prim, prim_path)
+        if stale:
+            raise ValueError(
+                f"arm {name!r}: {mount_prim} already carries {stale} from an arm that "
+                "was renamed or removed, and no live arm owns it; restart the module "
+                "to mount a differently named arm there"
+            )
+        joint_order = attrs.get("joint_names") or meta.get("joint_names")
+        initial_deg = attrs.get("initial_joint_positions_deg")
+        if initial_deg is not None:  # before the stage is touched
+            if not joint_order:
+                raise ValueError(
+                    f"arm {name!r}: initial_joint_positions_deg needs joint_names "
+                    "or a known asset so the joint order is defined"
+                )
+            if len(initial_deg) != len(joint_order):
+                raise ValueError(
+                    f"arm {name!r}: initial_joint_positions_deg needs "
+                    f"{len(joint_order)} values ({', '.join(joint_order)}), "
+                    f"got {len(initial_deg)}"
+                )
+
+        self._isaac.add_reference_to_stage(usd_path=usd, prim_path=prim_path)
+        stage = None
+        try:
+            self._require_prim(prim_path)
+            asset_prim = self._isaac.get_prim_at_path(prim_path)
+            stage = asset_prim.GetStage()
+            for variant_set, selection in meta.get("variants", {}).items():
+                variants = asset_prim.GetVariantSets().GetVariantSet(variant_set)
+                if not variants.SetVariantSelection(selection):
+                    raise ValueError(
+                        f"asset {attrs.get('asset')!r}: could not select "
+                        f"{variant_set}={selection!r}"
+                    )
+            # The articulation finds a joint by name (first match), so a name
+            # the mount robot already has would drive the wrong joint.
+            taken = set(art.dof_names)
+            clash = sorted(
+                n for n in _asset_dof_joint_names(Usd, UsdPhysics, asset_prim) if n in taken
+            )
+            if clash:
+                raise ValueError(
+                    f"arm {name!r}: asset joints {clash} already exist in {robot_path}'s "
+                    "articulation (a second copy of the same asset?); joint names must "
+                    "be unique per articulation, so mount an asset whose joints are "
+                    "named differently"
+                )
+            if joint_order:
+                absent = [
+                    n for n in joint_order
+                    if n not in _asset_dof_joint_names(Usd, UsdPhysics, asset_prim)
+                ]
+                if absent:
+                    raise ValueError(
+                        f"arm {name!r}: joint_names {absent} not found under "
+                        f"{prim_path} (the asset's movable joints are "
+                        f"{_asset_dof_joint_names(Usd, UsdPhysics, asset_prim)})"
+                    )
+            removed = _remove_articulation_roots(Usd, UsdPhysics, PhysxSchema, asset_prim)
+            LOGGER.info("arm %r removed nested articulation roots: %s", name, removed)
+
+            root_link = self._asset_root_link(Usd, asset_prim, prim_path, joint_order, meta)
+            if root_link is None:
+                raise ValueError(
+                    f"arm {name!r}: could not find the asset's root link under "
+                    f"{prim_path}; set joint_names (its first joint's parent link is "
+                    "the root) or use an asset with a base_link"
+                )
+            pinned = _deactivate_world_joints(Usd, UsdPhysics, asset_prim)
+            if pinned:
+                LOGGER.info("arm %r deactivated world-anchoring joints: %s", name, pinned)
+
+            if initial_deg is not None:
+                attrs = {  # the handle seeds from the values as clamped to the limits
+                    **attrs,
+                    "initial_joint_positions_deg": _author_initial_joint_state(
+                        asset_prim, joint_order, [float(v) for v in initial_deg]
+                    ),
+                }
+        except BaseException:
+            # leave the stage as it was so a corrected config can retry
+            if stage is not None:
+                stage.RemovePrim(prim_path)
+            raise
+
+        try:
+            fixed_joint = UsdPhysics.FixedJoint.Define(
+                stage, f"{prim_path}/MountFixedJoint"
+            )
+            fixed_joint.CreateBody0Rel().SetTargets([Sdf.Path(mount_prim)])
+            fixed_joint.CreateBody1Rel().SetTargets([Sdf.Path(root_link)])
+            fixed_joint.CreateLocalPos0Attr(Gf.Vec3f(*local_position))
+            fixed_joint.CreateLocalRot0Attr(
+                Gf.Quatf(local_quat[0], Gf.Vec3f(*local_quat[1:]))
+            )
+            fixed_joint.CreateLocalPos1Attr(Gf.Vec3f(0.0, 0.0, 0.0))
+            fixed_joint.CreateLocalRot1Attr(Gf.Quatf(1.0, Gf.Vec3f(0.0, 0.0, 0.0)))
+
+            # The mount robot's view was built before these DOFs existed; Isaac's
+            # reset reuses its cached defaults unless the view is invalidated.
+            self._invalidate_articulation_view(art)
+            self._reset_world()
+            handle = self._mounted_arm_handle(
+                name, attrs, meta, art, prim_path, root_link
+            )
+        except BaseException:
+            # undo the mount (the joint lives under prim_path) so a corrected
+            # config can retry; the registries are written only on success
+            stage.RemovePrim(prim_path)
+            self._invalidate_articulation_view(art)
+            try:
+                self._reset_world()
+            except Exception:  # keep the original error
+                LOGGER.warning(
+                    "arm %r: world reset after undoing the mount also failed", name
+                )
+            raise
+        self._arm_articulations[prim_path] = art
+        self._arm_usd_owners[prim_path] = name
+        return handle
+
+    @staticmethod
+    def _invalidate_articulation_view(art: Any) -> None:
+        view = art._articulation_view
+        view._is_initialized = False
+        view._physics_view = None
+        view._default_joints_state = None
+
+    def _warn_if_mount_differs(
+        self,
+        name: str,
+        mount_prim: str,
+        prim_path: str,
+        local_position: Sequence[float],
+        local_quat: Sequence[float],
+    ) -> None:
+        """A closed arm that comes back keeps its authored MountFixedJoint; warn
+        when the attributes now ask for a different mount."""
+        joint = self._isaac.get_prim_at_path(f"{prim_path}/MountFixedJoint")
+        if joint is None or not joint.IsValid():
+            return
+        rel = joint.GetRelationship("physics:body0")
+        target = [str(t) for t in rel.GetTargets()] if rel else []
+        pos = joint.GetAttribute("physics:localPos0").Get()
+        rot = joint.GetAttribute("physics:localRot0").Get()
+        differs = []
+        if target != [mount_prim]:
+            differs.append(f"mount_prim {target[0] if target else None} (now {mount_prim})")
+        if pos is not None and any(
+            abs(float(a) - float(b)) > 1e-6 for a, b in zip(pos, local_position)
+        ):
+            differs.append(f"mount_position {list(pos)} (now {list(local_position)})")
+        if rot is not None:
+            authored = (rot.GetReal(), *rot.GetImaginary())
+            wanted = tuple(local_quat)
+            dot = sum(float(a) * float(b) for a, b in zip(authored, wanted))
+            if abs(dot) < 1.0 - 1e-6:
+                differs.append("mount_orientation_rpy_deg")
+        if differs:
+            LOGGER.warning(
+                "arm %r came back with different mount attributes than the joint "
+                "it was first mounted with (%s); the existing mount is kept until "
+                "the module restarts",
+                name,
+                ", ".join(differs),
+            )
+
+    def _stale_mount_joint(
+        self, usd_physics: Any, mount_prim: str, prim_path: str
+    ) -> str | None:
+        """Path of a MountFixedJoint that already targets mount_prim from an arm
+        no live component owns (the arm was renamed or removed), else None."""
+        stage = self._isaac.get_prim_at_path(mount_prim).GetStage()
+        for prim in stage.Traverse():
+            if prim.GetName() != "MountFixedJoint" or not prim.IsA(usd_physics.FixedJoint):
+                continue
+            owner = str(prim.GetPath().GetParentPath())
+            if owner == prim_path or owner in self._arm_usd_owners:
+                continue
+            rel = prim.GetRelationship("physics:body0")
+            if rel and [str(t) for t in rel.GetTargets()] == [mount_prim]:
+                return str(prim.GetPath())
+        return None
+
+    def _asset_root_link(
+        self,
+        usd: Any,
+        asset_prim: Any,
+        prim_path: str,
+        joint_order: Sequence[str] | None,
+        meta: dict[str, Any],
+    ) -> str | None:
+        """The asset's root rigid link: metadata `root_link`, else the link its
+        first joint hangs off, else a prim named base_link."""
+        if meta.get("root_link"):
+            return f"{prim_path}/{meta['root_link']}"
+        if joint_order:
+            parent = _joint_parent_link(asset_prim, joint_order[0])
+            if parent:
+                return _walk_up_to_root_link(usd, asset_prim, parent)
+        base = next(
+            (p for p in _prim_range(usd, asset_prim) if p.GetName() == "base_link"),
+            None,
+        )
+        return str(base.GetPath()) if base is not None else None
+
+    def _mounted_arm_handle(
+        self,
+        name: str,
+        attrs: dict[str, Any],
+        meta: dict[str, Any],
+        art: Any,
+        prim_path: str,
+        root_link: str | None = None,
+    ) -> "IsaacArmHandle":
+        from pxr import Usd
+
+        from .spatial import quat_from_euler_deg
+
+        handle = self._isaac_arm_handle(
+            name, attrs, meta, art, prim_path, link_base=True
+        )
+        if root_link is None:
+            joint_order = attrs.get("joint_names") or meta.get("joint_names")
+            root_link = self._asset_root_link(
+                Usd,
+                self._isaac.get_prim_at_path(prim_path),
+                prim_path,
+                joint_order,
+                meta,
+            )
+        if root_link is not None and handle._base_prim is None:
+            # GetEndPosition is reported in the arm's base frame: the mount
+            # link's live pose, un-yawed by the asset's base_yaw_offset_deg.
+            # A usd_path arm already has its kinematics base (the link its
+            # first joint hangs off); joint_names starting mid-chain must keep
+            # that one, not the asset's root link.
+            handle._base_prim = self._isaac.SingleXFormPrim(root_link)
+            yaw = float(meta.get("base_yaw_offset_deg", 0.0))
+            handle._base_prim_offset = (
+                quat_from_euler_deg(0.0, 0.0, -yaw) if yaw else None
+            )
         return handle
 
     def _check_shared_initial_pose(
@@ -4251,6 +4644,8 @@ class SimManager:
         LOGGER.info("gripper %r asset preparation: %s", name, preparation)
 
         gripper_prim_path = f"{arm._prim_path}/Gripper"
+        existing = self._isaac.get_prim_at_path(gripper_prim_path)
+        respawn = existing is not None and bool(existing.IsValid())
         self._isaac.add_reference_to_stage(usd_path=usd, prim_path=gripper_prim_path)
         gripper_root = self._isaac.get_prim_at_path(gripper_prim_path)
         if gripper_root is None or not gripper_root.IsValid():
@@ -4272,6 +4667,19 @@ class SimManager:
                 f"details: {composition}"
             )
 
+        if not respawn:  # a respawn's fingers are already in the articulation
+            taken = set(arm._art.dof_names)
+            clash = sorted(
+                n for n in _asset_dof_joint_names(Usd, UsdPhysics, gripper_root) if n in taken
+            )
+            if clash:
+                gripper_root.GetStage().RemovePrim(gripper_prim_path)
+                raise ValueError(
+                    f"gripper {name!r}: finger joints {clash} already exist in the "
+                    "arm's articulation (a second gripper of the same asset?); joint "
+                    "names must be unique per articulation"
+                )
+
         removed = _remove_articulation_roots(Usd, UsdPhysics, PhysxSchema, gripper_root)
         LOGGER.info("gripper %r removed nested articulation roots: %s", name, removed)
 
@@ -4287,7 +4695,13 @@ class SimManager:
             raise ValueError(f"gripper {name!r}: base_link not found in {usd}")
 
         parent_prim = attrs.get("parent_prim") or f"{arm._prim_path}/wrist_3_link"
-        self._require_prim(str(parent_prim))
+        try:
+            self._require_prim(str(parent_prim))
+        except ValueError as exc:
+            raise ValueError(
+                f"gripper {name!r}: {exc} (arm prim {arm._prim_path}; "
+                f"parent_prim attribute {attrs.get('parent_prim')!r})"
+            ) from exc
         local_position = to_vec3(attrs.get("local_position"))
         r, p, y = to_vec3(attrs.get("local_orientation_rpy_deg"))
         local_quat = quat_from_euler_deg(r, p, y)
@@ -4737,8 +5151,10 @@ class SimManager:
 
     def _restore_shared_base_gains(self) -> None:
         """Give non-wheel joints of base-shared articulations their position gains back."""
-        for robot, prim_path, non_wheel in self._shared_bases:
-            gains = _usd_drive_gains(self._isaac.get_prim_at_path(prim_path), set(non_wheel))
+        for robot, prim_path, wheels in self._shared_bases:
+            # live: a mounted arm adds DOFs after the base spawned
+            non_wheel = {n for n in robot.dof_names if n not in wheels}
+            gains = _usd_drive_gains(self._isaac.get_prim_at_path(prim_path), non_wheel)
             if not gains:
                 continue
             controller = robot.get_articulation_controller()
@@ -4781,10 +5197,8 @@ class SimManager:
         # (which would move the base to the arm's position)
         self._arm_articulations.setdefault(prim_path, robot)
         self._reset_world_for_spawn("wheeled base spawn")
-        non_wheel = tuple(n for n in robot.dof_names if n not in wheel_joints)
-        if non_wheel:
-            self._shared_bases.append((robot, prim_path, non_wheel))
-            self._restore_shared_base_gains()
+        self._shared_bases.append((robot, prim_path, tuple(wheel_joints)))
+        self._restore_shared_base_gains()
 
         controller = self._isaac.DifferentialController(
             name=f"{name}_controller",
@@ -4839,7 +5253,9 @@ class SimManager:
         missing = [joint for joint in joints if joint not in names]
         if missing:
             raise ValueError(f"base {name!r}: joints {missing} not in DOFs: {names}")
-        handle = PlanarJointBaseHandle(self, art, [names.index(j) for j in joints])
+        handle = PlanarJointBaseHandle(
+            self, art, [names.index(j) for j in joints], joints
+        )
         self.world.add_physics_callback(f"{name}_drive", handle._on_physics_step)
         return handle
 
@@ -4889,6 +5305,8 @@ class SimManager:
             [names.index(d) for d in wheels],
             cfg["wheel_radius_m"],
             cfg["forward_axis"],
+            [s for s, _ in pairs],
+            wheels,
         )
         for m in modules:
             LOGGER.info(
@@ -5716,6 +6134,7 @@ class ArmHandle:
     _base_position: tuple[float, float, float] = (0.0, 0.0, 0.0)
     _base_orientation: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
     _base_prim: Any = None  # custom arms: the link the first joint hangs off
+    _base_prim_offset: tuple[float, float, float, float] | None = None  # base = link * this
     # per joint_names() entry: True for a prismatic joint (native meters, Viam mm);
     # empty means every joint is revolute (native radians, Viam degrees)
     prismatic: tuple[bool, ...] = ()
@@ -5820,6 +6239,10 @@ class ArmHandle:
 
         def _read():  # both poses from the same physics step
             base_position, base_rotation = _pose_floats(self._base_prim.get_world_pose())
+            if self._base_prim_offset is not None:
+                from .spatial import quat_mul
+
+                base_rotation = quat_mul(base_rotation, self._base_prim_offset)
             return pose_in_frame(
                 base_position, base_rotation, *self._end_pose_on_sim_thread()
             )
@@ -6605,14 +7028,11 @@ class IsaacGripperHandle(GripperHandle):
             abs(closed_position - open_position) / 100.0,
             holding_tolerance / 2.0,
         )
+        self._drive_joint = drive_joint
+        self._coupled_drive_joints = tuple(coupled_drive_joints)
+        self._drive_coupled = drive_coupled
         names = list(articulation.dof_names)
-        self._index = names.index(drive_joint)
-        self._measure_indices = [self._index] + [
-            names.index(name) for name in coupled_drive_joints if name in names
-        ]
-        # Mimic-coupled fingers (Robotiq, Lite6) follow the drive joint; independent
-        # ones (Franka hand) need the same target driven on each.
-        self._drive_indices = list(self._measure_indices) if drive_coupled else [self._index]
+        self.refresh_dofs()
         self._target: float | None = None
         self._has_progressed = False
         self._best_gap: float | None = None
@@ -6627,6 +7047,25 @@ class IsaacGripperHandle(GripperHandle):
             self._sim.world.add_physics_callback(
                 f"gripper_hold_{id(self)}", self._on_physics_step
             )
+
+    def refresh_dofs(self) -> None:
+        """Re-resolve the finger joint indices by name (a reset can reorder the
+        articulation's DOFs when another arm or gripper is mounted on it)."""
+        names = list(self._art.dof_names)
+        if self._drive_joint not in names:
+            raise ValueError(
+                f"gripper joint {self._drive_joint!r} not found in articulation "
+                f"dof_names: {names}"
+            )
+        self._index = names.index(self._drive_joint)
+        self._measure_indices = [self._index] + [
+            names.index(name) for name in self._coupled_drive_joints if name in names
+        ]
+        # Mimic-coupled fingers (Robotiq, Lite6) follow the drive joint; independent
+        # ones (Franka hand) need the same target driven on each.
+        self._drive_indices = (
+            list(self._measure_indices) if self._drive_coupled else [self._index]
+        )
 
     def _configure_drives(self, names: Sequence[str]) -> None:
         indices = [
@@ -7886,14 +8325,27 @@ class PlanarJointBaseHandle(BaseHandle):
     velocity rotated into the joint (world) frame; stopping leaves the last
     target latched, so the stiff USD drives hold the pose."""
 
-    def __init__(self, sim: SimManager, articulation, indices: list[int]) -> None:
+    def __init__(
+        self,
+        sim: SimManager,
+        articulation,
+        indices: list[int],
+        joint_names: Sequence[str] | None = None,
+    ) -> None:
         self._sim = sim
         self._art = articulation
         self._indices = indices
+        self._joint_names = tuple(joint_names) if joint_names else None
         self._cmd = (0.0, 0.0, 0.0)  # forward m/s, yaw rad/s, left m/s
         self._remaining_s: float | None = None  # sim-time budget of a bounded move
         self._target: list[float] | None = None
         self._lock = threading.Lock()
+
+    def refresh_dofs(self) -> None:
+        """Re-resolve the joint indices by name after a reset changed the DOF order."""
+        if self._joint_names:
+            names = list(self._art.dof_names)
+            self._indices = _resolve_dofs(names, self._joint_names)
 
     def _on_physics_step(self, step_size: float) -> None:
         import numpy as np
@@ -7963,9 +8415,13 @@ class SwerveBaseHandle(BaseHandle):
         drive_indices: list[int],
         wheel_radius: float,
         forward_axis: str,
+        steer_names: Sequence[str] | None = None,
+        drive_names: Sequence[str] | None = None,
     ) -> None:
         from .swerve import FORWARD_AXES
 
+        self._steer_names = tuple(steer_names) if steer_names else None
+        self._drive_names = tuple(drive_names) if drive_names else None
         self._sim = sim
         self._art = articulation
         self._chassis = chassis
@@ -7981,6 +8437,13 @@ class SwerveBaseHandle(BaseHandle):
         self._lock = threading.Lock()
         self._warned = False
         self._brake: Any = None  # wheel angles a stopped base holds
+
+    def refresh_dofs(self) -> None:
+        """Re-resolve the steer and drive indices by name after a reset changed the DOF order."""
+        if self._steer_names and self._drive_names:
+            names = list(self._art.dof_names)
+            self._steer = _resolve_dofs(names, self._steer_names)
+            self._wheels = _resolve_dofs(names, self._drive_names)
 
     def _on_physics_step(self, step_size: float) -> None:
         import numpy as np
@@ -8394,6 +8857,30 @@ def _remove_articulation_roots(
         prim.RemoveAPI(usd_physics.ArticulationRootAPI)
         removed.append(str(prim.GetPath()))
     return removed
+
+
+def _deactivate_world_joints(
+    usd: Any, usd_physics: Any, root_prim: Any
+) -> list[str]:
+    """Deactivate fixed joints under root_prim that anchor a body to the world
+    (no body0 or no body1) or to a prim named `world`: an asset authored
+    standalone pins its base that way, which would hold a mounted arm in place
+    instead of letting it ride its mount link."""
+    anchors = []
+    for prim in _prim_range(usd, root_prim):
+        if prim.IsInstanceProxy() or not prim.IsA(usd_physics.FixedJoint):
+            continue
+        ends = []
+        for key in ("physics:body0", "physics:body1"):
+            rel = prim.GetRelationship(key)
+            ends.append([str(t) for t in rel.GetTargets()] if rel else [])
+        if any(not end for end in ends) or any(
+            end[0].rstrip("/").rsplit("/", 1)[-1] == "world" for end in ends
+        ):
+            anchors.append(prim)
+    for prim in anchors:
+        prim.SetActive(False)
+    return [str(prim.GetPath()) for prim in anchors]
 
 
 def _pad_collision_status(

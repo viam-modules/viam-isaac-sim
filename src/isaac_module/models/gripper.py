@@ -32,7 +32,6 @@ from ..sim_manager import (
     LITE6_JAW_LAYOUTS,
     GripperHandle,
     SimManager,
-    _prim_name,
     gripper_meta,
     suction_params,
 )
@@ -45,10 +44,6 @@ DEFAULT_TIMEOUT_S = 5.0
 POLL_INTERVAL_S = 1.0 / 120.0
 JAW_BOX_MM = (36.0, 146.0, 153.0)
 JAW_BOX_CENTER_Z_MM = JAW_BOX_MM[2] / 2.0 - DEFAULT_TCP_OFFSET_M * 1000.0
-
-
-def _default_parent_prim(arm_name: str) -> str:
-    return f"/World/{_prim_name(arm_name)}/wrist_3_link"
 
 
 def _kinematics(
@@ -177,8 +172,8 @@ class IsaacGripper(Gripper, EasyResource):
                     config.name,
                 )
             attrs.setdefault("jaw_layout", "wide")
-        if not (meta.get("integrated_arm_asset") or meta.get("joints_on_arm")):
-            attrs.setdefault("parent_prim", _default_parent_prim(str(attrs["arm"])))
+        # parent_prim defaults in the sim to the arm's own prim/wrist_3_link: an
+        # arm mounted on another robot (mount_prim) lives under that robot's prim
         self._timeout = float(attrs.get("grab_timeout_sec", DEFAULT_TIMEOUT_S))
         self._sensorless = sensorless
         self._active_grip = False
