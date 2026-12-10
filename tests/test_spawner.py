@@ -772,3 +772,133 @@ def test_two_spawners_get_separate_lanes_and_a_shrunk_pool_parks_orphans():
     m.create_spawner("a", attrs(pool_size=2))
     cells = [tuple(m._prop_specs[f"a_{i}"]["position"][:2]) for i in range(4)]
     assert len(set(cells)) == 4 and all(not m._prop_specs[f"a_{i}"]["world_state"] for i in range(4))
+
+
+# -- review fixes: reconfigure failure, user-reset gating, despawn box ---------------
+
+
+def test_failed_reconfigure_keeps_the_running_spawner():
+    m = sim_manager(True)
+    old = m.create_spawner("feed", attrs(pool_size=3))
+    old.spawn_now(force=True)
+    m._prop_specs["feed_4"] = {"name": "feed_4"}  # a world prop in the way of a bigger pool
+    with pytest.raises(ValueError, match="feed_4"):
+        m.create_spawner("feed", attrs(pool_size=5))
+    assert m._handles["feed"][1] is old and not old.closed
+    assert list(m._step_callbacks) == ["feed_spawner"]
+    assert old.readings()["active"] == 1  # still live, not parked
+    old.on_step(0.1)  # and still stepping
+
+
+def test_create_spawner_does_not_close_a_foreign_handle_of_the_same_name():
+    m = sim_manager(True)
+    closed = []
+    foreign = SimpleNamespace(close=lambda: closed.append(True))
+    m._handles["feed"] = ({}, foreign)
+    m.create_spawner("feed", attrs())
+    assert closed == []
+
+
+def test_step_during_a_user_reset_does_not_spawn_a_parcel_that_is_then_parked():
+    s, b = make(interval_s=1)
+    s.on_step(0.1)  # one live
+    s.before_world_reset(user=True)
+    assert s._next_s == 0.0  # restart() armed the timer
+    spawned = s.spawned
+    log = len(b.log)
+    for _ in range(3):  # a physics step inside world.reset()
+        s.on_step(0.1)
+    assert s.spawned == spawned and len(b.log) == log and not s._live
+    s.on_world_reset(user=True)
+    s.on_step(0.1)  # the timer runs again afterwards
+    assert s.readings()["active"] == 1
+
+
+def test_despawn_box_containing_spawn_pose_is_refused():
+    # spawn_pose is (1, 2, 0.5); parcels are 0.1 to 0.3 tall
+    inside = {"center": [1.0, 2.0, 0.6], "size": [1.0, 1.0, 0.4]}
+    with pytest.raises(ValueError, match="despawn box contains spawn_pose"):
+        parse_config("feed", attrs(despawn=[inside]))
+    below = {"center": [1.0, 2.0, 0.0], "size": [1.0, 1.0, 0.4]}  # tops out under the surface
+    beside = {"center": [5.0, 2.0, 0.6], "size": [1.0, 1.0, 0.4]}
+    assert len(parse_config("feed", attrs(despawn=[below, beside])).despawn) == 2
+
+
+def test_world_state_obstacles_show_live_parcels_only_at_their_drawn_size():
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs(pool_size=3))
+    assert m.world_state_obstacles() == []  # parked parcels and the shelf stay out
+    name, _ = handle.spawn_now()
+    obstacles = m.world_state_obstacles()
+    assert [o.name for o in obstacles] == [name]
+    slot = handle.core.slots[0]
+    assert tuple(obstacles[0].position[:2]) == pytest.approx((1.0, 2.0))
+    handle.clear()
+    assert m.world_state_obstacles() == []
+    assert slot  # drawn size is the spec's scale
+    assert m._prop_specs[name]["scale"] == list(slot.size)
+
+
+def test_despawning_a_parcel_held_by_a_suction_gripper_releases_it_first():
+    from isaac_module.sim_manager import SuctionGripperHandle
+
+    m = sim_manager(True)
+    handle = m.create_spawner("feed", attrs())
+    name, _ = handle.spawn_now()
+    order = []
+    suction = object.__new__(SuctionGripperHandle)
+    suction.name = "cup"
+    suction._held = name
+    suction._release = lambda: order.append("release")
+    m._handles["cup"] = ({}, suction)
+    handle.clear()
+    assert order == ["release"]
+    assert m._mock_prop_poses[name]["position"][0] >= 50.0  # and it was parked
+    assert m._prop_specs[name]["world_state"] is False
+    # a parcel the cup does not hold is left alone
+    other, _ = handle.spawn_now(force=True)
+    order.clear()
+    handle.clear()
+    assert "release" not in order
+
+
+# -- the viam model ---------------------------------------------------------------------
+
+
+def _model_config(**kw):
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import dict_to_struct
+
+    return ComponentConfig(name="feed", attributes=dict_to_struct(attrs(**kw)))
+
+
+def test_spawner_model_validate_config_readings_commands_and_close(monkeypatch):
+    import asyncio
+
+    from isaac_module.models.spawner import IsaacSpawner
+
+    m = sim_manager(True)
+    monkeypatch.setattr(SimManager, "get", staticmethod(lambda: m))
+    assert IsaacSpawner.validate_config(_model_config()) == (["w"], [])
+    with pytest.raises(ValueError, match="pool_size"):
+        IsaacSpawner.validate_config(_model_config(pool_size=0))
+    with pytest.raises(ValueError, match="world"):
+        IsaacSpawner.validate_config(_model_config(world=""))
+
+    sensor = IsaacSpawner.new(_model_config(), {})
+    readings = asyncio.run(sensor.get_readings())
+    assert readings["spawned"] == 0 and readings["enabled"] is True
+    spawned = asyncio.run(sensor.do_command({"command": "spawn"}))
+    assert spawned == {"spawned": "feed_0"}
+    assert asyncio.run(sensor.do_command({"take": True})) == {"taken": True}
+    assert asyncio.run(sensor.do_command({"command": "pause"})) == {"paused": True}
+    assert len(asyncio.run(sensor.do_command({"command": "get_parcels"}))["parcels"]) == 0
+    with pytest.raises(ValueError, match="unknown command"):
+        asyncio.run(sensor.do_command({"command": "nope"}))
+
+    sensor.reconfigure(_model_config(interval_s=9), {})  # rebuilds the handle
+    assert asyncio.run(sensor.get_readings())["interval_seconds"] == 9
+    asyncio.run(sensor.close())
+    assert "feed" not in m._handles and m._step_callbacks == {}
+    with pytest.raises(RuntimeError, match="not attached"):
+        asyncio.run(sensor.get_readings())

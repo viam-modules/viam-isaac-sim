@@ -1047,7 +1047,7 @@ answers `viam:workcell-components` `box-detect`'s readings and commands.
 | `pool_size` | int | No | `12` | The most parcels live at once. |
 | `seed` | int | No | random | The same seed gives the same parcels, again after a world `reset`. Unseeded, one seed is drawn per spawner name and kept across reconfigures. |
 | `start_paused` | bool | No | `false` | Wait for `resume`. |
-| `despawn` | list | No | `[]` | Boxes `{"center", "size"}` in world meters. A parcel whose centre enters one, or that falls below z = -0.5 m, returns to the pool. |
+| `despawn` | list | No | `[]` | Boxes `{"center", "size"}` in world meters. A parcel whose centre enters one, or that falls below z = -0.5 m, returns to the pool. A box that contains `spawn_pose` is refused. |
 
 Differences from the MuJoCo spawner: there is no conveyor component in this
 module yet, so `conveyor` is refused ("conveyor components aren't available in
@@ -1070,7 +1070,7 @@ parcels. Successive spawns walk through that order (each slot in turn, so
 class weights hold across a pool, even when parcels leave one at a time). Parked parcels stay dynamic, at rest on the
 ground in a grid 50 m out in x (one 200 m lane in y per spawner, spaced wider
 than the largest parcel), so they never touch each other or another spawner's
-and no cell sensor reaches them. The default ground plane is a collision
+so a fixed cell sensor does not see them. They are real bodies on the ground, though, so a driving base or a long-range lidar in a default-environment world can reach them. The default ground plane is a collision
 half-space, so parcels are not parked below it; a world with no default ground
 plane (`isaac_default_environment: false`, a `usd_stage` or `water`) gets a
 static shelf (`<spawner>_shelf`) at z = -50 m instead (a `usd_stage` world that
@@ -1081,9 +1081,9 @@ despawning teleport the cube (pose and zero velocities through the tensor
 API) and drop it on the spot at rest, turned up to 10 degrees. Time is sim
 time, advanced in a physics callback. Parcels appear in the world state store
 only while live. Creating a spawner, or reconfiguring it so its slots change (classes, sizes,
-mass, friction, seed or pool size), resets the world: arms and props go back to
+mass, friction, seed, or a larger pool size), resets the world: arms and props go back to
 their defaults (live parcels of other spawners are kept). A colour-only change
-is applied without a reset, and so is an `interval_s` change.
+is applied without a reset, and so are an `interval_s` change and a smaller `pool_size` (the park grid keeps its size). A reconfigure that fails (for example, a bigger pool whose new prop names clash with an existing world prop) leaves the running spawner as it was.
 A scale, or a Lite6 gripper, weighs or feels only the props that existed when
 it was created, so list the spawner in its `depends_on` (or create the spawner
 first). A parcel held by a suction gripper is released before it is parked

@@ -4315,15 +4315,19 @@ class SimManager:
         names = pool_names(name, config.pool_size, _prim_name)
 
         def build() -> SpawnerHandle:
-            entry = self._handles.pop(name, None)
-            if entry is not None:
-                entry[1].close()
             have = self._spawner_pools.get(name, 0)
             shelf = _prim_name(f"{name}_shelf")
             fresh = names[have:] + ([shelf] if have == 0 else [])
             taken = [n for n in fresh if n in self._prop_specs]
             if taken:
                 raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
+            # only now is the rebuild certain to go ahead: a failed one above
+            # leaves the old spawner running. A handle of another kind under
+            # this name is not ours to close.
+            entry = self._handles.get(name)
+            if entry is not None and hasattr(entry[1], "core"):
+                self._handles.pop(name, None)
+                entry[1].close()
             slots = max(have, config.pool_size)
             all_names = pool_names(name, slots, _prim_name)
             lane = self._spawner_lanes.setdefault(name, len(self._spawner_lanes))
