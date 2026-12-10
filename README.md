@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
 | `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
@@ -753,6 +754,82 @@ the component the prim belongs to, not `world` (rejected).
   }
 }
 ```
+
+### range_sensor attributes
+
+A cone of PhysX raycasts cast when you read it, reporting the nearest hit as
+`distance` in meters (like RDK's ultrasonic sensor). Same attributes and
+readings as the MuJoCo module's `range_sensor`. A sensor on a base is placed with
+a `frame` whose parent is the base: translation in mm, orientation in the base's
+chassis link axes (+X forward, +Y left, +Z up), the same axes the wheeled bases
+use. Isaac wheeled-base frames stay at the spawn, so the sensor is
+attached to a prim and rides with it: `parent_prim` defaults to the frame
+parent base's `chassis_link` under its `prim_path` (an `asset` base defaults to
+the asset's chassis link, else `chassis`; swerve bases default to `base_link`).
+A base made from `usd_path` / `prim_path` with no `chassis_link` has no moving
+body to default to, so the config errors: set `chassis_link` on the base or
+`parent_prim` on the sensor. The frame is read in that prim's axes;
+`parent_prim_rpy_deg` rotates it first. A MuJoCo base frame is +X right, +Y
+forward: keep a MuJoCo sensor frame unchanged by setting
+`"parent_prim_rpy_deg": [0, 0, -90]`, or convert it (an offset `(x, y, z)` is
+`(y, -x, z)` here, and the orientation turns -90 degrees about z). The frame
+parent is a dependency, so the sensor builds after its base. The sensor's +X is
+the cone axis, so a frame with no orientation points the cone forward.
+
+A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
+`parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
+With a world frame and an explicit `parent_prim`, the frame is ignored (the
+module logs a warning); place the sensor on that prim with `local_position` /
+`local_orientation_*`. A sensor mounted on `/World` has no robot of its own, so
+its rays report every hit.
+
+To mount on a specific link of a base or arm, set `parent_prim` and
+`local_position` / `local_orientation_rpy_deg` (or `local_orientation_wxyz`);
+these win over the frame. `parent_prim` is required unless the frame's parent is
+a base or the world.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `frame` | frame | No | | Mount pose relative to a base (see above). |
+| `parent_prim` | string | Unless `frame.parent` is a base or the world | the base's chassis prim, or `/World` for a world frame | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
+| `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,0]` | Rotation from the frame's axes into the prim's axes; `[0,0,-90]` keeps a MuJoCo base frame (+Y forward). |
+| `local_position` | [x, y, z] m | No | from `frame`, else `[0,0,0]` | Sensor origin in the parent prim's frame. |
+| `local_orientation_rpy_deg` | [r, p, y] | No | from `frame`, else `[0,0,0]` | Sensor orientation in the parent prim's frame; the sensor's +X is the cone axis. |
+| `local_orientation_wxyz` | [w, x, y, z] | No | from `frame`, else identity | Same as a quaternion; wins over `local_orientation_rpy_deg`. |
+| `cone_deg` | float | No | `20` | Full cone angle, at least 0 and under 180. `0` is a single ray along +X. |
+| `rings` | int | No | `2` | Rings of rays around the axis ray. Ring `i` sits at `i / rings * cone_deg / 2` off the axis. |
+| `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. `rings * rays_per_ring` is at most 10000 (every ray is a raycast per reading). |
+| `range_min_m` | float | No | `0.02` | At least 0. Nearer hits read as `range_min_m`. |
+| `range_max_m` | float | No | `4` | The reading when nothing is hit within range. |
+| `mock_distance_m` | float | No | `range_max_m` | Mock mode only: the reading, clamped to the range. |
+
+Numeric attributes must be finite. `GetReadings` returns `{"distance": <m>}`;
+`DoCommand` returns `{}`; reading while the simulation is paused returns an
+error rather than a distance. All attributes apply live. A level cone sees the
+floor if it is mounted low: pitch the sensor up by about half the cone, or use
+`cone_deg: 0`.
+
+```json
+{
+  "name": "bumper",
+  "model": "viam-labs:isaac-sim:range_sensor",
+  "type": "sensor",
+  "frame": {
+    "parent": "my-jetbot",
+    "translation": { "x": 60, "y": 0, "z": 20 }
+  },
+  "attributes": {
+    "world": "sim-world",
+    "cone_deg": 0,
+    "range_max_m": 1.5
+  }
+}
+```
+
+The frame is in the chassis link's axes (60 mm forward along +X, and with no
+orientation the cone points forward), and the base's `chassis_link` supplies
+the mount prim.
 
 ### Policy execution
 

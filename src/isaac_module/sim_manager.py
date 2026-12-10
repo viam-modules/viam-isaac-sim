@@ -48,6 +48,7 @@ from .world_state import (
 
 if TYPE_CHECKING:
     from .lidar import LidarHandle
+    from .range_sensor import RangeSensorHandle
     from .swerve import SwerveDrive
 
 LOGGER = getLogger("viam-isaac-sim")
@@ -1138,6 +1139,7 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._reset_epoch = 0  # bumped by every world reset
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -2603,6 +2605,7 @@ class SimManager:
         for handle in swerve:  # before: no physics step during the reset drives a stale goal
             handle.on_world_reset()
         self.world.reset()
+        self._reset_epoch = getattr(self, "_reset_epoch", 0) + 1  # cached per-sensor state (own-robot links) is stale
         for handle in swerve:  # after: brake where the reset put the wheels
             handle.on_world_reset()
         self._restore_shared_base_gains()
@@ -4605,6 +4608,51 @@ class SimManager:
                 self._handles[name] = (dict(attrs), handle)
                 return handle
         handle = MovementSensorHandle(body, spec)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
+
+    def base_mount_prim(self, name: str) -> Optional[str]:
+        """Prim a sensor framed under base `name` rides on: its chassis_link
+        under its prim_path (an asset base defaults to the asset's, else
+        "chassis"; swerve bases to "base_link"). None when `name` is not a
+        configured base. Raises ValueError for a usd_path / prim_path base with
+        no chassis_link: its root Xform does not move, so there is no body to
+        mount on."""
+        entry = self._handles.get(name)
+        if entry is None or not isinstance(entry[1], BaseHandle):
+            return None
+        attrs = entry[0]
+        root = attrs.get("prim_path") or f"/World/{_prim_name(name)}"
+        if attrs.get("chassis_link"):
+            link = attrs["chassis_link"]
+        elif "swerve_modules" in attrs:
+            link = "base_link"
+        elif attrs.get("asset"):
+            # the chassis body the base drives (the root Xform does not move), as
+            # _create_base_isaac finds it for its markers
+            meta = KNOWN_ASSETS.get(str(attrs["asset"]), {})
+            link = meta.get("chassis_link", "chassis")
+        else:
+            raise ValueError(
+                f'base "{name}" has no asset or chassis_link, so there is no moving '
+                'body to mount on (its root prim does not move): set "chassis_link" '
+                'on the base, or set the sensor\'s "parent_prim"'
+            )
+        return f"{root}/{link}"
+
+    def create_range_sensor(self, name: str, attrs: dict[str, Any]) -> "RangeSensorHandle":
+        from .range_sensor import IsaacRangeSensorHandle, MockRangeSensorHandle, RangeSpec
+
+        self._require_booted()
+        spec = RangeSpec.from_attrs(attrs)
+        if self.mock:
+            handle: "RangeSensorHandle" = MockRangeSensorHandle(spec)
+        else:
+            def build() -> "RangeSensorHandle":
+                self._require_prim(spec.parent_prim)
+                return IsaacRangeSensorHandle(self, spec, name)
+
+            handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)
         return handle
 
