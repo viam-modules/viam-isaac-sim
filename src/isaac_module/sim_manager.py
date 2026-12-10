@@ -2636,8 +2636,9 @@ class SimManager:
         The after hooks run if the reset itself completed, even when a later
         fix-up in ``body`` raises; the error still propagates. If
         ``world.reset()`` itself raised, no reset happened and the after hooks
-        are skipped (``body`` reports this through ``_world_reset_ran``). A reset requested while one is running (a hook that spawns
-        a component, say) is logged and skipped rather than recursed into.
+        are skipped (``body`` reports this through ``_world_reset_ran``), so a
+        before hook is not guaranteed an after hook. A reset requested while
+        one is running (a hook that spawns a component, say) is logged and skipped rather than recursed into.
         Returns True if the reset ran, False if it was skipped as nested."""
         if self._in_reset:
             LOGGER.warning("world reset requested during a world reset; skipping the nested reset")
@@ -2666,8 +2667,12 @@ class SimManager:
 
         Handles may define ``before_world_reset(self, user=False)`` (called
         before world.reset()) and ``on_world_reset(self, user=False)`` (called
-        after the fix-ups, even if they raise). Hooks are isolated from each
-        other; a nested _reset_world from a hook is skipped with a warning and
+        after the fix-ups, even if they raise). The after hook is NOT called
+        when ``world.reset()`` itself raises, so a hook must not rely on
+        before/after pairing: state set in ``before_world_reset`` must also be
+        recoverable without ``on_world_reset``. ``self._in_reset`` is False
+        again once the reset is over (including after a failure), which is
+        how a hook can detect that. Hooks are isolated from each other; a nested _reset_world from a hook is skipped with a warning and
         returns False (True if the reset ran)."""
 
         def body() -> None:
@@ -3487,7 +3492,12 @@ class SimManager:
 
         art = self._isaac.SingleArticulation(prim_path=prim_path, name=name)
         self.world.scene.add(art)
-        _reset_articulation_at_pose(self._reset_world, art, position, orientation)
+        _reset_articulation_at_pose(
+            lambda: self._reset_world_for_spawn("URDF arm spawn"),
+            art,
+            position,
+            orientation,
+        )
         if attrs.get("fixed_base_link"):
             view = getattr(getattr(art, "_articulation_view", None), "_physics_view", None)
             LOGGER.info(
@@ -4574,7 +4584,9 @@ class SimManager:
         damping = float(attrs.get("wheel_drive_damping", SWERVE_WHEEL_DAMPING))
         # ponytail: the reset returns the robot to its spawn pose; fine at boot,
         # a jump if the base is reconfigured mid-session
-        _velocity_drives(root, art, wheels, damping, self._reset_world)
+        _velocity_drives(
+            root, art, wheels, damping, lambda: self._reset_world_for_spawn("swerve drive setup")
+        )
         drive = SwerveDrive(
             modules,
             max_linear_mps=float(attrs.get("max_linear_mps", 0.5)),
