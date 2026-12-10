@@ -836,6 +836,36 @@ def parse_drive_gain(
     return one(raw)
 
 
+def asset_default_gain(attrs: dict[str, Any], meta: dict[str, Any], key: str) -> Any:
+    """The attribute `key` if set (even null), else the known asset's default.
+    The default was tuned against that asset's own USD, so it is skipped when
+    usd_path replaces the USD (a URDF or a custom file that only reuses the
+    joint names)."""
+    if key in attrs:
+        return attrs[key]
+    return None if attrs.get("usd_path") else meta.get(key)
+
+
+_GRIPPER_JOINT_MARKERS = ("finger", "gripper", "knuckle")
+
+
+def _is_gripper_joint(name: str) -> bool:
+    lowered = str(name).lower()
+    return any(marker in lowered for marker in _GRIPPER_JOINT_MARKERS)
+
+
+def drop_gripper_gains(
+    joint_names: Sequence[str], gains: list[float | None] | None
+) -> list[float | None] | None:
+    """Per-joint gains with the gripper joints of an integrated articulation set
+    to None (keep their own gains). Used when the arm's joints are the whole
+    articulation because no joint_names are known."""
+    if gains is None:
+        return None
+    kept = [None if _is_gripper_joint(n) else g for n, g in zip(joint_names, gains)]
+    return None if all(g is None for g in kept) else kept
+
+
 def expand_drive_gain(
     raw: Any, name: str, count: int, joint_names: Sequence[str] | None = None
 ) -> list[float | None] | None:
@@ -1314,6 +1344,7 @@ class SimManager:
         # prim path -> name of the arm that loaded its USD; released on close so a
         # renamed or replacement arm can attach to the articulation left in the stage
         self._arm_usd_owners: dict[str, str] = {}
+        self._arm_gain_attrs: dict[str, dict[str, Any]] = {}
         # Bases that share an articulation with arms. WheeledRobot switches its whole
         # articulation to velocity control (stiffness 0) whenever it initializes, which
         # turns every non-wheel joint into a damper; re-apply their USD gains after resets.
@@ -3492,7 +3523,8 @@ class SimManager:
         """A reconfigure of an existing arm: re-resolve drive_stiffness /
         drive_damping and, if they changed, re-author USD and apply them live.
         Removing a gain attribute does not restore the authored value until a
-        module restart."""
+        module restart, except that a known asset's default (the ur5e damping)
+        is applied again."""
         meta = KNOWN_ASSETS.get(str(attrs.get("asset", "")), {})
         names = handle.joint_names()
         try:
@@ -3511,6 +3543,16 @@ class SimManager:
             if key in attrs and attrs[key] is None and before.get(key) is not None
         ]
         seen[name] = {key: attrs.get(key) for key in gain_keys}
+        restored = [
+            key for key in gain_keys
+            if key not in attrs and before.get(key) is not None
+            and asset_default_gain(attrs, meta, key) is not None
+        ]
+        if restored:
+            LOGGER.info(
+                "arm %r: %s removed on reconfigure; applying the asset default",
+                name, " and ".join(restored),
+            )
         if nulled:
             LOGGER.warning(
                 "arm %r: %s changed to null on reconfigure; the gain already in "
@@ -3665,16 +3707,21 @@ class SimManager:
         """(stiffness, damping) per joint, None where unset. An explicit
         attribute (even null) wins over the asset default."""
         count = len(joint_names)
-        return (
+        gains = (
             expand_drive_gain(
-                attrs.get("drive_stiffness", meta.get("drive_stiffness")),
+                asset_default_gain(attrs, meta, "drive_stiffness"),
                 "drive_stiffness", count, joint_names,
             ),
             expand_drive_gain(
-                attrs.get("drive_damping", meta.get("drive_damping")),
+                asset_default_gain(attrs, meta, "drive_damping"),
                 "drive_damping", count, joint_names,
             ),
         )
+        if not (attrs.get("joint_names") or meta.get("joint_names")):
+            # the arm is the whole articulation: leave an integrated gripper's
+            # joints (franka fingers) on their own gains
+            gains = tuple(drop_gripper_gains(joint_names, g) for g in gains)
+        return gains
 
     def _author_arm_drives(
         self,
@@ -3829,8 +3876,8 @@ class SimManager:
                 # the Viam frame, not the USD root pose with its base_yaw_offset_deg
                 base_position=to_vec3(attrs.get("position")),
                 base_orientation=attrs.get("orientation_wxyz"),
-                drive_stiffness=attrs.get("drive_stiffness", meta.get("drive_stiffness")),
-                drive_damping=attrs.get("drive_damping", meta.get("drive_damping")),
+                drive_stiffness=asset_default_gain(attrs, meta, "drive_stiffness"),
+                drive_damping=asset_default_gain(attrs, meta, "drive_damping"),
             )
         except ValueError as exc:
             raise ValueError(f"arm {name!r}: {exc}") from exc
@@ -4819,6 +4866,7 @@ class SimManager:
         articulation stays in the stage (and in _arm_articulations) for the next
         arm that names its prim_path."""
         self.remove_handle(name)
+        self.__dict__.get("_arm_gain_attrs", {}).pop(name, None)
         for prim_path, owner in list(self._arm_usd_owners.items()):
             if owner == name:
                 del self._arm_usd_owners[prim_path]
@@ -5237,6 +5285,13 @@ class IsaacArmHandle(ArmHandle):
         self._drive_damping = expand_drive_gain(
             drive_damping, "drive_damping", count, self._joint_names
         )
+        if not joint_names:
+            self._drive_stiffness = drop_gripper_gains(
+                self._joint_names, self._drive_stiffness
+            )
+            self._drive_damping = drop_gripper_gains(
+                self._joint_names, self._drive_damping
+            )
         self.apply_drive_gains()
         self._target: list[float] | None = (
             list(initial_target) if initial_target is not None else None
@@ -5715,11 +5770,11 @@ class MockArmHandle(ArmHandle):
             else tuple(f"joint{index + 1}" for index in range(dof))
         )
         self._drive_stiffness = expand_drive_gain(
-            attrs.get("drive_stiffness", meta.get("drive_stiffness")),
+            asset_default_gain(attrs, meta, "drive_stiffness"),
             "drive_stiffness", dof, self._joint_names,
         )
         self._drive_damping = expand_drive_gain(
-            attrs.get("drive_damping", meta.get("drive_damping")),
+            asset_default_gain(attrs, meta, "drive_damping"),
             "drive_damping", dof, self._joint_names,
         )
         raw_acceleration_limit = attrs.get("max_joint_deg_s2")

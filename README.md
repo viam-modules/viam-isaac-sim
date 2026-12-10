@@ -394,13 +394,16 @@ drives; `dynamics_metadata` reports each joint's `drive_type` (`force` or
 `acceleration`). Both can be changed by reconfiguring the arm: the new values
 are written to USD and applied live (removing an attribute, or setting it to
 `null`, does not restore the authored value until the module restarts; a reconfigure
-that changes a gain to `null` logs a warning and keeps that gain in effect). They apply to this arm's joints only (arms can share an
-articulation), are written to USD so a world reset keeps them, and are
+that changes a gain to `null` logs a warning and keeps that gain in effect. The one
+exception is the `ur5e` default: removing `drive_damping` applies that default
+again live and logs it, while `null` still keeps the gain in effect). They apply to this arm's joints only (arms can share an
+articulation; on an arm with no known `joint_names`, such as `franka`, joints
+whose names contain `finger`, `gripper` or `knuckle` keep their own gains), are written to USD so a world reset keeps them, and are
 reapplied to the live controller after every reset; `dynamics_metadata`
 reports the values in effect. **UR5e default changed:** `ur5e` now defaults to
 `drive_damping` `[2000, 2000, 2000, 800, 800, 200]` (keyed by joint name, so a
 `joint_names` subset or reorder still gets each joint's own value) and keeps its
-authored stiffness. Set `"drive_damping": null` to disable that default. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
+authored stiffness. Set `"drive_damping": null` to disable that default. The default applies only to the asset's own USD: with a `usd_path` (a URDF or a custom USD) it is not applied. Isaac's UR5e USD authors damping `[21.7, 23.6, 234.5, 90.4, 3.5,
 0.25]` against stiffness up to 5e5, so joints ring and moves report "did not
 converge ... stuck joints" even at 30 deg/s. Measured with a Robotiq 2F-85 in the
 simulation sandbox, this damping passed a rail + UR5e machine-tending cell twice (4 of

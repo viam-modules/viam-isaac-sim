@@ -387,3 +387,68 @@ def test_reset_applies_gains_in_a_separate_pass():
     manager.world = SimpleNamespace(reset=lambda: None)
     manager._reset_world()
     assert order == ["refresh", "refresh", "apply", "apply"]
+
+
+def test_ur5e_default_skipped_when_usd_path_overrides_the_asset(monkeypatch):
+    _, art = _spawn({"asset": "ur5e", "usd_path": "/x.urdf"}, monkeypatch)
+    assert art.controller.kds.reshape(-1).tolist() == [1.0] * 6
+    assert MockArmHandle(
+        SimpleNamespace(), "a", {"asset": "ur5e", "usd_path": "/x.usd"}
+    ).drive_gains() == (None, None)
+    explicit = MockArmHandle(
+        SimpleNamespace(), "a", {"asset": "ur5e", "usd_path": "/x.usd", "drive_damping": 5}
+    )
+    assert explicit.drive_gains()[1] == [5.0] * 6
+    _, art = _spawn({"asset": "ur5e"}, monkeypatch)  # stock USD still gets it
+    assert art.controller.kds.reshape(-1)[0] == 2000.0
+
+
+FRANKA = [f"panda_joint{i}" for i in range(1, 8)] + ["panda_finger_joint1", "panda_finger_joint2"]
+
+
+def test_scalar_gain_skips_gripper_joints_without_joint_names():
+    art = _Art(FRANKA)
+    arm = _handle(art, None, drive_stiffness=500.0, drive_damping=40)
+    assert art.controller.kps.reshape(-1).tolist() == [500.0] * 7 + [7.0] * 2
+    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 7 + [1.0] * 2
+    assert arm.drive_gains()[1][-2:] == [None, None]
+    explicit = _Art(FRANKA)
+    _handle(explicit, FRANKA, drive_damping=40)  # explicit joint_names are honoured
+    assert explicit.controller.kds.reshape(-1).tolist() == [40.0] * 9
+
+
+def test_manager_gains_skip_gripper_joints_without_joint_names():
+    stiffness, damping = SimManager._arm_drive_gains({"drive_damping": 40}, {}, FRANKA)
+    assert stiffness is None and damping == [40.0] * 7 + [None, None]
+    _, damping = SimManager._arm_drive_gains(
+        {"joint_names": FRANKA, "drive_damping": 40}, {}, FRANKA
+    )
+    assert damping == [40.0] * 9
+
+
+def test_removing_ur5e_damping_applies_default_and_logs(monkeypatch):
+    arm = _handle(_Art(), UR, drive_damping=50.0)
+    manager = object.__new__(SimManager)
+    manager.mock = True
+    manager._isaac = None
+    manager._handles = {"a": ({"asset": "ur5e", "drive_damping": 50.0}, arm)}
+    infos = []
+    monkeypatch.setattr(sim_manager.LOGGER, "info", lambda *a, **k: infos.append(a))
+    manager._update_arm_gains("a", {"asset": "ur5e"}, arm)
+    assert arm.drive_gains()[1] == [2000.0, 2000.0, 2000.0, 800.0, 800.0, 200.0]
+    assert len(infos) == 1 and "drive_damping" in infos[0][2]
+    manager._update_arm_gains("a", {"asset": "ur5e"}, arm)
+    assert len(infos) == 1
+
+
+def test_remove_arm_clears_the_null_warning_state(monkeypatch):
+    arm = _handle(_Art(), UR, drive_stiffness=100.0)
+    manager = object.__new__(SimManager)
+    manager.mock = True
+    manager._isaac = None
+    manager._arm_usd_owners = {}
+    manager._handles = {"a": ({"drive_stiffness": 100.0}, arm)}
+    manager._update_arm_gains("a", {"drive_stiffness": None}, arm)
+    assert "a" in manager._arm_gain_attrs
+    manager.remove_arm("a")
+    assert "a" not in manager._arm_gain_attrs
