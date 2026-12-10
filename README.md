@@ -237,6 +237,20 @@ Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
 
+### World-reset hooks
+
+A handle can define `before_world_reset(self, user=False)` (called before
+`world.reset()`) and `on_world_reset(self, user=False)` (called after the
+reset and its fix-ups). `user` is True for the `reset` command and False for
+resets a component spawn needs. A failing hook is logged and the others still
+run. A reset requested from inside a hook is skipped with a warning.
+
+If `world.reset()` itself raises, `on_world_reset` is not called, so a hook
+must not rely on before/after pairing: state set in `before_world_reset` has
+to be recoverable without the after hook. `SimManager._in_reset` is False again
+once the reset is over, including after a failure, which is how a hook can
+detect that.
+
 ### Lighting
 
 `lighting` adds lights to the world. It takes the same config as the
