@@ -2,6 +2,7 @@
 error, in every order the app can save them; a failed props update leaves
 nothing behind; a stage rebuild forgets obstacles that did not re-attach."""
 
+import math
 import threading
 
 import pytest
@@ -72,25 +73,46 @@ def test_arm_gains_and_speed_in_one_save(sim):
     assert set(stiffness) == {500.0} and set(damping) == {20.0}
 
 
+def _handle_limit(arm):
+    return getattr(arm._handle, "_max_joint_rad_s", None)
+
+
 @pytest.mark.parametrize(
-    "key,value",
+    "key,value,read,expected",
     [
-        ("move_timeout_sec", 5),
-        ("max_joint_deg_s", 30),
-        ("max_joint_deg_s2", 60),
-        ("is_moving_velocity_threshold_rad_s", 0.01),
-        ("drive_stiffness", 500),
-        ("drive_damping", 20),
-        ("path_tolerance_delta_deg", 0.5),
-        ("path_max_step_deg", 2),
-        ("robot_control_freq_hz", 50),
-        ("planning_geometry", "box"),
+        ("move_timeout_sec", 5, lambda a: a._move_timeout, 5),
+        ("max_joint_deg_s", 30, _handle_limit, math.radians(30)),
+        (
+            "max_joint_deg_s2",
+            60,
+            lambda a: a._handle._max_joint_acceleration_rad_s2,
+            math.radians(60),
+        ),
+        (
+            "is_moving_velocity_threshold_rad_s",
+            0.02,
+            lambda a: a._handle._is_moving_velocity_threshold_rad_s,
+            0.02,
+        ),
+        ("drive_stiffness", 500, lambda a: set(a._handle.drive_gains()[0]), {500.0}),
+        ("drive_damping", 20, lambda a: set(a._handle.drive_gains()[1]), {20.0}),
+        (
+            "path_tolerance_delta_deg",
+            0.5,
+            lambda a: a._tolerance_rad,
+            math.radians(0.5),
+        ),
+        ("path_max_step_deg", 2, lambda a: a._max_step_rad, math.radians(2)),
+        ("robot_control_freq_hz", 50, lambda a: a._control_period, 0.02),
+        ("planning_geometry", "shapes", lambda a: a._attrs["planning_geometry"], "shapes"),
     ],
 )
-def test_arm_live_attribute(sim, key, value):
+def test_arm_live_attribute(sim, key, value, read, expected):
     arm = _make(IsaacArm, "arm", ARM)
+    handle = arm._handle
     arm.reconfigure(_cfg("arm", {**ARM, key: value}), {})
-    assert arm._handle is sim._handles["arm"][1]
+    assert arm._handle is handle
+    assert read(arm) == pytest.approx(expected) if not isinstance(expected, (set, str)) else read(arm) == expected
     assert sim._handles["arm"][0][key] == value
 
 
@@ -110,6 +132,29 @@ def test_arm_speed_with_every_runtime_key_at_once(sim):
         {},
     )
     assert arm._move_timeout == 5
+    handle = arm._handle
+    assert handle._max_joint_rad_s == pytest.approx(math.radians(30))
+    assert handle._max_joint_acceleration_rad_s2 == pytest.approx(math.radians(60))
+    assert set(handle.drive_gains()[1]) == {20.0}
+
+
+def test_arm_gain_failure_leaves_the_speed_alone(sim, monkeypatch):
+    arm = _make(IsaacArm, "arm", ARM)
+    handle = arm._handle
+    with pytest.raises(ValueError):
+        arm.reconfigure(
+            _cfg("arm", {**ARM, "max_joint_deg_s": 30, "drive_stiffness": -1}), {}
+        )
+    assert getattr(handle, "_max_joint_rad_s", None) is None
+    assert "max_joint_deg_s" not in sim._handles["arm"][0]
+    arm.reconfigure(_cfg("arm", {**ARM, "max_joint_deg_s": 30}), {})
+    assert handle._max_joint_rad_s == pytest.approx(math.radians(30))
+
+
+def test_arm_speed_limit_removed_live(sim):
+    arm = _make(IsaacArm, "arm", {**ARM, "max_joint_deg_s": 30})
+    arm.reconfigure(_cfg("arm", ARM), {})
+    assert _handle_limit(arm) is None
 
 
 # --- gripper ---
@@ -154,16 +199,23 @@ def test_suction_pick_limits_apply_live(sim):
 
 
 def test_base_live_attributes(sim):
-    base = _make(IsaacBase, "base", {"asset": "jetbot"})
-    for key, value in [
-        ("move_timeout_sec", 5),
-        ("max_linear_mps", 0.3),
-        ("max_angular_rps", 1.0),
-        ("kinematics", "differential"),
+    attrs = {"asset": "jackal"}
+    base = _make(IsaacBase, "base", attrs)
+    handle = base._handle
+    for edit in [
+        {"move_timeout_sec": 5},
+        {"max_linear_mps": 0.3},
+        {"max_angular_rps": 1.0},
+        {"closed_loop": False},
+        {"kinematics": "ackermann", "min_turning_radius_m": 1.5},
+        {"kinematics": "ackermann", "min_turning_radius_m": 2.5},
     ]:
-        attrs = {"asset": "jetbot", key: value}
+        attrs = {"asset": "jackal", **edit}
         base.reconfigure(_cfg("base", attrs), {})
-        assert base._handle is sim._handles["base"][1]
+        assert base._handle is handle
+        assert base._attrs.get("closed_loop") == edit.get("closed_loop")
+    assert base._turning_radius == 2.5
+    assert base._attrs["kinematics"] == "ackermann"
 
 
 def test_base_speed_limits_take_the_new_values(sim):
@@ -192,11 +244,15 @@ def test_base_speed_limits_take_the_new_values(sim):
 def test_camera_live_attribute(sim, key, value):
     base_attrs = {"position": [0, 0, 1], "depth": True}
     camera = _make(IsaacCamera, "cam", base_attrs)
+    handle = camera._handle
     camera.reconfigure(_cfg("cam", {**base_attrs, key: value}), {})
+    assert camera._handle is handle
     if key == "max_depth_m":
         assert camera._max_depth_m == 2.0
-    if key == "depth_first":
+    elif key == "depth_first":
         assert camera._depth_first
+    else:
+        assert sim._handles["cam"][0][key] == value
 
 
 # --- props ---
@@ -245,6 +301,36 @@ def test_a_failed_respawn_of_a_changed_prop_can_be_retried(sim, monkeypatch):
     sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, moved]))
     assert sim._prop_specs["nut"]["position"] == [0.5, 0.5, 0.02]
     assert "nut" in sim._bodies
+
+
+def test_a_failed_update_rolls_back_a_prop_spawned_before_the_failure(sim, monkeypatch):
+    _fail_nut(sim, monkeypatch)
+    bolt = {"name": "bolt", "mass": 0.03, "position": [0.2, 0.3, 0.02]}
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, bolt, NUT]))
+    assert "bolt" not in sim._bodies and "bolt" not in sim._prop_specs
+
+
+def test_reverting_after_a_failed_update_restores_a_changed_prop(sim, monkeypatch):
+    real = _fail_nut(sim, monkeypatch)
+    moved_peg = {**PEG, "position": [0.4, 0.4, 0.02]}
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, moved_peg, NUT]))
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))  # the old config
+    assert "peg" in sim._bodies
+    assert sim._prop_specs["peg"]["position"] == [0.1, 0.2, 0.02]
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))  # settled again
+    assert not sim._props_dirty
+
+
+def test_reverting_after_a_failed_update_restores_a_removed_prop(sim, monkeypatch):
+    real = _fail_nut(sim, monkeypatch)
+    with pytest.raises(RuntimeError, match="bad usd"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, NUT]))  # peg removed
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
+    assert "peg" in sim._bodies and "peg" in sim._prop_specs
 
 
 # --- obstacles ---

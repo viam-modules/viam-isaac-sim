@@ -1560,6 +1560,9 @@ class SimManager:
         # a stage rebuild failed part way: the next world reconfigure rebuilds
         # again, even with a config equal to the one recorded
         self._rebuild_failed = False
+        # a props update failed part way: the next world reconfigure applies
+        # the props again, even with a config equal to the one recorded
+        self._props_dirty = False
         # prim path -> SingleArticulation, so several arm components can each
         # drive a joint subset of one articulation (e.g. a humanoid)
         self._arm_articulations: dict[str, Any] = {}
@@ -1630,7 +1633,9 @@ class SimManager:
         """Boot the simulator once. Later, apply what a running sim can take
         (props, timing, lighting, kit settings); the rest needs a restart."""
         if self._booted.is_set():
-            if self.cfg is not None and (self.cfg != cfg or self._rebuild_failed):
+            if self.cfg is not None and (
+                self.cfg != cfg or self._rebuild_failed or self._props_dirty
+            ):
                 self._reconfigure_world(self.cfg, cfg)
             return
         if self._boot_error is not None:
@@ -1901,8 +1906,8 @@ class SimManager:
             )
 
         def apply() -> None:
-            # ponytail: a spawn that fails part way leaves the props applied so
-            # far; the error names the prop, and a restart rebuilds from config
+            # a spawn that fails part way is rolled back below; the props it
+            # had already removed stay gone, so the next update re-applies
             for name in removed | changed:
                 self._remove_prop(name)
                 self._prop_specs.pop(name, None)
@@ -1916,6 +1921,7 @@ class SimManager:
                     else:
                         self._spawn_prop(specs[name])
             except BaseException:
+                self._props_dirty = True
                 # cfg keeps the old props, so leave no spec behind for a name
                 # that is not (fully) spawned: a retry or a corrected config
                 # then sees it as new instead of "already in use"
@@ -1932,6 +1938,7 @@ class SimManager:
 
         start = time.perf_counter()
         self.run(apply, timeout=120.0)
+        self._props_dirty = False
         LOGGER.info(
             "props updated in %.1fs: added %s, removed %s, respawned %s",
             time.perf_counter() - start,
@@ -4249,10 +4256,11 @@ class SimManager:
             old_attrs, handle = entry
             changed = self._spawn_changes(old_attrs, attrs) - self._ARM_RUNTIME_KEYS
             if changed and changed <= self._ARM_LIVE_KEYS:
-                self.run(lambda: handle.apply_live_attrs(attrs))
-                # gains edited in the same save apply too (before the cache
-                # moves on: they judge usd_path by the spawn attributes)
+                # gains first: a gain that does not resolve fails the save
+                # before any limit changes (and they judge usd_path by the
+                # spawn attributes, so before the cache moves on)
                 self._update_arm_gains(name, attrs, handle)
+                self.run(lambda: handle.apply_live_attrs(attrs))
                 self._handles[name] = (dict(attrs), handle)
                 return handle
         if self.mock:
@@ -7289,11 +7297,32 @@ class IsaacArmHandle(ArmHandle):
         self._trajectory_future: Future[None] | None = None
         self._trajectory_attached = False
         self._ramp_callback_name = f"arm_ramp_{id(self)}"
+        self._ramp_attached = False
         if self._max_joint_rad_s is not None:
-            # Never detached: handles live as long as the module.
-            self._sim.world.add_physics_callback(
-                self._ramp_callback_name, self._on_ramp_step
-            )
+            self._attach_ramp()
+
+    def _attach_ramp(self) -> None:
+        self._sim.world.add_physics_callback(
+            self._ramp_callback_name, self._on_ramp_step
+        )
+        self._ramp_attached = True
+
+    def apply_live_attrs(self, attrs: Mapping[str, Any]) -> None:
+        """Sim thread: take new limits. A speed limit that appears starts the
+        ramp that moves the arm; one that goes away stops it and drives the
+        pending target directly."""
+        super().apply_live_attrs(attrs)
+        limited = self._max_joint_rad_s is not None
+        if limited and not self._ramp_attached:
+            if self._target is not None and self._commanded is None:
+                self._commanded = self._positions_on_sim_thread()
+            self._attach_ramp()
+        elif not limited and self._ramp_attached:
+            self._sim.world.remove_physics_callback(self._ramp_callback_name)
+            self._ramp_attached = False
+            if self._target is not None:
+                self._commanded = list(self._target)
+                self._apply_commanded()
 
     def joint_names(self) -> tuple[str, ...]:
         return self._joint_names
@@ -7382,7 +7411,12 @@ class IsaacArmHandle(ArmHandle):
 
     def _on_ramp_step(self, step_size: float) -> None:
         commanded, target = self._commanded, self._target
-        if commanded is None or target is None or commanded == target:
+        if (
+            self._max_joint_rad_s is None
+            or commanded is None
+            or target is None
+            or commanded == target
+        ):
             return
         try:
             self._commanded = ramp_toward(

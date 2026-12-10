@@ -130,3 +130,58 @@ def test_reset_world_clears_ramp_state_before_resetting():
     mgr._handles["arm"] = ({}, h)
     mgr._reset_world()
     assert seen == [(None, None)]  # cleared before world.reset ran
+
+
+def test_a_limit_added_live_ramps_the_target_to_the_arm():
+    sim, art, h = _handle()  # spawned with no limit
+    assert sim.world.callbacks == {}
+    h.apply_live_attrs({"max_joint_deg_s": 60.0})
+    h.set_joint_targets([math.radians(30), 0.0])
+    step = sim.world.callbacks[f"arm_ramp_{id(h)}"]
+    step(0.1)
+    assert art.actions[-1].joint_positions.tolist() == pytest.approx(
+        [math.radians(6), 0.0]
+    )
+    for _ in range(10):
+        step(0.1)
+    assert art.actions[-1].joint_positions.tolist() == pytest.approx(
+        [math.radians(30), 0.0]
+    )
+
+
+def test_a_limit_added_live_over_an_applied_target_keeps_it():
+    sim, art, h = _handle()
+    h.set_joint_targets([0.5, 0.0])  # applied at once, no limit
+    h.apply_live_attrs({"max_joint_deg_s": 60.0})
+    sim.world.callbacks[f"arm_ramp_{id(h)}"](0.1)
+    assert art.actions[-1].joint_positions.tolist() == pytest.approx([0.5, 0.0])
+
+
+def test_a_limit_changed_live_changes_the_step():
+    sim, art, h = _handle(max_joint_deg_s=60.0)
+    h.apply_live_attrs({"max_joint_deg_s": 30.0})
+    h.set_joint_targets([math.radians(30), 0.0])
+    step = sim.world.callbacks[f"arm_ramp_{id(h)}"]
+    step(0.1)
+    assert art.actions[-1].joint_positions.tolist() == pytest.approx(
+        [math.radians(3), 0.0]
+    )
+    assert len(sim.world.callbacks) == 1  # not attached twice
+
+
+def test_a_limit_removed_live_mid_move_applies_the_target(caplog):
+    sim, art, h = _handle(max_joint_deg_s=60.0)
+    h.set_joint_targets([math.radians(30), 0.0])
+    step = sim.world.callbacks[f"arm_ramp_{id(h)}"]
+    step(0.1)
+    h.apply_live_attrs({})
+    assert sim.world.callbacks == {}
+    assert art.actions[-1].joint_positions.tolist() == pytest.approx(
+        [math.radians(30), 0.0]
+    )
+    assert h._commanded == h._target
+    with caplog.at_level("ERROR"):
+        step(0.1)  # a step already in flight is a no-op
+    assert "ramp step failed" not in caplog.text
+    h.set_joint_targets([0.0, 0.0])  # and later moves apply directly
+    assert art.actions[-1].joint_positions.tolist() == pytest.approx([0.0, 0.0])
