@@ -12,6 +12,7 @@ from viam.utils import dict_to_struct
 from isaac_module import sim_manager
 from isaac_module.models.arm import IsaacArm
 from isaac_module.sim_manager import (
+    asset_default_gain,
     KNOWN_ASSETS,
     MockArmHandle,
     SimManager,
@@ -538,3 +539,30 @@ def test_remove_arm_clears_the_null_warning_state(monkeypatch):
     assert "a" in manager._arm_gain_attrs
     manager.remove_arm("a")
     assert "a" not in manager._arm_gain_attrs
+
+
+def test_arm_naming_a_gripper_asset_gets_no_default_gain(monkeypatch):
+    for asset in ("lite6_gripper", "g2"):
+        assert KNOWN_ASSETS[asset]["drive_damping"] and KNOWN_ASSETS[asset]["drive_stiffness"]
+        assert asset_default_gain({"asset": asset}, KNOWN_ASSETS[asset], "drive_damping") is None
+        assert asset_default_gain({"asset": asset}, KNOWN_ASSETS[asset], "drive_stiffness") is None
+        # an explicit attribute still wins
+        assert asset_default_gain(
+            {"asset": asset, "drive_damping": 7}, KNOWN_ASSETS[asset], "drive_damping"
+        ) == 7
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    arm, _ = _spawn({"asset": "lite6_gripper"}, monkeypatch)
+    assert arm.drive_gains() == (None, None) and not warnings
+    mock = MockArmHandle(SimpleNamespace(), "a", {"asset": "lite6_gripper"})
+    assert mock.drive_gains() == (None, None)
+
+
+def test_mock_franka_scalar_gain_warns_once_like_real(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    MockArmHandle(SimpleNamespace(), "a", {"asset": "franka", "drive_damping": 40})
+    assert len(warnings) == 1 and "may include gripper" in warnings[0][0]
+    MockArmHandle(SimpleNamespace(), "b", {"asset": "franka"})
+    MockArmHandle(SimpleNamespace(), "c", {"asset": "ur3e", "drive_damping": 40})
+    assert len(warnings) == 1

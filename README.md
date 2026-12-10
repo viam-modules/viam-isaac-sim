@@ -401,9 +401,15 @@ articulation; on an arm with no `joint_names` from config or from a known
 asset (`franka`, for one, has none, so its arm is every DOF of the articulation,
 fingers included), a gain reaches every DOF of the articulation, which may
 include gripper joints, and the module logs a warning once: set `joint_names`
-(for `franka`, `panda_joint1` to `panda_joint7`) to restrict it. A list must
+(for `franka`, `panda_joint1` to `panda_joint7`) to restrict it; that also makes
+the arm 7 joints, so a 9-value target is then rejected, and on a running arm it
+needs a module restart. A list must
 have one value per joint the arm drives, else the config is
-rejected (at validation when the joint order is known, otherwise at spawn)), are written to USD so a world reset keeps them, and are
+rejected (at validation when the joint order is known, otherwise at spawn). A
+`franka` arm without `joint_names` has 9 joints on a real articulation but 6 in
+mock unless `mock_dof` is set, so a list for it can match only one of the two:
+use a scalar, or set `joint_names` (or `mock_dof: 9`) so both agree. Gains of a
+gripper asset such as `lite6_gripper` or `g2` are never an arm's default), are written to USD so a world reset keeps them, and are
 reapplied to the live controller after every reset; `dynamics_metadata`
 reports the values in effect. **UR5e default changed:** `ur5e` now defaults to
 `drive_damping` `[2000, 2000, 2000, 800, 800, 200]` (keyed by joint name, so a

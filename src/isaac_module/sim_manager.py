@@ -840,10 +840,23 @@ def asset_default_gain(attrs: dict[str, Any], meta: dict[str, Any], key: str) ->
     """The attribute `key` if set (even null), else the known asset's default.
     The default was tuned against that asset's own USD, so it is skipped when
     usd_path replaces the USD (a URDF or a custom file that only reuses the
-    joint names)."""
+    joint names), and gripper assets' gains are never an arm's default."""
     if key in attrs:
         return attrs[key]
-    return None if attrs.get("usd_path") else meta.get(key)
+    # a gripper asset's own gains (lite6_gripper, g2) are for the gripper
+    # component, not for an arm that names the asset
+    if attrs.get("usd_path") or meta.get("kind") == "gripper":
+        return None
+    return meta.get(key)
+
+
+def _log_unrestricted_gains(arm: str, joint_names: Sequence[str]) -> None:
+    LOGGER.warning(
+        "arm %r: drive_stiffness/drive_damping apply to every DOF of the "
+        "articulation (%s), which may include gripper joints; set joint_names "
+        "to restrict them to the arm's joints",
+        arm, ", ".join(joint_names),
+    )
 
 
 def expand_drive_gain(
@@ -5330,12 +5343,7 @@ class IsaacArmHandle(ArmHandle):
         ):
             return
         self._warned_unrestricted_gains = True
-        LOGGER.warning(
-            "arm %r: drive_stiffness/drive_damping apply to every DOF of the "
-            "articulation (%s), which may include gripper joints; set joint_names "
-            "to restrict them to the arm's joints",
-            self._prim_path, ", ".join(self._joint_names),
-        )
+        _log_unrestricted_gains(self._prim_path, self._joint_names)
 
     def apply_drive_gains(self) -> None:
         """Set this arm's drive_stiffness/drive_damping on its own DOF indices
@@ -5773,6 +5781,12 @@ class MockArmHandle(ArmHandle):
             asset_default_gain(attrs, meta, "drive_damping"),
             "drive_damping", dof, self._joint_names,
         )
+        if (
+            not attrs.get("joint_names")
+            and not meta.get("joint_names")
+            and (self._drive_stiffness is not None or self._drive_damping is not None)
+        ):
+            _log_unrestricted_gains(name, self._joint_names)
         raw_acceleration_limit = attrs.get("max_joint_deg_s2")
         self._max_joint_acceleration_rad_s2 = (
             math.radians(float(raw_acceleration_limit))
