@@ -790,13 +790,43 @@ def test_failed_reconfigure_keeps_the_running_spawner():
     old.on_step(0.1)  # and still stepping
 
 
-def test_create_spawner_does_not_close_a_foreign_handle_of_the_same_name():
+def test_create_spawner_refuses_a_foreign_handle_of_the_same_name():
     m = sim_manager(True)
     closed = []
     foreign = SimpleNamespace(close=lambda: closed.append(True))
     m._handles["feed"] = ({}, foreign)
-    m.create_spawner("feed", attrs())
-    assert closed == []
+    with pytest.raises(TypeError, match="not a spawner"):
+        m.create_spawner("feed", attrs())
+    assert closed == [] and m._handles["feed"][1] is foreign and m._step_callbacks == {}
+
+
+@pytest.mark.parametrize("user", [True, False])
+def test_failed_world_reset_does_not_stop_the_spawner(user, caplog):
+    m = sim_manager(True)
+
+    def boom():
+        raise RuntimeError("physics view invalid")
+
+    m.world = SimpleNamespace(reset=boom)
+    handle = m.create_spawner("feed", attrs(interval_s=1))
+    name, _ = handle.spawn_now(force=True)
+    m._mock_prop_poses[name]["position"] = (3.0, 3.0, 0.5)  # off the infeed
+    m._reset_world = SimManager._reset_world.__get__(m)
+    with pytest.raises(RuntimeError, match="physics view invalid"):
+        m._reset_world(user=user)
+    assert not m._in_reset
+    cb = m._step_callbacks["feed_spawner"]
+    before = handle.readings()["spawned"]
+    for _ in range(20):
+        cb(0.5)
+    assert handle.readings()["spawned"] > before
+    assert caplog.text.count("the world reset failed") == 1
+    # and a live parcel carried into the floor is despawned again
+    for i in list(handle.core._live):
+        m._mock_prop_poses[f"feed_{i}"]["position"] = (0.0, 0.0, -5.0)
+    for _ in range(4):
+        cb(0.1)
+    assert all(handle.core.backend.pose(i)[0][2] > -5.0 for i in handle.core._live)
 
 
 def test_step_during_a_user_reset_does_not_spawn_a_parcel_that_is_then_parked():
@@ -824,6 +854,32 @@ def test_despawn_box_containing_spawn_pose_is_refused():
     assert len(parse_config("feed", attrs(despawn=[below, beside])).despawn) == 2
 
 
+def test_despawn_box_check_includes_the_spawn_clearance():
+    # the tallest class is 0.2 high: its centre is 0.5 + 0.1 + clearance
+    just_above = {"center": [1.0, 2.0, 0.7], "size": [1.0, 1.0, 0.2 - 0.0002]}  # bottom 0.6001
+    with pytest.raises(ValueError, match="despawn box contains spawn_pose"):
+        parse_config("feed", attrs(despawn=[just_above]))
+    clear = {"center": [1.0, 2.0, 0.7], "size": [1.0, 1.0, 0.2 - 0.002]}  # bottom 0.601
+    assert len(parse_config("feed", attrs(despawn=[clear])).despawn) == 1
+
+
+def test_despawn_box_between_two_classes_centre_heights_is_accepted():
+    classes = [
+        {"name": "flat", "size_m": [[0.2, 0.2], [0.2, 0.2], [0.1, 0.1]], "mass_kg": [1, 1]},
+        {"name": "tall", "size_m": [[0.2, 0.2], [0.2, 0.2], [0.5, 0.5]], "mass_kg": [1, 1]},
+    ]
+    # centres sit at 0.55 and 0.75: a thin box at 0.65 holds neither
+    gap = {"center": [1.0, 2.0, 0.65], "size": [1.0, 1.0, 0.05]}
+    config = parse_config("feed", attrs(classes=classes, despawn=[gap]))
+    s = Spawner(config, FakeBackend(), [f"feed_{i}" for i in range(3)])
+    for _ in range(12):
+        s.on_step(1.0)
+    assert s.readings()["active"] == s.readings()["spawned"] > 0
+    on_flat = {"center": [1.0, 2.0, 0.55], "size": [1.0, 1.0, 0.05]}
+    with pytest.raises(ValueError, match="despawn box contains spawn_pose"):
+        parse_config("feed", attrs(classes=classes, despawn=[on_flat]))
+
+
 def test_world_state_obstacles_show_live_parcels_only_at_their_drawn_size():
     m = sim_manager(True)
     handle = m.create_spawner("feed", attrs(pool_size=3))
@@ -831,12 +887,13 @@ def test_world_state_obstacles_show_live_parcels_only_at_their_drawn_size():
     name, _ = handle.spawn_now()
     obstacles = m.world_state_obstacles()
     assert [o.name for o in obstacles] == [name]
-    slot = handle.core.slots[0]
+    live = next(iter(handle.core._live.values()))
     assert tuple(obstacles[0].position[:2]) == pytest.approx((1.0, 2.0))
+    assert obstacles[0].collider.kind == "box"
+    assert tuple(obstacles[0].collider.dims_m) == pytest.approx(tuple(live.size))
+    assert m._prop_specs[name]["scale"] == pytest.approx(list(live.size))
     handle.clear()
     assert m.world_state_obstacles() == []
-    assert slot  # drawn size is the spec's scale
-    assert m._prop_specs[name]["scale"] == list(slot.size)
 
 
 def test_despawning_a_parcel_held_by_a_suction_gripper_releases_it_first():

@@ -209,16 +209,25 @@ def parse_config(name: str, attrs: dict[str, Any]) -> SpawnerConfig:
         raise ValueError(f"{name}: start_paused must be true or false")
     classes = parse_classes(name, attrs.get("classes"))
     despawn = parse_despawn(name, attrs.get("despawn", []))
-    # a parcel's centre sits half its height above the spawn surface: a box
-    # that holds a possible centre would return every parcel to the pool at once
-    low_z = position[2] + min(c.size[2][0] for c in classes) / 2
-    high_z = position[2] + max(c.size[2][1] for c in classes) / 2
+    # a parcel's centre sits half its height (plus the clearance) above the
+    # spawn surface: a box that holds a possible centre would return every
+    # parcel of that class to the pool at once. Each class has its own range of
+    # centre heights; the gaps between classes' ranges are not possible centres.
+    centres = [
+        (
+            position[2] + c.size[2][0] / 2 + SPAWN_CLEARANCE_M,
+            position[2] + c.size[2][1] / 2 + SPAWN_CLEARANCE_M,
+        )
+        for c in classes
+    ]
     for box in despawn:
         if (
             abs(position[0] - box.center[0]) <= box.half[0]
             and abs(position[1] - box.center[1]) <= box.half[1]
-            and low_z <= box.center[2] + box.half[2]
-            and high_z >= box.center[2] - box.half[2]
+            and any(
+                low <= box.center[2] + box.half[2] and high >= box.center[2] - box.half[2]
+                for low, high in centres
+            )
         ):
             raise ValueError(
                 f"{name}: a despawn box contains spawn_pose, so every new parcel would "
@@ -288,6 +297,7 @@ class Spawner:
         ground: bool = False,
         seed: int | None = None,
         min_edge: float = 0.0,
+        in_reset: Callable[[], bool] | None = None,
     ) -> None:
         """Authors the shelf (no ground plane only), the orphan slots and every
         pool slot through `backend` (physics edits: creation time only).
@@ -296,7 +306,9 @@ class Spawner:
         indices past the pool, each in its own cell). `lane` keeps this
         spawner's grid clear of other spawners'; `ground` says the world has a
         ground plane to rest on; `seed` is the stream when the config has none;
-        `min_edge` is the widest leftover orphan prim."""
+        `min_edge` is the widest leftover orphan prim; `in_reset` says whether the
+        core's world reset is still running (a reset that raised never calls
+        on_world_reset, so the step callback uses it to stop idling)."""
         if len(names) != config.pool_size:
             raise ValueError("one name per pool slot")
         self.config = config
@@ -315,6 +327,7 @@ class Spawner:
         self._live: dict[int, Parcel] = {}
         self._last: dict[int, tuple[Vec3, Quat]] = {}  # last valid pose of each live parcel
         self._saved: dict[int, tuple[Vec3, Quat]] | None = None
+        self._in_reset = in_reset
         self._resetting = False  # between before_world_reset and on_world_reset (either kind)
         self._grace = 0
         self._warned = False
@@ -398,6 +411,14 @@ class Spawner:
 
     def on_step(self, dt: float) -> None:
         """One physics step of sim time: despawn, then the timer."""
+        if self._resetting and self._in_reset is not None and not self._in_reset():
+            # the reset ended without on_world_reset: world.reset() raised
+            self._resetting = False
+            self._saved = None
+            self._grace = GRACE_STEPS
+            LOGGER.warning(
+                "spawner %s: the world reset failed; spawning resumes", self.config.name
+            )
         if self._resetting:
             # between before_world_reset and on_world_reset a reset (internal
             # or user) is running: bodies are at their default (parked) poses,

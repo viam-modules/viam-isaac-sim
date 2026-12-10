@@ -4349,6 +4349,9 @@ class SimManager:
         names = pool_names(name, config.pool_size, _prim_name)
 
         def build() -> SpawnerHandle:
+            clash = self._handles.get(name)
+            if clash is not None and not hasattr(clash[1], "core"):
+                raise TypeError(f"cached resource {name!r} is not a spawner")
             have = self._spawner_pools.get(name, 0)
             shelf = _prim_name(f"{name}_shelf")
             fresh = names[have:] + ([shelf] if have == 0 else [])
@@ -4357,7 +4360,7 @@ class SimManager:
                 raise ValueError(f"spawner {name}: prop {taken[0]!r} already exists")
             # only now is the rebuild certain to go ahead: a failed one above
             # leaves the old spawner running. A handle of another kind under
-            # this name is not ours to close.
+            # this name was refused above.
             entry = self._handles.get(name)
             if entry is not None and hasattr(entry[1], "core"):
                 self._handles.pop(name, None)
@@ -4384,7 +4387,7 @@ class SimManager:
             # Isaac's physics views, which any such edit invalidates
             core = Spawner(
                 config, backend, names, shelf_slots=slots, lane=lane, ground=ground,
-                seed=seed, min_edge=widest,
+                seed=seed, min_edge=widest, in_reset=lambda: self._in_reset,
             )
             self._spawner_pools[name] = max(have, config.pool_size)
             if backend.dirty and not self.mock:
