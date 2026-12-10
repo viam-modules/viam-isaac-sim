@@ -2710,7 +2710,8 @@ class SimManager:
         target = (
             scene_object
             if scene_object is not None
-            else self._isaac.SingleXFormPrim(f"/World/{name}")
+            # _spawn_prop already normalized the ops; don't rewrite them while playing
+            else self._isaac.SingleXFormPrim(f"/World/{name}", reset_xform_properties=False)
         )
         target.set_world_pose(position=list(position), orientation=list(orientation))
         for setter_name in ("set_linear_velocity", "set_angular_velocity"):

@@ -1505,3 +1505,25 @@ def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
     pose = sim_manager.SimManager.get_prop_pose(stub, "carton")
     assert pose["position"] == pytest.approx([0.0, 0.0, 0.5])
     assert calls == [("/World/carton", {"reset_xform_properties": False})]
+
+
+def test_set_prop_pose_fallback_writes_without_rewriting_xform_ops():
+    """set_prop_pose on a usd prop (not a scene object) runs while playing;
+    the write must not reset the prop's xform ops first."""
+    calls, writes = [], []
+    Xform = _recording_xform(calls)
+
+    class WritingXform(Xform):
+        def set_world_pose(self, position, orientation):
+            writes.append((position, orientation))
+
+    stub = SimpleNamespace(
+        mock=False,
+        _handles={},
+        _bodies={},
+        world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: None)),
+        _isaac=SimpleNamespace(SingleXFormPrim=WritingXform),
+    )
+    sim_manager.SimManager._set_prop_pose(stub, "carton", (0.1, 0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
+    assert calls == [("/World/carton", {"reset_xform_properties": False})]
+    assert writes == [([0.1, 0.2, 0.3], [1.0, 0.0, 0.0, 0.0])]
