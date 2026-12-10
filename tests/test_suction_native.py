@@ -427,7 +427,7 @@ class FakeInterface:
         self.actions.append((path, value))
 
 
-def _install_binding(monkeypatch, iface, with_attribute_only=True):
+def _install_binding(monkeypatch, iface, with_status_enum=True):
     """A synthetic ``isaacsim.robot.surface_gripper`` whose binding is a package
     attribute with no importable submodule, as on Isaac 6.1."""
     import enum
@@ -438,9 +438,9 @@ def _install_binding(monkeypatch, iface, with_attribute_only=True):
         Open = 1
         Closing = 2
 
-    binding = types.SimpleNamespace(
-        GripperStatus=GripperStatus, acquire_surface_gripper_interface=lambda: iface
-    )
+    binding = types.SimpleNamespace(acquire_surface_gripper_interface=lambda: iface)
+    if with_status_enum:
+        binding.GripperStatus = GripperStatus
     package = types.ModuleType("isaacsim.robot.surface_gripper")
     package.__path__ = []
     package._surface_gripper = binding
@@ -452,7 +452,7 @@ def _install_binding(monkeypatch, iface, with_attribute_only=True):
     return package
 
 
-def test_isaac_5_0_view_falls_back_to_the_interface_with_int_statuses(manager, monkeypatch):
+def test_isaac_5_1_view_falls_back_to_the_interface_with_int_statuses(manager, monkeypatch):
     iface = FakeInterface()
     _install_binding(monkeypatch, iface)
     handle = _handle(manager, view=OldView())
@@ -474,10 +474,10 @@ def test_status_ints_resolve_through_a_binding_that_is_only_a_package_attribute(
     assert sim_manager._surface_gripper_status_name(2) == "Closing"
 
 
-def _install_extension(monkeypatch, binding_present=True):
+def _install_extension(monkeypatch, binding_present=True, iface=None, with_status_enum=True):
     import types
 
-    package = _install_binding(monkeypatch, FakeInterface())
+    package = _install_binding(monkeypatch, iface or FakeInterface(), with_status_enum)
     if not binding_present:
         del package._surface_gripper
     package.GripperView = object
@@ -505,6 +505,50 @@ def test_load_surface_gripper_accepts_the_6_1_layout(monkeypatch):
     _install_extension(monkeypatch)
     view_class, _ = sim_manager._load_surface_gripper()
     assert view_class is object
+
+
+class StringInterface(FakeInterface):
+    """Isaac 5.0.0's interface: statuses are strings, not an enum."""
+
+    CLOSED, OPEN, CLOSING = "Closed", "Open", "Closing"
+
+
+def test_isaac_5_0_loads_natively_with_string_statuses_and_no_status_enum(manager, monkeypatch):
+    """5.0.0: the binding has the interface but no GripperStatus, statuses are
+    strings and the view lacks get_gripped_objects."""
+    iface = StringInterface()
+    _install_extension(monkeypatch, iface=iface, with_status_enum=False)
+    sim_manager_view = []
+    package = sys.modules["isaacsim.robot.surface_gripper"]
+    package.GripperView = lambda paths: sim_manager_view.append(OldView()) or sim_manager_view[-1]
+    monkeypatch.setattr(
+        IsaacNativeSuctionGripperHandle, "_body_mass", lambda self, body, spec: spec.get("mass")
+    )
+    monkeypatch.setattr(
+        IsaacNativeSuctionGripperHandle, "_target_body", lambda self, prop, spec: f"/World/{prop}"
+    )
+    handle = _create(manager)
+    assert isinstance(handle, IsaacNativeSuctionGripperHandle)
+    gripper = f"{PARENT}/cup_cup/SurfaceGripper"
+    handle.close()
+    assert iface.actions == [(gripper, 1.0)]
+    iface.status, iface.gripped = iface.CLOSED, ["/World/box"]
+    assert handle.is_holding() is True
+    assert handle.holding_meta()["held_prop"] == "box"
+
+
+def test_a_queued_grab_dropped_by_an_open_that_never_lands_is_logged(manager, caplog):
+    handle = _handle(manager)
+    handle._view.consume = False
+    handle._view.status, handle._view.gripped = "Closed", ["/World/box"]
+    handle._open_native()
+    handle.close()
+    assert handle._regrab
+    manager.world.current_time = 10.0
+    with caplog.at_level(logging.WARNING):
+        handle._exec(handle._refresh)
+    assert "dropping the queued Grab" in caplog.text
+    assert not handle._regrab
 
 
 def test_load_surface_gripper_raises_where_the_binding_is_missing(monkeypatch):

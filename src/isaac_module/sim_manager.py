@@ -6572,7 +6572,7 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
         back to the per-path interface calls both versions have."""
         iface = getattr(self, "_iface", None)
         if iface is None:
-            iface = self._iface = _surface_gripper_binding().acquire_surface_gripper_interface()
+            iface = self._iface = _surface_gripper_binding("acquire_surface_gripper_interface").acquire_surface_gripper_interface()
         return iface
 
     def _status(self) -> str:
@@ -6619,6 +6619,11 @@ class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
                     if status == "Open" and self._pending is None:
                         self._pending = self._now()
                         self._action(1.0)
+                    elif status != "Open":
+                        LOGGER.warning(
+                            "gripper %r: the Open did not land (status %s); dropping the queued Grab",
+                            self.name, status,
+                        )
             else:
                 # an Open is applied on the next physics step; until then the
                 # extension still reads Closed with the part, which is not a hold
@@ -6743,7 +6748,9 @@ def _load_surface_gripper():
     from isaacsim.robot.surface_gripper import GripperView
     from usd.schema.isaac import robot_schema
 
-    _surface_gripper_binding()  # raises ImportError where the binding moved
+    # raises ImportError where the binding moved; GripperStatus is not needed
+    # here (Isaac 5.0 has no such enum and reports statuses as strings)
+    _surface_gripper_binding("acquire_surface_gripper_interface")
 
     for needed in ("CreateSurfaceGripper", "ApplyAttachmentPointAPI"):
         if not hasattr(robot_schema, needed):
@@ -6751,16 +6758,17 @@ def _load_surface_gripper():
     return GripperView, robot_schema
 
 
-def _surface_gripper_binding():
+def _surface_gripper_binding(*needed: str):
     """The extension's C++ binding module. Isaac 6.1 moved it to
     ``surface_gripper/bindings/`` and only re-exports it as a package
     attribute, so ``import ...surface_gripper._surface_gripper`` fails there
-    while this form works on 5.x and 6.x."""
+    while this form also works on 5.x. Raises ImportError if the binding lacks
+    any of ``needed``."""
     from isaacsim.robot.surface_gripper import _surface_gripper
 
-    for needed in ("GripperStatus", "acquire_surface_gripper_interface"):
-        if not hasattr(_surface_gripper, needed):
-            raise ImportError(f"isaacsim.robot.surface_gripper._surface_gripper has no {needed}")
+    for name in needed:
+        if not hasattr(_surface_gripper, name):
+            raise ImportError(f"isaacsim.robot.surface_gripper._surface_gripper has no {name}")
     return _surface_gripper
 
 
@@ -6780,7 +6788,7 @@ def _surface_gripper_status_name(raw: Any) -> str:
         return raw.capitalize()
     name = getattr(raw, "name", None)
     if name is None:
-        name = _surface_gripper_binding().GripperStatus(raw).name
+        name = _surface_gripper_binding("GripperStatus").GripperStatus(raw).name
     return str(name).capitalize()
 
 
