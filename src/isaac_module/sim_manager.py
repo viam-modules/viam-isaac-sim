@@ -38,6 +38,7 @@ from .bodies import (
     MovementSensorHandle,
     MovementSensorSpec,
 )
+from .force_torque import ForceTorqueHandle
 from .world_state import (
     MAX_MESH_BYTES,
     Collider,
@@ -3748,6 +3749,43 @@ class SimManager:
         cup.CreateDisplayColorAttr([Gf.Vec3f(0.1, 0.1, 0.1)])
         UsdPhysics.CollisionAPI.Apply(cup.GetPrim())
         return IsaacSuctionGripperHandle(self, name, attrs, arm, parent_prim, cup_path)
+
+    def create_force_torque(self, name: str, attrs: dict[str, Any]) -> "ForceTorqueHandle":
+        """A wrist wrench sensor on an already-created arm. Not cached: a
+        reconfigure restarts the sensor, dropping its tare and filter state."""
+        from .force_torque import (
+            ForceTorqueSpec,
+            isaac_source,
+            mock_source,
+        )
+
+        self._require_booted()
+        spec = ForceTorqueSpec.from_attrs(attrs)
+        entry = self._handles.get(spec.arm)
+        if entry is None or not isinstance(entry[1], ArmHandle):
+            raise ValueError(
+                f"force_torque {name!r}: arm {spec.arm!r} is not attached to the sim"
+            )
+        if not self.mock:
+            arm = entry[1]
+            if not isinstance(arm, IsaacArmHandle):
+                raise ValueError(
+                    f"force_torque {name!r}: arm {spec.arm!r} is not an Isaac arm"
+                )
+            if arm._ee is None:
+                raise ValueError(
+                    f"force_torque {name!r}: set end_effector_prim on arm "
+                    f"{spec.arm!r}; the sensor frame is the arm's end-effector frame"
+                )
+        previous = self._handles.get(name)
+        if previous is not None and isinstance(previous[1], ForceTorqueHandle):
+            previous[1].close()  # a reconfigure: stop the old sampler first
+        source = mock_source(self, spec) if self.mock else isaac_source(self, spec)
+        handle = ForceTorqueHandle(self, spec, source, f"force_torque_{name}")
+        if not self.mock:
+            self.run(handle.attach)
+        self._handles[name] = (dict(attrs), handle)
+        return handle
 
     def _create_joint_gripper_isaac(
         self, name: str, arm: "ArmHandle", meta: dict[str, Any]
