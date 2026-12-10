@@ -31,6 +31,8 @@ def manager(monkeypatch):
     value = SimManager()
     value.mock = True
     value._booted.set()
+    # mock reset hooks run on the sim loop (feat/world-reset-hook); no loop here
+    value.run = lambda fn, timeout=30.0: fn()
     monkeypatch.setattr(SimManager, "_instance", value)
     return value
 
@@ -1379,3 +1381,151 @@ def test_reset_reinitializes_gripper_contact_views():
     )
     SimManager._reinitialize_contact_views(stub)
     assert calls == [good, bad]
+
+
+def test_isaac_suction_reads_poses_without_rewriting_xform_ops():
+    """A fresh SingleXFormPrim resets the prim's xform ops by default. On the
+    cup collider (and the welded link and prop) that is a stage edit while
+    playing: PhysX drops and re-adds the shape and every tensor view goes
+    stale ("Failed to get rigid body transforms" on the next prop read). The
+    suction handle must read poses with reset_xform_properties=False."""
+    calls = []
+
+    class Xform:
+        def __init__(self, path, **kwargs):
+            calls.append((path, kwargs))
+
+        def get_world_pose(self):
+            return np.array([0.0, 0.0, 0.5]), np.array([1.0, 0.0, 0.0, 0.0])
+
+    sim = SimpleNamespace(_isaac=SimpleNamespace(SingleXFormPrim=Xform))
+    handle = sim_manager.IsaacSuctionGripperHandle.__new__(
+        sim_manager.IsaacSuctionGripperHandle
+    )
+    handle._sim = sim
+    handle._cup = "/World/arm/wrist_3_link/cup"
+    handle._params = {"cup_height_m": 0.02}
+    tip, _rotation = handle._tip_pose()
+    assert tip == pytest.approx((0.0, 0.0, 0.52))
+    assert calls == [("/World/arm/wrist_3_link/cup", {"reset_xform_properties": False})]
+
+
+def _recording_xform(calls):
+    class Xform:
+        def __init__(self, path, **kwargs):
+            calls.append((path, kwargs))
+
+        def get_world_pose(self):
+            return np.array([0.0, 0.0, 0.5]), np.array([1.0, 0.0, 0.0, 0.0])
+
+    return Xform
+
+
+def _fake_pxr(monkeypatch):
+    from unittest.mock import MagicMock
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pxr",
+        SimpleNamespace(Gf=MagicMock(), Sdf=MagicMock(), UsdPhysics=MagicMock()),
+    )
+
+
+def _weld_handle(calls):
+    sim = SimpleNamespace(
+        _isaac=SimpleNamespace(
+            SingleXFormPrim=_recording_xform(calls),
+            get_prim_at_path=lambda path: SimpleNamespace(
+                GetStage=lambda: SimpleNamespace()
+            ),
+        ),
+        _obstacle_pose=lambda prop, body: ((0.0, 0.0, 0.4), (1.0, 0.0, 0.0, 0.0)),
+    )
+    handle = sim_manager.IsaacSuctionGripperHandle.__new__(
+        sim_manager.IsaacSuctionGripperHandle
+    )
+    handle._sim = sim
+    handle._parent = "/World/arm/wrist_3_link"
+    handle._joint_path = "/World/arm/wrist_3_link/suction_joint"
+    return handle
+
+
+def test_isaac_suction_weld_reads_link_without_rewriting_xform_ops(monkeypatch):
+    _fake_pxr(monkeypatch)
+    calls = []
+    handle = _weld_handle(calls)
+    handle._weld("box", "/World/box")
+    assert calls == [
+        ("/World/arm/wrist_3_link", {"reset_xform_properties": False}),
+    ]
+
+
+def test_isaac_suction_weld_reads_nested_body_without_rewriting_xform_ops(
+    monkeypatch,
+):
+    _fake_pxr(monkeypatch)
+    calls = []
+    handle = _weld_handle(calls)
+    handle._weld("box", "/World/box/body")
+    assert calls == [
+        ("/World/arm/wrist_3_link", {"reset_xform_properties": False}),
+        ("/World/box/body", {"reset_xform_properties": False}),
+    ]
+
+
+def test_obstacle_pose_fallback_reads_without_rewriting_xform_ops():
+    """A usd prop is not a scene object; the fallback prim read must not
+    reset its xform ops (a stage edit while playing)."""
+    calls = []
+    stub = SimpleNamespace(
+        mock=False,
+        _prop_specs={"carton": {}},
+        world=SimpleNamespace(
+            scene=SimpleNamespace(get_object=lambda name: None)
+        ),
+        _isaac=SimpleNamespace(SingleXFormPrim=_recording_xform(calls)),
+    )
+    position, _orientation = sim_manager.SimManager._obstacle_pose(
+        stub, "carton", "/World/carton"
+    )
+    assert position == pytest.approx((0.0, 0.0, 0.5))
+    assert calls == [("/World/carton", {"reset_xform_properties": False})]
+
+
+def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
+    """get_prop_pose on a usd prop (not a scene object) must not reset its
+    xform ops either: it is called while playing, e.g. to check a suction target."""
+    calls = []
+    stub = SimpleNamespace(
+        mock=False,
+        _require_booted=lambda: None,
+        _prop_spec=lambda name: ("carton", {}),
+        run=lambda fn: fn(),
+        world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: None)),
+        _isaac=SimpleNamespace(SingleXFormPrim=_recording_xform(calls)),
+    )
+    pose = sim_manager.SimManager.get_prop_pose(stub, "carton")
+    assert pose["position"] == pytest.approx([0.0, 0.0, 0.5])
+    assert calls == [("/World/carton", {"reset_xform_properties": False})]
+
+
+def test_set_prop_pose_fallback_writes_without_rewriting_xform_ops():
+    """set_prop_pose on a usd prop (not a scene object) runs while playing;
+    the write must not reset the prop's xform ops first."""
+    calls, writes = [], []
+    Xform = _recording_xform(calls)
+
+    class WritingXform(Xform):
+        def set_world_pose(self, position, orientation):
+            writes.append((position, orientation))
+
+    stub = SimpleNamespace(
+        mock=False,
+        _handles={},
+        _bodies={},
+        world=SimpleNamespace(scene=SimpleNamespace(get_object=lambda name: None)),
+        _isaac=SimpleNamespace(SingleXFormPrim=WritingXform),
+    )
+    sim_manager.SimManager._set_prop_pose(stub, "carton", (0.1, 0.2, 0.3), (1.0, 0.0, 0.0, 0.0))
+    assert calls == [("/World/carton", {"reset_xform_properties": False})]
+    assert writes == [([0.1, 0.2, 0.3], [1.0, 0.0, 0.0, 0.0])]

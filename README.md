@@ -29,6 +29,8 @@ What it is/does
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
 | `viam-labs:isaac-sim:force_torque` | `sensor` | A six-axis wrist force-torque sensor on an arm, like `viam-labs:mujoco-sim:force_torque`. |
+| `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
+| `viam-labs:isaac-sim:photo_eye` | `sensor` | A through-beam photo-eye: one PhysX ray sampled every physics step, counting each time the beam becomes blocked. |
 | `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
@@ -235,6 +237,20 @@ restores configured spawn poses. Pose changes zero linear and angular velocity.
 Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
+
+### World-reset hooks
+
+A handle can define `before_world_reset(self, user=False)` (called before
+`world.reset()`) and `on_world_reset(self, user=False)` (called after the
+reset and its fix-ups). `user` is True for the `reset` command and False for
+resets a component spawn needs. A failing hook is logged and the others still
+run. A reset requested from inside a hook is skipped with a warning.
+
+If `world.reset()` itself raises, `on_world_reset` is not called, so a hook
+must not rely on before/after pairing: state set in `before_world_reset` has
+to be recoverable without the after hook. `SimManager._in_reset` is False again
+once the reset is over, including after a failure, which is how a hook can
+detect that.
 
 ### Lighting
 
@@ -809,6 +825,150 @@ the component the prim belongs to, not `world` (rejected).
 }
 ```
 
+### range_sensor attributes
+
+A cone of PhysX raycasts cast when you read it, reporting the nearest hit as
+`distance` in meters (like RDK's ultrasonic sensor). Same attributes and
+readings as the MuJoCo module's `range_sensor`. A sensor on a base is placed with
+a `frame` whose parent is the base: translation in mm, orientation in the base's
+chassis link axes (+X forward, +Y left, +Z up), the same axes the wheeled bases
+use. Isaac wheeled-base frames stay at the spawn, so the sensor is
+attached to a prim and rides with it: `parent_prim` defaults to the frame
+parent base's `chassis_link` under its `prim_path` (an `asset` base defaults to
+the asset's chassis link, else `chassis`; swerve bases default to `base_link`).
+A base made from `usd_path` / `prim_path` with no `chassis_link` has no moving
+body to default to, so the config errors: set `chassis_link` on the base or
+`parent_prim` on the sensor. The frame is read in that prim's axes;
+`parent_prim_rpy_deg` rotates it first. A MuJoCo base frame is +X right, +Y
+forward: keep a MuJoCo sensor frame unchanged by setting
+`"parent_prim_rpy_deg": [0, 0, -90]`, or convert it (an offset `(x, y, z)` is
+`(y, -x, z)` here, and the orientation turns -90 degrees about z). The frame
+parent is a dependency, so the sensor builds after its base. The sensor's +X is
+the cone axis, so a frame with no orientation points the cone forward.
+
+A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
+`parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
+With a world frame and an explicit `parent_prim`, the frame is ignored (the
+module logs a warning); place the sensor on that prim with `local_position` /
+`local_orientation_*`. A sensor mounted on `/World` has no robot of its own, so
+its rays report every hit.
+
+To mount on a specific link of a base or arm, set `parent_prim` and
+`local_position` / `local_orientation_rpy_deg` (or `local_orientation_wxyz`);
+these win over the frame. `parent_prim` is required unless the frame's parent is
+a base or the world.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `frame` | frame | No | | Mount pose relative to a base (see above). |
+| `parent_prim` | string | Unless `frame.parent` is a base or the world | the base's chassis prim, or `/World` for a world frame | Prim the sensor is mounted on: a link of a base or arm, or a world-fixed Xform. Rays ignore the rigid bodies of that prim's own robot (those under its articulation root, plus those joined to its body); with no articulation, only the prim's subtree. |
+| `parent_prim_rpy_deg` | [r, p, y] | No | `[0,0,0]` | Rotation from the frame's axes into the prim's axes; `[0,0,-90]` keeps a MuJoCo base frame (+Y forward). |
+| `local_position` | [x, y, z] m | No | from `frame`, else `[0,0,0]` | Sensor origin in the parent prim's frame. |
+| `local_orientation_rpy_deg` | [r, p, y] | No | from `frame`, else `[0,0,0]` | Sensor orientation in the parent prim's frame; the sensor's +X is the cone axis. |
+| `local_orientation_wxyz` | [w, x, y, z] | No | from `frame`, else identity | Same as a quaternion; wins over `local_orientation_rpy_deg`. |
+| `cone_deg` | float | No | `20` | Full cone angle, at least 0 and under 180. `0` is a single ray along +X. |
+| `rings` | int | No | `2` | Rings of rays around the axis ray. Ring `i` sits at `i / rings * cone_deg / 2` off the axis. |
+| `rays_per_ring` | int | No | `8` | Rays per ring, evenly spaced, the first toward the sensor's +Y. `rings * rays_per_ring` is at most 10000 (every ray is a raycast per reading). |
+| `range_min_m` | float | No | `0.02` | At least 0. Nearer hits read as `range_min_m`. |
+| `range_max_m` | float | No | `4` | The reading when nothing is hit within range. |
+| `mock_distance_m` | float | No | `range_max_m` | Mock mode only: the reading, clamped to the range. |
+
+Numeric attributes must be finite. `GetReadings` returns `{"distance": <m>}`;
+`DoCommand` returns `{}`; reading while the simulation is paused returns an
+error rather than a distance. All attributes apply live. A level cone sees the
+floor if it is mounted low: pitch the sensor up by about half the cone, or use
+`cone_deg: 0`.
+
+```json
+{
+  "name": "bumper",
+  "model": "viam-labs:isaac-sim:range_sensor",
+  "type": "sensor",
+  "frame": {
+    "parent": "my-jetbot",
+    "translation": { "x": 60, "y": 0, "z": 20 }
+  },
+  "attributes": {
+    "world": "sim-world",
+    "cone_deg": 0,
+    "range_max_m": 1.5
+  }
+}
+```
+
+The frame is in the chassis link's axes (60 mm forward along +X, and with no
+orientation the cone points forward), and the base's `chassis_link` supplies
+the mount prim.
+
+### photo_eye attributes
+
+A through-beam photo-eye with the MuJoCo module's `photo_eye` attributes and
+readings. The beam starts at the frame's origin and runs along its +X. It is
+sampled in a physics callback on every physics step (not at read time), so a
+parcel that passes between two reads is still counted; `GetReadings` returns the
+latest state; it raises while the simulation is not playing or before the first
+physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
+raycast.
+
+| Name | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `world` | string | Yes | | The world component's name. |
+| `range_m` | float | No | `2` | Beam length, finite and above 0. |
+| `mock_blocked` | bool | No | `false` | Mock mode only: the beam starts blocked (not counted). |
+
+`GetReadings` returns `blocked` (something within range), `distance_m` (to the
+hit, or `range_m`) and `count` (times the beam became blocked since configure or
+reset; a beam already broken at the first step counts once). `DoCommand`
+`{"command": "reset"}` zeroes `count` and returns `{"count": 0}`; a user
+`reset` of the world zeroes it too, and clears `blocked`. A reset triggered by
+another component spawning leaves `count` and `blocked` alone.
+
+`frame.parent` is `world` (or no frame): the frame is in world coordinates and
+the eye excludes nothing but itself, so it sees everything in the beam's path.
+Otherwise the parent must be a component that stands for a prim: a base, or a
+component whose attributes name a world prop (`prop`) or a `prim_path`. The
+frame pose is relative to that prim, in its axes (for a base, the chassis
+link's: +X forward, +Y left, +Z up; `photo_eye` has no `parent_prim_rpy_deg`, so
+convert a MuJoCo base frame: an offset `(x, y, z)` is `(y, -x, z)` and the
+orientation turns -90 degrees about z), and the eye never sees that prim's subtree
+(for a base or an articulated parent, its whole robot, as in `range_sensor`).
+This approximates MuJoCo's "ignores its parent and everything attached below
+it": Isaac has no kinematic-tree attachment for props, so objects fixed to the
+parent by a physics joint are excluded but objects merely placed under it in the
+USD hierarchy are excluded only if they are under the prim's path. A component
+that is only a world prop (not a Viam component) cannot be a frame parent, since
+viam-server resolves frame parents among components. An `obstacle` component
+names no prim, so it cannot be a frame parent either. `local_position` and
+`local_orientation_*` are ignored: the frame places the beam.
+
+Looking across a conveyor, with the eye framed on the belt so the rails and belt
+are not in the way:
+
+```json
+{
+  "name": "eye",
+  "model": "viam-labs:isaac-sim:photo_eye",
+  "type": "sensor",
+  "frame": {
+    "parent": "belt",
+    "translation": { "x": -250, "y": -400, "z": 30 }
+  },
+  "attributes": { "world": "sim-world", "range_m": 0.5 }
+}
+```
+
+Here `belt` is a component whose `prop` (or `prim_path`) is the conveyor's prim.
+An arm cannot be the frame parent (the beam would mount on the arm's root while
+Viam places the frame on its end effector).
+
+This module has no conveyor belt component yet, so the MuJoCo parcel-sort
+config's `frame.parent: "belt"` is not available. Until it has one, use the
+world-framed equivalent: `frame.parent: "world"` with the beam's pose in world
+coordinates (translation in mm, any orientation, e.g. `ov_degrees` yaw 90 to
+point +X across the belt). A world-framed eye excludes nothing, so it sees the
+belt's own rails if the beam crosses them; keep the beam above them.
+
 ### Policy execution
 
 Policy execution is provided by the separate
@@ -1371,8 +1531,8 @@ when first installed, viam-server runs `first_run.sh`, which installs the
 system libraries kit needs (vulkan/GL), the right python (via deadsnakes on
 24.04), an NVIDIA driver if none is present (the validated 580 branch - newer
 is not better here, see below), and Isaac Sim itself
-(pip-installed into a venv under the module's data directory - 4.5.0 on
-22.04, 5.0.0 on 24.04). `run.sh` finds that install automatically; the EULA
+(pip-installed into a venv under the module's data directory; the version
+is pinned in `pyproject.toml`, currently 5.0.0). `run.sh` finds that install automatically; the EULA
 is accepted via environment variable.
 
 Isaac Sim is isolated in the `full` project extra. Module setup and launch use

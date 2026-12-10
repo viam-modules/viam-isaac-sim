@@ -221,6 +221,11 @@ class ForceTorqueHandle:
             return
         self._ingest(raw, t)
 
+    def before_world_reset(self, user: bool = False) -> None:
+        """world.reset() rewinds sim time: drop the filter state before it so
+        no physics step during the reset blends across the rewind."""
+        self.on_world_reset(user)
+
     def on_world_reset(self, user: bool = False) -> None:
         """world.reset() rewinds sim time and moves the arm: drop the filter
         state so the next read starts from a fresh sample. The tare stays.
