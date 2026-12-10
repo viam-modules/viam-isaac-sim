@@ -153,3 +153,54 @@ def test_reset_world_releases_suction_before_world_reset():
     m.world = SimpleNamespace(reset=lambda: order.append("world.reset"))
     m._reset_world()
     assert order == ["release", "world.reset"]
+
+
+def test_after_hooks_skipped_when_world_reset_itself_raises():
+    import pytest
+
+    h = _Hook()
+    m = _manager(h)
+
+    def boom():
+        raise RuntimeError("physx died")
+
+    m.world = SimpleNamespace(reset=boom)
+    with pytest.raises(RuntimeError, match="physx died"):
+        m._reset_world()
+    assert h.befores == [False] and h.calls == []
+    assert m._in_reset is False
+
+
+def test_old_signature_hooks_still_run():
+    calls = []
+
+    class Old:
+        def before_world_reset(self):
+            calls.append("before")
+
+        def on_world_reset(self):
+            calls.append("after")
+
+    class Kw:
+        def on_world_reset(self, **kwargs):
+            calls.append(kwargs)
+
+    m = _manager(Old(), Kw())
+    m._reset_world(user=True)
+    assert calls == ["before", "after", {"user": True}]
+
+
+def test_spawn_reset_skipped_when_nested_is_warned(caplog):
+    class Spawner:
+        def on_world_reset(self, user=False):
+            m._reset_world_for_spawn("spawn x")
+
+    m = _manager(Spawner())
+    with caplog.at_level("WARNING"):
+        m._reset_world()
+    m._handles = {}  # drop the hook before the un-nested call
+    assert "spawn x: the world reset it needs was skipped" in caplog.text
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        m._reset_world_for_spawn("spawn y")  # not nested: runs, no warning
+    assert "skipped" not in caplog.text
