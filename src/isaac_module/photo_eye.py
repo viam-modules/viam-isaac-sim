@@ -5,6 +5,7 @@ The beam is a one-ray, zero-minimum RangeSensor (same mount pose, own-link
 exclusion and raycast), so only the sampling and the edge counter live here.
 """
 
+import itertools
 import logging
 import threading
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from .range_sensor import IsaacRangeSensorHandle, RangeSpec, _finite
 LOGGER = logging.getLogger(__name__)
 
 MAX_CONSECUTIVE_FAILURES = 30
+_callback_ids = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -134,11 +136,14 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
         IsaacRangeSensorHandle.__init__(self, sim, spec.beam, name)
         self.eye = spec  # self.spec is the beam's RangeSpec
         self.state = BeamState(spec.range_m)
-        self.callback_name = f"photo_eye_{name}"
+        # unique per handle, so a reconfigure can add the new callback before
+        # removing the old one
+        self.callback_name = f"photo_eye_{name}_{next(_callback_ids)}"
         self._closed = False
         self._resetting = False  # between before_world_reset and on_world_reset
         self._failures = 0
         self._last_error = ""
+        self._stepped = False  # a sample has been taken
         # A world-framed eye has a fixed origin and direction: no prim is read.
         self._world_framed = spec.beam.parent_prim.rstrip("/") == "/World" and not spec.exclude_mount
 
@@ -157,10 +162,21 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
         ).get_world_pose()
 
     def readings(self) -> dict[str, Any]:
+        if self._closed:
+            raise RuntimeError(f"photo eye {self.name} was closed (reconfigured or removed)")
+        if not self._sim.run(lambda: bool(self._sim.world.is_playing())):
+            raise RuntimeError(
+                f"photo eye {self.name}: the simulation is not playing, so the "
+                "beam is not being sampled; play the simulation first"
+            )
         if self._failures >= MAX_CONSECUTIVE_FAILURES:
             raise RuntimeError(
                 f"photo eye {self.name}: the beam cast failed on the last "
                 f"{self._failures} physics steps ({self._last_error}); readings are stale"
+            )
+        if not self._stepped:
+            raise RuntimeError(
+                f"photo eye {self.name}: no physics step has sampled the beam yet"
             )
         return self.state.readings()
 
@@ -189,6 +205,7 @@ class IsaacPhotoEyeHandle(PhotoEyeHandle, IsaacRangeSensorHandle):
                 LOGGER.exception("photo eye %s: beam cast failed", self.name)
             return
         self._failures = 0
+        self._stepped = True
         self.state.update(hit)
 
     def close(self) -> None:

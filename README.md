@@ -838,7 +838,8 @@ A through-beam photo-eye with the MuJoCo module's `photo_eye` attributes and
 readings. The beam starts at the frame's origin and runs along its +X. It is
 sampled in a physics callback on every physics step (not at read time), so a
 parcel that passes between two reads is still counted; `GetReadings` returns the
-latest state. It reuses `range_sensor`'s mounting, own-robot exclusion and
+latest state; it raises while the simulation is not playing or before the first
+physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
 raycast.
 
 | Name | Type | Required | Default | Description |
@@ -868,7 +869,9 @@ it": Isaac has no kinematic-tree attachment for props, so objects fixed to the
 parent by a physics joint are excluded but objects merely placed under it in the
 USD hierarchy are excluded only if they are under the prim's path. A component
 that is only a world prop (not a Viam component) cannot be a frame parent, since
-viam-server resolves frame parents among components.
+viam-server resolves frame parents among components. An `obstacle` component
+names no prim, so it cannot be a frame parent either. `local_position` and
+`local_orientation_*` are ignored: the frame places the beam.
 
 Looking across a conveyor, with the eye framed on the belt so the rails and belt
 are not in the way:

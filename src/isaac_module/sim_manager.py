@@ -4725,8 +4725,6 @@ class SimManager:
         self._require_booted()
         spec = PhotoEyeSpec.from_attrs(attrs)
         old = self._handles.get(name)
-        if old is not None and hasattr(old[1], "close"):
-            old[1].close()  # reconfigure: drop its physics callback before the new one
         if self.mock:
             handle: "PhotoEyeHandle" = MockPhotoEyeHandle(spec)
         else:
@@ -4738,6 +4736,10 @@ class SimManager:
 
             handle = self.run(build)
         self._handles[name] = (dict(attrs), handle)
+        # reconfigure: the new eye is built, so a failed build keeps the old one
+        # running; its callback has its own name, so closing it leaves the new one
+        if old is not None and old[1] is not handle and hasattr(old[1], "close"):
+            old[1].close()
         return handle
 
 

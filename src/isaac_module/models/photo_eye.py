@@ -9,7 +9,8 @@ Attributes:
 
 Place it with the standard frame: the beam starts at the frame origin and runs
 along its +X. frame.parent is "world" (or none) or a component that stands for
-a prim: a base, or a component naming a world prop (`prop`) or a `prim_path`.
+a prim: a base, or a component naming a world prop (`prop`) or a `prim_path`
+(an `obstacle` component names neither, so it cannot be a parent).
 The eye never sees that parent's prim subtree (nor, for a base or articulated
 parent, the rest of its robot); a world-framed eye excludes nothing.
 
@@ -81,6 +82,10 @@ class IsaacPhotoEye(Sensor, EasyResource):
         attrs.pop("parent_prim", None)
         attrs.pop("parent_prim_rpy_deg", None)
         attrs.pop("exclude_mount", None)  # decided by the frame parent, not configurable
+        # the frame places the beam; these would override it and make the beam
+        # and the Viam frame disagree
+        for key in ("local_position", "local_orientation_wxyz", "local_orientation_rpy_deg"):
+            attrs.pop(key, None)
         if frame_parent(config) is None:
             position, quat = frame_pose(config)
             attrs["parent_prim"] = WORLD_PRIM
@@ -96,7 +101,7 @@ class IsaacPhotoEye(Sensor, EasyResource):
             raise ValueError(
                 f'{config.name}: frame parent "{parent}" is an arm; the eye would '
                 "mount on the arm's root prim while Viam places the frame on its end "
-                'effector. Use frame.parent "world", a prop or obstacle component '
+                'effector. Use frame.parent "world", a prop component '
                 "(with `prop` or `prim_path`), or a base"
             )
         try:
@@ -104,11 +109,18 @@ class IsaacPhotoEye(Sensor, EasyResource):
                 config, attrs, manager.base_mount_prim, manager.component_prim
             )
         except ValueError as e:
+            if "no moving body" in str(e):
+                # base_mount_prim suggests parent_prim, which a photo eye discards
+                raise ValueError(
+                    f'{config.name}: base "{parent}" has no asset or chassis_link, so '
+                    "there is no moving body to mount on (its root prim does not "
+                    'move): set "chassis_link" on the base'
+                ) from None
             if "is not a configured base" not in str(e):
                 raise
             raise ValueError(
                 f'{config.name}: frame parent "{parent}" is not a prim the eye can '
-                'mount on. Set frame.parent to "world", to a prop/obstacle component '
+                'mount on. Set frame.parent to "world", to a prop component '
                 "that names its prim with `prop` or `prim_path`, or to a base"
             ) from None
 

@@ -1,4 +1,5 @@
 import asyncio
+import math
 import threading
 from types import SimpleNamespace
 from typing import ClassVar
@@ -192,7 +193,7 @@ def test_isaac_samples_each_step_so_a_short_parcel_is_counted(manager, monkeypat
     m, query = isaac_manager(monkeypatch, [])
     h = m.create_photo_eye("eye", isaac_attrs())
     assert isinstance(h, IsaacPhotoEyeHandle)
-    assert "photo_eye_eye" in m.world.callbacks
+    assert h.callback_name in m.world.callbacks
     for blocked in [False, True, False, True, True, False]:
         query.hits = [hit(0.2, body="/World/parcel")] if blocked else []
         m.world.step()
@@ -265,7 +266,7 @@ def test_close_removes_callback(monkeypatch):
     e = IsaacPhotoEye("eye")
     e._handle = m.create_photo_eye("eye", isaac_attrs())
     m.run = lambda fn, timeout=30.0: fn()  # close() runs off the test thread; no sim loop here
-    assert "photo_eye_eye" in m.world.callbacks
+    assert e._handle.callback_name in m.world.callbacks
     asyncio.run(e.close())
     assert m.world.callbacks == {} and "eye" not in m._handles
 
@@ -275,8 +276,9 @@ def test_reconfigure_replaces_callback(monkeypatch):
     first = m.create_photo_eye("eye", isaac_attrs())
     second = m.create_photo_eye("eye", isaac_attrs(range_m=1.0))
     assert first is not second
-    assert list(m.world.callbacks) == ["photo_eye_eye"]
-    assert m.world.callbacks["photo_eye_eye"] == second.on_physics_step
+    assert list(m.world.callbacks) == [second.callback_name]
+    assert m.world.callbacks[second.callback_name] == second.on_physics_step
+    assert first._closed and not second._closed
 
 
 def test_world_reset_hook_zeroes_isaac_handle(monkeypatch):
@@ -349,7 +351,7 @@ def test_steps_during_a_reset_cannot_produce_edges(monkeypatch):
 
     m.world.reset = reset
     m._reset_world()
-    assert h.readings() == {"blocked": False, "distance_m": 0.5, "count": 0}
+    assert h.state.readings() == {"blocked": False, "distance_m": 0.5, "count": 0}
     assert query.calls == []
     m.world.step()  # after the reset the eye samples again
     assert h.readings()["count"] == 1
@@ -398,6 +400,7 @@ def test_failed_casts_are_counted_and_raise_after_the_limit(monkeypatch):
     h = m.create_photo_eye("eye", isaac_attrs())
 
     real = query.raycast_all
+    m.world.step()  # one good sample first
 
     def boom(*a):
         raise RuntimeError("no scene")
@@ -438,4 +441,107 @@ def test_closed_handle_ignores_a_stale_subscription(monkeypatch):
     h.close()
     query.hits = [hit(0.2)]
     h.on_physics_step()  # Isaac re-subscribed the stale function on play
-    assert h.readings()["count"] == 0 and query.calls == []
+    assert h.state.readings()["count"] == 0 and query.calls == []
+    with pytest.raises(RuntimeError, match="closed"):
+        h.readings()
+
+
+def test_failed_reconfigure_keeps_the_old_eye_running(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    first = m.create_photo_eye("eye", isaac_attrs())
+    query.hits = [hit(0.2)]
+    m.world.step()
+
+    def missing(self, path):
+        raise ValueError(f"no prim {path}")
+
+    monkeypatch.setattr(SimManager, "_require_prim", missing)
+    with pytest.raises(ValueError, match="no prim"):
+        m.create_photo_eye("eye", isaac_attrs(parent_prim="/World/gone"))
+    assert m._handles["eye"][1] is first and not first._closed
+    assert list(m.world.callbacks) == [first.callback_name]
+    query.hits = []
+    m.world.step()  # still sampling
+    query.hits = [hit(0.2)]
+    m.world.step()
+    assert first.readings()["count"] == 2
+
+
+def test_readings_raise_when_physics_is_not_stepping(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    h = m.create_photo_eye("eye", isaac_attrs())
+    with pytest.raises(RuntimeError, match="no physics step"):
+        h.readings()  # never stepped: "clear" would be a guess
+    m.world.step()
+    assert h.readings()["blocked"] is False
+    m.world.is_playing = lambda: False
+    with pytest.raises(RuntimeError, match="not playing"):
+        h.readings()
+    m.world.is_playing = lambda: True
+    assert h.readings()["count"] == 0
+
+
+def rotated_config(parent=None, yaw_deg=0.0, **attrs):
+    cfg = config(parent=parent, **attrs)
+    cfg.frame.translation.x = 1000
+    cfg.frame.translation.y = 500
+    cfg.frame.translation.z = 30
+    half = math.radians(yaw_deg) / 2
+    q = cfg.frame.orientation.quaternion
+    q.w, q.x, q.y, q.z = math.cos(half), 0.0, 0.0, math.sin(half)
+    return cfg
+
+
+def test_rotated_world_frame_sets_origin_and_direction(monkeypatch):
+    m, query = isaac_manager(monkeypatch, [])
+    attrs = IsaacPhotoEye.beam_attrs(rotated_config(yaw_deg=90), m)
+    m.create_photo_eye("eye", attrs)
+    m.world.step()
+    origin, direction, _ = query.calls[0]
+    assert origin == pytest.approx([1.0, 0.5, 0.03])
+    assert direction == pytest.approx([0.0, 1.0, 0.0], abs=1e-6)  # +X yawed 90 degrees
+
+
+def test_base_parent_mounts_on_the_chassis_link_with_a_yawed_beam(monkeypatch):
+    from isaac_module.sim_manager import BaseHandle
+
+    m, query = isaac_manager(monkeypatch, [])
+    m._handles["robot"] = ({"chassis_link": "chassis"}, BaseHandle.__new__(BaseHandle))
+    attrs = IsaacPhotoEye.beam_attrs(rotated_config(parent="robot", yaw_deg=90), m)
+    assert attrs["parent_prim"] == "/World/robot/chassis"
+    assert attrs.get("exclude_mount", True) is True
+    m.create_photo_eye("eye", attrs)
+    m.world.step()
+    origin, direction, _ = query.calls[0]  # the fake mount is the identity
+    assert origin == pytest.approx([1.0, 0.5, 0.03])
+    assert direction == pytest.approx([0.0, 1.0, 0.0], abs=1e-6)
+
+
+def test_base_without_chassis_link_error_does_not_suggest_parent_prim(monkeypatch):
+    from isaac_module.sim_manager import BaseHandle
+
+    m, _ = isaac_manager(monkeypatch, [])
+    m._handles["robot"] = ({}, BaseHandle.__new__(BaseHandle))
+    with pytest.raises(ValueError, match="chassis_link") as e:
+        IsaacPhotoEye.beam_attrs(config(parent="robot"), m)
+    assert "parent_prim" not in str(e.value)
+
+
+def test_obstacle_component_is_not_a_frame_parent(monkeypatch):
+    m, _ = isaac_manager(monkeypatch, [])
+    m._handles["table"] = ({"world": "w"}, object())  # an obstacle has no prop / prim_path
+    with pytest.raises(ValueError, match="prop component") as e:
+        IsaacPhotoEye.beam_attrs(config(parent="table"), m)
+    assert "obstacle" not in str(e.value)
+
+
+def test_local_pose_attributes_cannot_override_the_frame(monkeypatch):
+    m, _ = isaac_manager(monkeypatch, [])
+    m._prop_specs["belt"] = {"name": "belt"}
+    attrs = IsaacPhotoEye.beam_attrs(
+        config(parent="belt", local_position=[9, 9, 9], local_orientation_rpy_deg=[0, 0, 45]), m
+    )
+    assert attrs["local_position"] == pytest.approx([-0.25, 0.0, 0.03])
+    assert "local_orientation_rpy_deg" not in attrs
+    world = IsaacPhotoEye.beam_attrs(config(local_position=[9, 9, 9]), m)
+    assert "local_position" not in world
