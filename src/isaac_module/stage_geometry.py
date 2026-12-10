@@ -54,9 +54,18 @@ def moved(matrix: np.ndarray, vertices: np.ndarray) -> np.ndarray:
 
 def _rpy(matrix: np.ndarray) -> tuple[float, float, float]:
     """URDF roll, pitch, yaw (fixed-axis xyz) of a rotation."""
-    r = matrix[:3, :3]
-    pitch = math.asin(max(-1.0, min(1.0, -r[2, 0])))
-    if abs(r[2, 0]) < 1.0 - 1e-9:
+    r = np.asarray(matrix[:3, :3], float)
+    # divide out any uniform scale, so the gimbal test below sees cos(pitch)
+    norms = np.linalg.norm(r, axis=0)
+    r = r / np.where(norms > 0, norms, 1.0)
+    # atan2, not asin(-r20): stage transforms are float32, so a +-90 degree
+    # pitch arrives as |r20| ~ 1 - 1e-7, which asin turns into a 0.03 degree
+    # error and which leaves r00 / r10 (and so the yaw) as rounding noise
+    cos_pitch = math.hypot(r[0, 0], r[1, 0])
+    pitch = math.atan2(-r[2, 0], cos_pitch)
+    # 5e-6 clears the 1.4e-6 that float32 noise of 1e-6 in each of r00 / r10 can
+    # give cos_pitch at +-90 degrees; the gimbal branch costs at most 2 * 5e-6
+    if cos_pitch > 5e-6:
         return math.atan2(r[2, 1], r[2, 2]), pitch, math.atan2(r[1, 0], r[0, 0])
     return 0.0, pitch, math.atan2(-r[0, 1], r[1, 1])  # gimbal lock: fold roll into yaw
 
