@@ -357,8 +357,8 @@ def add_suctions(r, monkeypatch):
 # ---------------------------------------------------------------------------
 
 # which phases each handle type defines: the dispatcher must call exactly those
-BEFORE_AND_AFTER = ("force_torque", "spawner", "photo_eye", "wheeled", "swerve")
-AFTER_ONLY = ("scale",)
+BEFORE_AND_AFTER = ("force_torque", "scale", "spawner", "photo_eye", "wheeled", "swerve")
+AFTER_ONLY: tuple = ()
 BEFORE_ONLY = ("suction_weld", "suction_native")
 NO_HOOKS = ("range_sensor", "arm")
 
@@ -611,7 +611,6 @@ def test_failed_reset_clears_the_flag_skips_after_hooks_and_the_features_recover
     if not user:
         assert spawner.readings()["seconds_until_next"] == pytest.approx(until)  # frozen during the reset
     assert spawner.core._resetting  # still waiting for an after hook that is not coming
-    assert scale.missed_steps == 5  # the stale view cost it five steps, nothing worse
 
     # later steps: the beam samples again and the spawner resumes and restores its parcel
     rig.query.hits = []
@@ -620,14 +619,12 @@ def test_failed_reset_clears_the_flag_skips_after_hooks_and_the_features_recover
     rig.query.hits = [hit(0.2)]
     rig.world.step()
     assert eye.readings()["count"] == 2  # a real new edge, counted
-    # The scale does NOT heal by itself: with no after hook, nothing
-    # re-initializes its stale view. Its callback survives, misses accumulate
-    # and readings() starts to raise rather than serve the old weight...
+    # The scale heals by itself: its before hook marked the view stale, so
+    # with no after hook the next physics step re-initializes it.
     for _ in range(120):
         rig.world.step()
-    assert scale.missed_steps >= MAX_MISSED_STEPS
-    with pytest.raises(RuntimeError, match="no contact reading"):
-        scale.readings()
+    assert scale.missed_steps == 0
+    assert scale.readings()["weight_kg"] == pytest.approx(0.03, abs=1e-3)
     if user:  # the restart armed the timer at 0: the first parcel comes at once
         assert spawner.readings()["spawned"] > spawned
     else:  # the timer was frozen during the reset and ticks again
@@ -636,7 +633,7 @@ def test_failed_reset_clears_the_flag_skips_after_hooks_and_the_features_recover
     if not user:
         assert backend.poses[live[0]] == live_pose  # the parked parcel went back where it was
 
-    # ...until a reset completes: its after hook re-initializes the view
+    # a reset that completes still re-initializes the view through the after hook
     rig.world.on_reset = None
     inits = view.inits
     assert rig.m._reset_world(user=user) is True
