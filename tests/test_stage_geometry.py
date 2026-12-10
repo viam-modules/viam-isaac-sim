@@ -433,3 +433,22 @@ def test_rpy_keeps_the_yaw_with_float32_noise_in_the_first_column(noise):
     m32[0, 0], m32[1, 0] = noise, -noise
     out = stage_geometry._rpy(m32)
     assert _rpy_matrix(*out) == pytest.approx(m[:3, :3], abs=1e-5)
+
+
+@pytest.mark.parametrize("noise", [(1e-6, -1e-6), (-1e-6, -1e-6), (7e-7, 1e-6)])
+def test_rpy_keeps_the_yaw_with_float32_noise_of_1e_6_at_gimbal_lock(noise):
+    """Noise of 1e-6 in r00 / r10 puts hypot(r00, r10) at up to 1.4e-6: still gimbal lock."""
+    m = _rpy_matrix(0, -math.pi / 2, math.pi / 2)
+    m[0, 0], m[1, 0] = noise
+    m[2, 0] = 1.0 - 1e-12
+    out = stage_geometry._rpy(m)
+    assert _rpy_matrix(*out) == pytest.approx(_rpy_matrix(0, -math.pi / 2, math.pi / 2), abs=3e-6)
+
+
+@pytest.mark.parametrize("scale", [0.01, 100.0])
+@pytest.mark.parametrize("rpy", [(0.4, 0.2, -2.5), (0.3, -math.pi / 2 + 5e-5, 1.2)])
+def test_rpy_ignores_a_uniform_scale(scale, rpy):
+    """A scaled end-frame matrix gives the angles of the unscaled one (the gimbal test sees cos(pitch))."""
+    m = np.eye(4)
+    m[:3, :3] = scale * _rpy_matrix(*rpy)
+    assert _rpy_matrix(*stage_geometry._rpy(m)) == pytest.approx(_rpy_matrix(*rpy), abs=1e-9)
