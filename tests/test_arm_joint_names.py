@@ -256,6 +256,30 @@ def test_pin_link_to_world_fixes_root_at_spawn_pose():
         sim_manager._pin_link_to_world(stage, "/World/robot/nope", (0, 0, 0), None)
 
 
+def test_wheel_only_base_regains_arm_gains_once_a_mounted_arm_adds_dofs(monkeypatch):
+    manager, calls = _manager()
+    controller = _Controller(2)
+    robot = SimpleNamespace(
+        dof_names=list(WHEELS), name="base", get_articulation_controller=lambda: controller
+    )
+    manager.world.add_physics_callback = lambda *a: None
+    manager._isaac.WheeledRobot = lambda **kw: robot
+    manager._isaac.DifferentialController = lambda **kw: SimpleNamespace()
+    usd = {"arm_j1": (1e4, 300.0)}
+    monkeypatch.setattr(
+        sim_manager, "_usd_drive_gains", lambda prim, names: {n: usd[n] for n in names if n in usd}
+    )
+    manager._create_base_isaac("base", {"prim_path": "/World/b", "wheel_joints": list(WHEELS)})
+    assert [b[1] for b in manager._shared_bases] == ["/World/b"]  # registered with no arm DOFs
+
+    # a mounted arm's joints join the articulation, and the reset zeroes every gain
+    robot.dof_names = [*WHEELS, "arm_j1"]
+    controller.kps, controller.kds = np.zeros((1, 3)), np.ones((1, 3))
+    manager._restore_shared_base_gains()
+
+    assert controller.kps.reshape(-1).tolist() == [0.0, 0.0, 1e4]
+
+
 class _LiveArt(_Art):
     """Records the live joint writes an attaching arm makes."""
 
@@ -285,13 +309,14 @@ class _LiveArt(_Art):
 
 def _stub_usd(monkeypatch):
     authored = []
+    monkeypatch.setattr(sim_manager, "_stage_meters_per_unit", lambda prim: 1.0)
     monkeypatch.setattr(
-        sim_manager, "_validate_initial_joint_state", lambda prim, names, degrees: []
+        sim_manager, "_validate_initial_joint_state", lambda prim, names, degrees: ([], list(degrees))
     )
     monkeypatch.setattr(
         sim_manager,
         "_author_initial_joint_state",
-        lambda prim, names, degrees: authored.append((list(names), list(degrees))),
+        lambda prim, names, degrees: (authored.append((list(names), list(degrees))), list(degrees))[1],
     )
     return authored
 
@@ -373,7 +398,7 @@ def test_invalid_shared_initial_pose_builds_no_handle_and_writes_nothing(monkeyp
     monkeypatch.setattr(
         sim_manager,
         "_author_initial_joint_state",
-        lambda prim, names, degrees: authored.append(names),
+        lambda prim, names, degrees: (authored.append(names), list(degrees))[1],
     )
 
     def reject(prim, names, degrees):
