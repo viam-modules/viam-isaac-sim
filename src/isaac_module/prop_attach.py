@@ -17,7 +17,7 @@ from typing import Any, Callable, Optional
 
 from viam.logging import getLogger
 
-from .spatial import Quat, Vec3, pose_in_frame
+from .spatial import Quat, Vec3, pose_in_frame, quat_mul, quat_rotate
 
 LOGGER = getLogger("viam-isaac-sim.attach")
 
@@ -75,13 +75,18 @@ class PropAttachments:
         gripper: str,
         link_pose: tuple[Vec3, Quat],
         link_path: str,
+        prop_pose: Optional[tuple[Vec3, Quat]] = None,
     ) -> Attachment:
         """Weld prop to the link at its current pose relative to the link. A
-        prop that is already attached is detached first."""
+        prop that is already attached is detached first. prop_pose is the
+        prop's world pose when the caller has just set it: PhysX may report a
+        teleport only after the next step, so a read could return the old pose."""
         self.release(prop)
         if not self._sim.mock:
             link_path, link_pose = self._rigid_link(link_path, link_pose)
-        prop_position, prop_rotation = self._read_prop_pose(prop)
+        prop_position, prop_rotation = (
+            prop_pose if prop_pose is not None else self._read_prop_pose(prop)
+        )
         offset_position, offset_rotation = pose_in_frame(
             link_pose[0], link_pose[1], prop_position, prop_rotation
         )
@@ -90,15 +95,21 @@ class PropAttachments:
             body = self._rigid_body(prop)
             joint = f"{link_path}/attach_{prop}"
             if body != f"/World/{prop}":
-                # the joint holds the body, which may sit below the prop's root
-                body_position, body_rotation = _floats(
-                    self._sim._isaac.SingleXFormPrim(
-                        body, reset_xform_properties=False
-                    ).get_world_pose()
+                # the joint holds the body, which may sit below the prop's
+                # root: chain the body's pose in the root's frame onto the
+                # prop's offset
+                root_position, root_rotation = self._usd_pose(f"/World/{prop}")
+                body_position, body_rotation = self._usd_pose(body)
+                in_root_position, in_root_rotation = pose_in_frame(
+                    root_position, root_rotation, body_position, body_rotation
                 )
-                local_position, local_rotation = pose_in_frame(
-                    link_pose[0], link_pose[1], body_position, body_rotation
+                rotated = quat_rotate(offset_rotation, in_root_position)
+                local_position = (
+                    offset_position[0] + rotated[0],
+                    offset_position[1] + rotated[1],
+                    offset_position[2] + rotated[2],
                 )
+                local_rotation = quat_mul(offset_rotation, in_root_rotation)
             else:
                 local_position, local_rotation = offset_position, offset_rotation
             self._weld(link_path, body, joint, local_position, local_rotation)
@@ -124,7 +135,7 @@ class PropAttachments:
             try:
                 self._unweld(attachment)
             finally:
-                self._zero_velocity(prop)
+                self.zero_velocity(prop)
         LOGGER.info("detached %r from gripper %r", prop, attachment.gripper)
         return attachment
 
@@ -140,6 +151,13 @@ class PropAttachments:
             self.release(prop)
 
     # -- Isaac ---------------------------------------------------------------
+    def _usd_pose(self, path: str) -> tuple[Vec3, Quat]:
+        return _floats(
+            self._sim._isaac.SingleXFormPrim(
+                path, reset_xform_properties=False
+            ).get_world_pose()
+        )
+
     def _rigid_body(self, prop: str) -> str:
         """The prop prim if it is a rigid body, else its one descendant that
         is. A joint to a prim that is not a rigid body anchors to the world,
@@ -218,7 +236,7 @@ class PropAttachments:
         if prim is not None and prim.IsValid():
             prim.GetStage().RemovePrim(attachment.joint)
 
-    def _zero_velocity(self, prop: str) -> None:
+    def zero_velocity(self, prop: str) -> None:
         """Release the prop at rest. A cube prop is a scene object with
         velocity setters; for another prop, the rigid body's USD velocity
         attributes are written, which PhysX reads while playing."""

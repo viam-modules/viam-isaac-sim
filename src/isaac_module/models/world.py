@@ -78,7 +78,8 @@ DoCommand:
   {"command": "get_prop_pose", "prop": "pick_block"} |
   {"command": "set_prop_pose", "prop": "pick_block", "position": [x, y, z],
    "orientation_wxyz": [w, x, y, z]} |
-  {"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper"} |
+  {"command": "attach_prop", "prop": "pick_block", "gripper": "pick-gripper",
+   "position": [x, y, z], "orientation_wxyz": [w, x, y, z]} (pose optional) |
   {"command": "detach_prop", "prop": "pick_block"} |
   {"command": "start_episode", "output_dir": "runs/demo/episodes",
    "cosmos_output_dir": "runs/demo/cosmos", "episode_id": "000042",
@@ -303,7 +304,13 @@ class IsaacWorld(Generic, EasyResource):
             gripper = str(command.get("gripper", ""))
             if not prop or not gripper:
                 raise ValueError("attach_prop requires prop and gripper")
-            return await asyncio.to_thread(sim.attach_prop, prop, gripper)
+            return await asyncio.to_thread(
+                sim.attach_prop,
+                prop,
+                gripper,
+                command.get("position"),
+                command.get("orientation_wxyz"),
+            )
         if cmd == "detach_prop":
             prop = str(command.get("prop", ""))
             if not prop:
