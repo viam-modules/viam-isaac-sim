@@ -2892,6 +2892,8 @@ class SimManager:
             self._added_usd[name] = entry
             self._obstacle_colliders.pop(name, None)
             self._obstacle_meshes.pop(name, None)
+            # a referenced asset may bring colliders: a scale's view is stale
+            self._reset_for_collider_edit()
 
         self.run(_add, timeout=60.0)
 
@@ -4787,6 +4789,28 @@ class SimManager:
             self._keep_bodies_awake(name, paths)
         except Exception:
             LOGGER.exception("scale %s: could not disable sleeping on the props", name)
+        try:
+            return self._finish_scale(name, spec, prim_name, prim_path, key, cached, authored, paths)
+        except BaseException:
+            # no handle will be registered, so nothing else releases the bodies
+            try:
+                self._release_bodies(name)
+            except Exception:
+                LOGGER.exception("scale %s: could not restore the sleep thresholds", name)
+            raise
+
+    def _finish_scale(
+        self,
+        name: str,
+        spec: ScaleSpec,
+        prim_name: str,
+        prim_path: str,
+        key: Any,
+        cached: Any,
+        authored: bool,
+        paths: list[str],
+    ) -> ScaleHandle:
+        """Sim thread: build or reuse the contact view and attach the handle."""
         cached_view = cached[1] if cached is not None and cached[0] == key else None
         state: dict[str, Any] = {"view": cached_view, "paths": cached[2] if cached else []}
         if cached_view is not None and state["paths"] == paths:
@@ -4855,8 +4879,10 @@ class SimManager:
         parcel left on the platform would drift to 0 kg. A zero sleep threshold
         keeps the bodies a scale weighs (and only those) awake; the threshold
         authored before is saved and put back by `_release_bodies`. Edits
-        physics USD: callers follow it with a world reset. `apply_api` maps a
-        prim to its PhysxRigidBodyAPI (injected in tests)."""
+        physics USD while playing: the scale's own view build resets the
+        world (a re-add that reuses its view does not), and the new threshold
+        is read at the next reset. `apply_api` maps a prim to its
+        PhysxRigidBodyAPI (injected in tests)."""
         if apply_api is None:
             from pxr import PhysxSchema
 
@@ -4946,10 +4972,29 @@ class SimManager:
             if view is None:
                 return 0.0
             if state.get("stale"):
-                # a collider edit: re-initialize before reading; a failure
-                # raises (a missed step) and is retried on the next step
-                view.initialize()
+                # a collider edit: re-initialize before reading. A failure
+                # raises (a missed step) and is retried with a backoff (1, 2,
+                # 4 ... steps, capped at about 1 s of sim time), logged once
+                if state.get("skip", 0) > 0:
+                    state["skip"] -= 1
+                    return None
+                try:
+                    view.initialize()
+                except Exception as e:
+                    fails = state["fails"] = state.get("fails", 0) + 1
+                    cap = max(1, round(1.0 / float(self.world.get_physics_dt())))
+                    state["skip"] = min(2 ** (fails - 1), cap)
+                    if fails == 1:
+                        LOGGER.warning(
+                            "scale %s: re-initializing its contact view failed, retrying: %s",
+                            name,
+                            e,
+                        )
+                    raise
                 state["stale"] = False
+                if state.get("fails"):
+                    LOGGER.info("scale %s: contact view re-initialized after %d failures", name, state["fails"])
+                state["fails"] = state["skip"] = 0
             import numpy as np
 
             forces = view.get_contact_force_matrix(dt=float(self.world.get_physics_dt()))
@@ -4972,6 +5017,7 @@ class SimManager:
             if state["view"] is not None:
                 state["view"].initialize()
                 state["stale"] = False
+                state["fails"] = state["skip"] = 0
 
         def invalidate() -> None:
             state["stale"] = True

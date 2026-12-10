@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -356,6 +357,10 @@ class FakeView:
         self.world = world
         self.created_at = world.resets if world else 0
         self.init_after_reset = []  # per initialize(): had the world reset since creation?
+        self.ready = False  # data only after a successful initialize(), as in Isaac
+
+    def go_stale(self):
+        self.ready = False
 
     def initialize(self):
         self.inits += 1
@@ -363,9 +368,13 @@ class FakeView:
             self.init_after_reset.append(self.world.resets > self.created_at)
         if self.fail_init:
             raise RuntimeError("stale")
+        self.ready = True
 
     def get_contact_force_matrix(self, dt):
         import numpy as np
+
+        if not self.ready:
+            raise RuntimeError("view not initialized")
 
         return np.array([[[0.0, 0.0, 0.03 * GRAVITY]]])
 
@@ -403,8 +412,10 @@ def isaac(manager, monkeypatch):
         manager, "_author_scale_platform", lambda spec, path: authored.append(path)
     )
 
+    manager.fail_new_views = False
+
     def new_view(**kw):
-        views.append(FakeView(world=manager.world))
+        views.append(FakeView(fail_init=manager.fail_new_views, world=manager.world))
         return views[-1]
 
     manager._isaac = SimpleNamespace(RigidContactView=new_view)
@@ -554,6 +565,7 @@ def test_a_failing_view_reinitialize_does_not_fail_the_obstacle_edit(isaac, monk
     handle.on_step(DT)  # the read fails: a missed step, not an exception
     assert handle.missed_steps == 1
     view.fail_init = False
+    handle.on_step(DT)  # backing off: this step is skipped
     handle.on_step(DT)  # the stale flag stayed set, so it retries and recovers
     assert handle.missed_steps == 0
     isaac.remove_obstacle("table", token)
@@ -665,3 +677,111 @@ def test_a_stale_close_does_not_remove_a_newer_scale(isaac):
     assert list(isaac.world.callbacks) == ["scale:scale"]
     isaac.remove_scale("scale", new)
     assert "scale" not in isaac._handles and "scale" not in isaac._prop_specs
+
+
+def _real_sleep_guard(isaac, monkeypatch, authored):
+    stage, attrs, api = _sleep_stage(authored)
+    isaac.world.stage = stage
+    keep, release = isaac._keep_bodies_awake, isaac._release_bodies
+    monkeypatch.setattr(isaac, "_keep_bodies_awake", lambda o, p: keep(o, p, api))
+    monkeypatch.setattr(isaac, "_release_bodies", lambda o: release(o, api))
+    return attrs
+
+
+def test_a_failed_create_releases_the_bodies(isaac, monkeypatch):
+    attrs = _real_sleep_guard(isaac, monkeypatch, {"/World/block": 0.5})
+    isaac.fail_new_views = True
+    with pytest.raises(RuntimeError, match="stale"):
+        isaac.create_scale("scale", ATTRS)
+    assert attrs["/World/block"].value == 0.5  # the authored threshold is back
+    assert isaac._sleep_saved == {}
+
+
+def test_a_failed_reconfigure_releases_the_bodies(isaac, monkeypatch):
+    attrs = _real_sleep_guard(isaac, monkeypatch, {"/World/block": None})
+    isaac.create_scale("scale", ATTRS)
+    assert attrs["/World/block"].value == 0.0
+    isaac.fail_new_views = True
+    with pytest.raises(RuntimeError, match="stale"):
+        isaac.create_scale("scale", dict(ATTRS, size_m=[0.4, 0.35, 0.45]))
+    assert attrs["/World/block"].value is None
+    assert isaac._sleep_saved == {}
+    isaac.remove_scale("scale", None)  # the model's later close is harmless
+    assert isaac._sleep_saved == {}
+
+
+def _stale_scale(isaac):
+    handle = isaac.create_scale("scale", ATTRS)
+    isaac._handles["scale"] = ({}, handle)
+    view = isaac.views[0]
+    handle.on_step(DT)
+    assert handle.missed_steps == 0 and view.inits == 1
+    view.go_stale()  # a collider edit leaves the physics view unusable
+    handle.invalidate()
+    return handle, view
+
+
+def test_a_failed_reinitialize_is_retried_until_it_recovers(isaac):
+    handle, view = _stale_scale(isaac)
+    view.fail_init = True
+    for _ in range(20):
+        handle.on_step(DT)
+    assert handle.missed_steps == 20
+    view.fail_init = False
+    for _ in range(70):  # the backoff is capped at about 1 s
+        handle.on_step(DT)
+        if handle.missed_steps == 0:
+            break
+    assert handle.missed_steps == 0 and view.ready
+
+
+def test_a_reinitialize_that_keeps_failing_backs_off_and_logs_once(isaac, caplog):
+    handle, view = _stale_scale(isaac)
+    view.fail_init = True
+    inits = view.inits
+    with caplog.at_level(logging.INFO, logger="viam-isaac-sim"):
+        for _ in range(600):  # 10 s of sim time
+            handle.on_step(DT)
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1 and "scale" in warnings[0].getMessage()
+        assert view.inits - inits < 30  # not one attempt per step
+        assert view.inits - inits > 5  # still retrying
+        view.fail_init = False
+        for _ in range(70):
+            handle.on_step(DT)
+    assert handle.missed_steps == 0
+    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    assert len(infos) == 1 and "re-initialized" in infos[0].getMessage()
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+
+
+def test_a_world_reset_clears_the_backoff(isaac):
+    handle, view = _stale_scale(isaac)
+    view.fail_init = True
+    for _ in range(5):
+        handle.on_step(DT)
+    view.fail_init = False
+    handle.on_world_reset()  # reinitializes now, whatever the backoff says
+    handle.on_step(DT)
+    assert handle.missed_steps == 0
+
+
+def test_a_world_reset_clears_the_stale_flag(isaac):
+    handle, view = _stale_scale(isaac)
+    inits = view.inits
+    handle.on_world_reset()
+    assert view.inits == inits + 1
+    handle.on_step(DT)
+    assert view.inits == inits + 1  # not re-initialized a second time
+
+
+def test_add_usd_marks_the_scale_view_stale(isaac):
+    isaac._isaac.add_reference_to_stage = lambda **kw: None
+    isaac._isaac.SingleXFormPrim = lambda path: SimpleNamespace(set_world_pose=lambda **kw: None)
+    handle, view = _stale_scale(isaac)
+    handle.on_step(DT)  # recovers from the edit above
+    inits = view.inits
+    isaac.add_usd_reference("/x.usd", "/World/thing")
+    assert view.inits == inits  # marked stale, rebuilt on the next read
+    handle.on_step(DT)
+    assert view.inits == inits + 1
