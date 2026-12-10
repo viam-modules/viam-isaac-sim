@@ -65,7 +65,6 @@ UR_JOINT_NAMES = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
-FRANKA_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
 LITE6_JOINT_NAMES = tuple(f"joint{index}" for index in range(1, 7))
 LITE6_JAW_LAYOUTS: dict[str, tuple[float, float]] = {
     "narrow": (-1.0, 1.0),
@@ -188,9 +187,7 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "usd": [
             "/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd",
             "/Isaac/Robots/Franka/franka.usd",
-        ],
-        # the arm only: the hand's finger joints are not part of the arm's DOFs
-        "joint_names": FRANKA_JOINT_NAMES,
+        ]
     },
     "robotiq_2f_85": {
         "kind": "gripper",
@@ -5335,7 +5332,7 @@ class IsaacArmHandle(ArmHandle):
         self._warned_unrestricted_gains = True
         LOGGER.warning(
             "arm %r: drive_stiffness/drive_damping apply to every DOF of the "
-            "articulation (%s), including any gripper joints; set joint_names "
+            "articulation (%s), which may include gripper joints; set joint_names "
             "to restrict them to the arm's joints",
             self._prim_path, ", ".join(self._joint_names),
         )

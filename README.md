@@ -397,11 +397,12 @@ are written to USD and applied live (removing an attribute, or setting it to
 that changes a gain to `null` logs a warning and keeps that gain in effect. The one
 exception is the `ur5e` default: removing `drive_damping` applies that default
 again live and logs it, while `null` still keeps the gain in effect). They apply to this arm's joints only (arms can share an
-articulation; `franka` and the other known assets name their arm joints, so a gripper in the
-same articulation keeps its own gains; on an arm with no `joint_names` from
-config or asset, a gain reaches every DOF of the articulation, including any
-gripper joints, and the module logs a warning once: set `joint_names` to restrict
-it. A list must have one value per joint the arm drives, else the config is
+articulation; on an arm with no `joint_names` from config or from a known
+asset (`franka`, for one, has none, so its arm is every DOF of the articulation,
+fingers included), a gain reaches every DOF of the articulation, which may
+include gripper joints, and the module logs a warning once: set `joint_names`
+(for `franka`, `panda_joint1` to `panda_joint7`) to restrict it. A list must
+have one value per joint the arm drives, else the config is
 rejected (at validation when the joint order is known, otherwise at spawn)), are written to USD so a world reset keeps them, and are
 reapplied to the live controller after every reset; `dynamics_metadata`
 reports the values in effect. **UR5e default changed:** `ur5e` now defaults to

@@ -408,15 +408,36 @@ XARM = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6",
         "drive_joint", "left_finger_joint", "right_outer_knuckle_joint"]
 
 
-def test_franka_asset_names_its_arm_joints():
-    assert KNOWN_ASSETS["franka"]["joint_names"] == tuple(FRANKA[:7])
-    stiffness, damping = SimManager._arm_drive_gains(
-        {"asset": "franka", "drive_damping": 40}, KNOWN_ASSETS["franka"], FRANKA[:7]
+def test_franka_asset_keeps_its_original_joint_count(monkeypatch):
+    assert "joint_names" not in KNOWN_ASSETS["franka"]
+    arm, art = _spawn({"asset": "franka"}, monkeypatch, FRANKA)
+    assert len(arm.joint_names()) == 9  # fingers still driven through the arm
+    assert MockArmHandle(SimpleNamespace(), "a", {"asset": "franka"}).joint_names() == tuple(
+        f"joint{i}" for i in range(1, 7)
     )
-    assert stiffness is None and damping == [40.0] * 7  # fingers are not the arm's
-    art = _Art(FRANKA)
-    _handle(art, KNOWN_ASSETS["franka"]["joint_names"], drive_damping=40)
+
+
+def test_scalar_gain_on_franka_reaches_every_dof_and_warns_once(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    arm, art = _spawn({"asset": "franka", "drive_damping": 40}, monkeypatch, FRANKA)
+    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 9
+    assert len(warnings) == 1
+    assert "joint_names" in warnings[0][0] and "may include gripper" in warnings[0][0]
+    arm.set_drive_gains(None, [50.0] * 9)
+    assert len(warnings) == 1
+
+
+def test_joint_names_restrict_a_franka_gain_to_the_arm(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    attrs = {"asset": "franka", "drive_damping": 40, "joint_names": FRANKA[:7]}
+    arm, art = _spawn(attrs, monkeypatch, FRANKA)
     assert art.controller.kds.reshape(-1).tolist() == [40.0] * 7 + [1.0] * 2
+    assert len(arm.joint_names()) == 7 and not warnings
+    IsaacArm.validate_config(_config({**attrs, "drive_damping": [1.0] * 7}))
+    with pytest.raises(ValueError, match=r"\(7\), got 9"):
+        IsaacArm.validate_config(_config({**attrs, "drive_damping": [1.0] * 9}))
 
 
 def test_scalar_gain_without_joint_names_reaches_every_dof_and_warns_once(monkeypatch):
@@ -451,13 +472,18 @@ def test_gripper_named_arm_joints_still_get_the_gain():
 
 
 def test_list_length_mismatch_is_an_error_never_dropped():
-    with pytest.raises(ValueError, match=r"drive_damping needs one value per joint \(7\), got 9"):
-        IsaacArm.validate_config(_config({"asset": "franka", "drive_damping": [1.0] * 9}))
-    IsaacArm.validate_config(_config({"asset": "franka", "drive_damping": [1.0] * 7}))
-    with pytest.raises(ValueError, match=r"\(9\), got 7"):  # joint order known only at spawn
+    # franka has no joint_names: validation cannot know the count, so the
+    # spawn (real DOFs) and the mock (its own count) decide, never a drop
+    IsaacArm.validate_config(_config({"asset": "franka", "drive_damping": [1.0] * 9}))
+    IsaacArm.validate_config(_config({"asset": "franka", "drive_damping": [1.0] * 6}))
+    with pytest.raises(ValueError, match=r"\(9\), got 7"):
         SimManager._arm_drive_gains({"drive_damping": [1.0] * 7}, {}, FRANKA)
     with pytest.raises(ValueError, match=r"\(9\), got 7"):
         _handle(_Art(FRANKA), None, drive_stiffness=[1.0] * 7)
+    mock = MockArmHandle(SimpleNamespace(), "a", {"asset": "franka", "drive_damping": [1.0] * 6})
+    assert mock.drive_gains()[1] == [1.0] * 6  # a list that validates also reconfigures
+    with pytest.raises(ValueError, match=r"\(6\), got 9"):
+        MockArmHandle(SimpleNamespace(), "a", {"asset": "franka", "drive_damping": [1.0] * 9})
 
 
 def test_removing_usd_path_live_keeps_the_urdf_arm_off_the_ur5e_default():
@@ -512,8 +538,3 @@ def test_remove_arm_clears_the_null_warning_state(monkeypatch):
     assert "a" in manager._arm_gain_attrs
     manager.remove_arm("a")
     assert "a" not in manager._arm_gain_attrs
-
-
-def test_spawned_franka_scalar_gain_leaves_the_fingers_alone(monkeypatch):
-    _, art = _spawn({"asset": "franka", "drive_damping": 40}, monkeypatch, FRANKA)
-    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 7 + [1.0] * 2
