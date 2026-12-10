@@ -5,6 +5,7 @@ unchanged. Isaac imports stay inside IsaacRangeSensorHandle, which only runs
 on the sim thread in Isaac mode.
 """
 
+import functools
 import math
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -124,19 +125,25 @@ def _vec(value: Any, key: str, n: int) -> tuple[float, ...]:
     return tuple(vals)
 
 
-def ray_directions(spec: RangeSpec) -> list[Vec3]:
+def ray_directions(spec: RangeSpec) -> tuple[Vec3, ...]:
     """Unit ray directions in the sensor frame (+X is the cone axis): the axis
     ray first, then `rings` rings of `rays_per_ring`. Ring i sits i/rings *
     cone/2 off the axis; the first ray of a ring points toward +Y, the rest
-    follow evenly toward +Z. cone 0 is the axis ray alone."""
+    follow evenly toward +Z. cone 0 is the axis ray alone. Computed once per
+    cone shape, since every read casts the same rays."""
+    return _ray_directions(spec.cone_deg, spec.rings, spec.rays_per_ring)
+
+
+@functools.lru_cache(maxsize=32)
+def _ray_directions(cone_deg: float, rings: int, rays_per_ring: int) -> tuple[Vec3, ...]:
     rays: list[Vec3] = [(1.0, 0.0, 0.0)]
-    if spec.cone_deg <= 0:
-        return rays
-    half = math.radians(spec.cone_deg) / 2.0
-    for i in range(1, spec.rings + 1):
-        theta = i / spec.rings * half
-        for k in range(spec.rays_per_ring):
-            phi = 2.0 * math.pi * k / spec.rays_per_ring
+    if cone_deg <= 0:
+        return tuple(rays)
+    half = math.radians(cone_deg) / 2.0
+    for i in range(1, rings + 1):
+        theta = i / rings * half
+        for k in range(rays_per_ring):
+            phi = 2.0 * math.pi * k / rays_per_ring
             rays.append(
                 (
                     math.cos(theta),
@@ -144,7 +151,7 @@ def ray_directions(spec: RangeSpec) -> list[Vec3]:
                     math.sin(theta) * math.sin(phi),
                 )
             )
-    return rays
+    return tuple(rays)
 
 
 def measure(spec: RangeSpec, cast: Cast) -> float:
