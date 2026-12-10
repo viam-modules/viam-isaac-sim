@@ -65,6 +65,7 @@ UR_JOINT_NAMES = (
     "wrist_2_joint",
     "wrist_3_joint",
 )
+FRANKA_JOINT_NAMES = tuple(f"panda_joint{index}" for index in range(1, 8))
 LITE6_JOINT_NAMES = tuple(f"joint{index}" for index in range(1, 7))
 LITE6_JAW_LAYOUTS: dict[str, tuple[float, float]] = {
     "narrow": (-1.0, 1.0),
@@ -187,7 +188,9 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "usd": [
             "/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd",
             "/Isaac/Robots/Franka/franka.usd",
-        ]
+        ],
+        # the arm only: the hand's finger joints are not part of the arm's DOFs
+        "joint_names": FRANKA_JOINT_NAMES,
     },
     "robotiq_2f_85": {
         "kind": "gripper",
@@ -844,26 +847,6 @@ def asset_default_gain(attrs: dict[str, Any], meta: dict[str, Any], key: str) ->
     if key in attrs:
         return attrs[key]
     return None if attrs.get("usd_path") else meta.get(key)
-
-
-_GRIPPER_JOINT_MARKERS = ("finger", "gripper", "knuckle")
-
-
-def _is_gripper_joint(name: str) -> bool:
-    lowered = str(name).lower()
-    return any(marker in lowered for marker in _GRIPPER_JOINT_MARKERS)
-
-
-def drop_gripper_gains(
-    joint_names: Sequence[str], gains: list[float | None] | None
-) -> list[float | None] | None:
-    """Per-joint gains with the gripper joints of an integrated articulation set
-    to None (keep their own gains). Used when the arm's joints are the whole
-    articulation because no joint_names are known."""
-    if gains is None:
-        return None
-    kept = [None if _is_gripper_joint(n) else g for n, g in zip(joint_names, gains)]
-    return None if all(g is None for g in kept) else kept
 
 
 def expand_drive_gain(
@@ -3527,6 +3510,12 @@ class SimManager:
         is applied again."""
         meta = KNOWN_ASSETS.get(str(attrs.get("asset", "")), {})
         names = handle.joint_names()
+        # The asset default belongs to the USD that was loaded, and a changed
+        # usd_path is not reloaded: judge it by the spawn attributes.
+        spawn_attrs = getattr(self, "_handles", {}).get(name, ({},))[0]
+        attrs = {k: v for k, v in attrs.items() if k != "usd_path"}
+        if spawn_attrs.get("usd_path"):
+            attrs["usd_path"] = spawn_attrs["usd_path"]
         try:
             stiffness, damping = self._arm_drive_gains(attrs, meta, names)
         except ValueError as exc:
@@ -3542,10 +3531,10 @@ class SimManager:
             key for key in gain_keys
             if key in attrs and attrs[key] is None and before.get(key) is not None
         ]
-        seen[name] = {key: attrs.get(key) for key in gain_keys}
+        seen[name] = {key: attrs[key] for key in gain_keys if key in attrs}
         restored = [
             key for key in gain_keys
-            if key not in attrs and before.get(key) is not None
+            if key not in attrs and key in before
             and asset_default_gain(attrs, meta, key) is not None
         ]
         if restored:
@@ -3717,10 +3706,6 @@ class SimManager:
                 "drive_damping", count, joint_names,
             ),
         )
-        if not (attrs.get("joint_names") or meta.get("joint_names")):
-            # the arm is the whole articulation: leave an integrated gripper's
-            # joints (franka fingers) on their own gains
-            gains = tuple(drop_gripper_gains(joint_names, g) for g in gains)
         return gains
 
     def _author_arm_drives(
@@ -5285,13 +5270,9 @@ class IsaacArmHandle(ArmHandle):
         self._drive_damping = expand_drive_gain(
             drive_damping, "drive_damping", count, self._joint_names
         )
-        if not joint_names:
-            self._drive_stiffness = drop_gripper_gains(
-                self._joint_names, self._drive_stiffness
-            )
-            self._drive_damping = drop_gripper_gains(
-                self._joint_names, self._drive_damping
-            )
+        self._explicit_joints = bool(joint_names)
+        self._warned_unrestricted_gains = False
+        self._warn_unrestricted_gains()
         self.apply_drive_gains()
         self._target: list[float] | None = (
             list(initial_target) if initial_target is not None else None
@@ -5339,7 +5320,25 @@ class IsaacArmHandle(ArmHandle):
         """Replace this arm's per-joint gains and apply them live. Sim thread."""
         self._drive_stiffness = list(stiffness) if stiffness is not None else None
         self._drive_damping = list(damping) if damping is not None else None
+        self._warn_unrestricted_gains()
         self.apply_drive_gains()
+
+    def _warn_unrestricted_gains(self) -> None:
+        """Once per arm: without joint_names every DOF of the articulation is
+        this arm's, so a gain also reaches any gripper joints in it."""
+        if (
+            self._explicit_joints
+            or self._warned_unrestricted_gains
+            or (self._drive_stiffness is None and self._drive_damping is None)
+        ):
+            return
+        self._warned_unrestricted_gains = True
+        LOGGER.warning(
+            "arm %r: drive_stiffness/drive_damping apply to every DOF of the "
+            "articulation (%s), including any gripper joints; set joint_names "
+            "to restrict them to the arm's joints",
+            self._prim_path, ", ".join(self._joint_names),
+        )
 
     def apply_drive_gains(self) -> None:
         """Set this arm's drive_stiffness/drive_damping on its own DOF indices

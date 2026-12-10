@@ -233,13 +233,13 @@ def test_only_the_ur5e_defaults_its_damping():
             assert "drive_damping" not in KNOWN_ASSETS[name]
 
 
-def _spawn(attrs, monkeypatch):
+def _spawn(attrs, monkeypatch, dofs=UR):
     monkeypatch.setattr(sim_manager, "_reset_articulation_at_pose", lambda *a: None)
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
     manager._shared_bases = []
-    art = _Art(UR)
+    art = _Art(dofs)
     manager._resolve_usd = lambda a: ("/fake.usd", KNOWN_ASSETS.get(a.get("asset"), {}))
     manager._require_prim = lambda path: None
     manager._isaac = SimpleNamespace(
@@ -263,9 +263,9 @@ def test_ur_asset_default_applied_and_attributes_override(monkeypatch):
 
 
 def test_non_ur_asset_without_attributes_keeps_authored_drives(monkeypatch):
-    _, art = _spawn({"asset": "franka"}, monkeypatch)
-    assert art.controller.kps.reshape(-1).tolist() == [7.0] * 6
-    assert art.controller.kds.reshape(-1).tolist() == [1.0] * 6
+    _, art = _spawn({"asset": "franka"}, monkeypatch, FRANKA)
+    assert art.controller.kps.reshape(-1).tolist() == [7.0] * 9
+    assert art.controller.kds.reshape(-1).tolist() == [1.0] * 9
     _, art = _spawn({"usd_path": "/x.usd", "joint_names": UR}, monkeypatch)
     assert art.controller.kps.reshape(-1).tolist() == [7.0] * 6
 
@@ -404,26 +404,86 @@ def test_ur5e_default_skipped_when_usd_path_overrides_the_asset(monkeypatch):
 
 
 FRANKA = [f"panda_joint{i}" for i in range(1, 8)] + ["panda_finger_joint1", "panda_finger_joint2"]
+XARM = ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6",
+        "drive_joint", "left_finger_joint", "right_outer_knuckle_joint"]
 
 
-def test_scalar_gain_skips_gripper_joints_without_joint_names():
-    art = _Art(FRANKA)
-    arm = _handle(art, None, drive_stiffness=500.0, drive_damping=40)
-    assert art.controller.kps.reshape(-1).tolist() == [500.0] * 7 + [7.0] * 2
-    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 7 + [1.0] * 2
-    assert arm.drive_gains()[1][-2:] == [None, None]
-    explicit = _Art(FRANKA)
-    _handle(explicit, FRANKA, drive_damping=40)  # explicit joint_names are honoured
-    assert explicit.controller.kds.reshape(-1).tolist() == [40.0] * 9
-
-
-def test_manager_gains_skip_gripper_joints_without_joint_names():
-    stiffness, damping = SimManager._arm_drive_gains({"drive_damping": 40}, {}, FRANKA)
-    assert stiffness is None and damping == [40.0] * 7 + [None, None]
-    _, damping = SimManager._arm_drive_gains(
-        {"joint_names": FRANKA, "drive_damping": 40}, {}, FRANKA
+def test_franka_asset_names_its_arm_joints():
+    assert KNOWN_ASSETS["franka"]["joint_names"] == tuple(FRANKA[:7])
+    stiffness, damping = SimManager._arm_drive_gains(
+        {"asset": "franka", "drive_damping": 40}, KNOWN_ASSETS["franka"], FRANKA[:7]
     )
-    assert damping == [40.0] * 9
+    assert stiffness is None and damping == [40.0] * 7  # fingers are not the arm's
+    art = _Art(FRANKA)
+    _handle(art, KNOWN_ASSETS["franka"]["joint_names"], drive_damping=40)
+    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 7 + [1.0] * 2
+
+
+def test_scalar_gain_without_joint_names_reaches_every_dof_and_warns_once(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: warnings.append(a))
+    art = _Art(XARM)  # no name guess: drive_joint and friends all get the gain
+    arm = _handle(art, None, drive_stiffness=500.0, drive_damping=40)
+    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 9
+    assert arm.drive_gains()[0] == [500.0] * 9
+    assert len(warnings) == 1 and "joint_names" in warnings[0][0] and "gripper" in warnings[0][0]
+    arm.set_drive_gains([1.0] * 9, [2.0] * 9)
+    assert len(warnings) == 1  # once per arm
+    names = _Art(XARM)
+    _handle(names, XARM, drive_damping=40)  # explicit joint_names: no warning
+    _handle(_Art(XARM), None)  # no gains: no warning
+    assert len(warnings) == 1
+
+
+def test_manager_gains_cover_every_dof_without_joint_names():
+    stiffness, damping = SimManager._arm_drive_gains({"drive_damping": 40}, {}, FRANKA)
+    assert stiffness is None and damping == [40.0] * 9
+    _, damping = SimManager._arm_drive_gains(
+        {"joint_names": FRANKA[:7], "drive_damping": 40}, {}, FRANKA[:7]
+    )
+    assert damping == [40.0] * 7
+
+
+def test_gripper_named_arm_joints_still_get_the_gain():
+    names = ["gripper_arm_joint1", "steering_knuckle_fl"]
+    _, damping = SimManager._arm_drive_gains({"drive_damping": 40}, {}, names)
+    assert damping == [40.0, 40.0]
+
+
+def test_list_length_mismatch_is_an_error_never_dropped():
+    with pytest.raises(ValueError, match=r"drive_damping needs one value per joint \(7\), got 9"):
+        IsaacArm.validate_config(_config({"asset": "franka", "drive_damping": [1.0] * 9}))
+    IsaacArm.validate_config(_config({"asset": "franka", "drive_damping": [1.0] * 7}))
+    with pytest.raises(ValueError, match=r"\(9\), got 7"):  # joint order known only at spawn
+        SimManager._arm_drive_gains({"drive_damping": [1.0] * 7}, {}, FRANKA)
+    with pytest.raises(ValueError, match=r"\(9\), got 7"):
+        _handle(_Art(FRANKA), None, drive_stiffness=[1.0] * 7)
+
+
+def test_removing_usd_path_live_keeps_the_urdf_arm_off_the_ur5e_default():
+    arm = _handle(_Art(), UR)
+    manager = object.__new__(SimManager)
+    manager.mock = True
+    manager._isaac = None
+    spawn = {"asset": "ur5e", "usd_path": "/x.urdf"}
+    manager._handles = {"a": (spawn, arm)}
+    manager._update_arm_gains("a", {"asset": "ur5e"}, arm)
+    assert arm.drive_gains() == (None, None)
+
+
+def test_null_then_removed_logs_the_default_line(monkeypatch):
+    arm = _handle(_Art(), UR, drive_damping=50.0)
+    manager = object.__new__(SimManager)
+    manager.mock = True
+    manager._isaac = None
+    manager._handles = {"a": ({"asset": "ur5e", "drive_damping": 50.0}, arm)}
+    infos = []
+    monkeypatch.setattr(sim_manager.LOGGER, "info", lambda *a, **k: infos.append(a))
+    monkeypatch.setattr(sim_manager.LOGGER, "warning", lambda *a, **k: None)
+    manager._update_arm_gains("a", {"asset": "ur5e", "drive_damping": None}, arm)
+    assert infos == []
+    manager._update_arm_gains("a", {"asset": "ur5e"}, arm)
+    assert len(infos) == 1 and "drive_damping" in infos[0][2]
 
 
 def test_removing_ur5e_damping_applies_default_and_logs(monkeypatch):
@@ -452,3 +512,8 @@ def test_remove_arm_clears_the_null_warning_state(monkeypatch):
     assert "a" in manager._arm_gain_attrs
     manager.remove_arm("a")
     assert "a" not in manager._arm_gain_attrs
+
+
+def test_spawned_franka_scalar_gain_leaves_the_fingers_alone(monkeypatch):
+    _, art = _spawn({"asset": "franka", "drive_damping": 40}, monkeypatch, FRANKA)
+    assert art.controller.kds.reshape(-1).tolist() == [40.0] * 7 + [1.0] * 2
