@@ -55,6 +55,11 @@
       "short_description": "GPS, IMU and compass readings from a simulated rigid body"
     },
     {
+      "model": "viam-labs:isaac-sim:scale",
+      "api": "rdk:component:sensor",
+      "short_description": "A platform scale: weighs what presses on its platform, with tare"
+    },
+    {
       "model": "viam-labs:isaac-sim:force_torque",
       "api": "rdk:component:sensor",
       "short_description": "A wrist force-torque sensor on a simulated arm, like the MuJoCo model"

@@ -28,6 +28,7 @@ What it is/does
 | `viam-labs:isaac-sim:base` | `base` | Spawns a differential-drive robot (e.g. jetbot) and drives it, or drives a robot's planar joints or swerve modules. |
 | `viam-labs:isaac-sim:motor` | `motor` | A thruster that pushes a rigid body (a floating prop, say); two of them steer by differential thrust. |
 | `viam-labs:isaac-sim:movement_sensor` | `movement_sensor` | GPS, IMU and compass readings from a rigid body. |
+| `viam-labs:isaac-sim:scale` | `sensor` | A platform scale: weighs the props resting on its platform, with tare. |
 | `viam-labs:isaac-sim:force_torque` | `sensor` | A six-axis wrist force-torque sensor on an arm, like `viam-labs:mujoco-sim:force_torque`. |
 | `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
 | `viam-labs:isaac-sim:photo_eye` | `sensor` | A through-beam photo-eye: one PhysX ray sampled every physics step, counting each time the beam becomes blocked. |
@@ -822,6 +823,65 @@ the component the prim belongs to, not `world` (rejected).
     "max_range_m": 12,
     "rate_hz": 5
   }
+}
+```
+
+### scale attributes
+
+A platform scale, with the same contract as `viam-labs:mujoco-sim:scale`. `world`
+and `size_m` (`[x, y, z]` meters) are required; `color` (`[r, g, b]`, 0 to 1,
+default `[0.6, 0.6, 0.62]`) and `mock_weight_kg` (what a mock-mode scale reads,
+default 0) are optional. Place it with the standard `frame`, parent `world`: the
+frame is the centre of the platform's **top face**, and the platform is a box of
+`size_m` below it (the frame's orientation tilts it).
+
+`GetReadings` returns `weight_kg` (minus the tare) and `stable` (the weight moved
+less than 5 g over the last 0.3 s). The weight is the normal contact force from
+the dynamic props on the platform, divided by g, filtered with a 0.1 s time
+constant, so a parcel reads stable about a second after it lands.
+`DoCommand {"command": "tare"}` sets the tare to the current weight and returns
+`{"tare_kg": ...}`; a world reset restarts the filter and keeps the tare.
+
+viam-server never asks a sensor for its geometry, so give the frame the
+platform box or the motion planner can't see the scale. When the frame has no
+geometry the module logs the one to paste. The platform is also published to the
+[world state store](#world-state-store), so the 3D scene shows it.
+
+The scale weighs the world's **dynamic props**, not every contact: a fixed prop,
+a `usd` prop with no dynamic rigid body (on its root or a descendant), a body added
+with `add_usd`, or anything else that isn't a configured world prop adds nothing,
+where `viam-labs:mujoco-sim:scale` weighs any contact. The list of props is read
+when the scale is created. The module sets a zero sleep threshold on those bodies only, so that a parcel
+left on the platform keeps reading its weight, and puts back the threshold
+authored before (or clears it) when the last scale weighing a body is removed.
+Adding, editing or removing an `obstacle` component while a scale exists marks
+the scale's contact view stale and the scale re-initializes it on its next read;
+the world is not reset, so arms, props and suction are untouched. If that
+re-initialize fails, the obstacle edit still succeeds and the scale retries on
+each step. If the physics
+view goes stale, `GetReadings` returns an error after 30 consecutive physics
+steps without a contact reading rather than the last weight.
+
+The platform is a kinematic box, so adding a scale (or changing its size or
+frame) re-authors it and resets the world, which puts every prop back at its
+spawn pose. A `color` change shows in the 3D scene (the world state store) at once, but
+the platform's Isaac prim keeps its colour until viam-server restarts. A reconfigure creates a new scale, so it zeroes the tare. The prim
+stays in the stage after the scale is removed: it still collides with props but
+is no longer in the motion planner's world. The
+platform can't be moved with `set_prop_pose` or `park_props` (they refuse it);
+change the scale's frame instead.
+
+```json
+{
+  "name": "scale",
+  "api": "rdk:component:sensor",
+  "model": "viam-labs:isaac-sim:scale",
+  "frame": {
+    "parent": "world",
+    "translation": { "x": 0, "y": 550, "z": 450 },
+    "geometry": { "type": "box", "x": 350, "y": 350, "z": 450, "translation": { "x": 0, "y": 0, "z": -225 } }
+  },
+  "attributes": { "world": "sim-world", "size_m": [0.35, 0.35, 0.45] }
 }
 ```
 
