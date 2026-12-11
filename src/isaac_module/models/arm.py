@@ -415,6 +415,11 @@ class IsaacArm(Arm, EasyResource):
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
         attrs = apply_frame_to_attrs(config, get_attrs(config))
+        # struct_to_dict turns a JSON null into 0; a gain of null means unset
+        for key in ("drive_stiffness", "drive_damping"):
+            field = config.attributes.fields.get(key)
+            if field is not None and field.WhichOneof("kind") == "null_value":
+                attrs[key] = None
         self._move_timeout = float(attrs.get("move_timeout_sec", 30.0))
         self._tolerance_rad = math.radians(
             float(attrs.get("path_tolerance_delta_deg", _DEFAULT_TOLERANCE_DEG))
@@ -430,14 +435,14 @@ class IsaacArm(Arm, EasyResource):
             raise ValueError(
                 f"path_max_step_deg must be in (0, {_MAX_MAX_STEP_DEG}]; got {step_deg}"
             )
-        self._max_step_rad = math.radians(step_deg)
+        max_step_rad = math.radians(step_deg)
         self._attrs = attrs
         _warn_mount_frame_mismatch(self.logger, config, attrs)
         max_joint_deg_s = _max_joint_deg_s(attrs, config.name)
         if max_joint_deg_s is not None:
             # Don't stream targets faster than the handle ramps them.
-            self._max_step_rad = min(
-                self._max_step_rad, math.radians(max_joint_deg_s) * self._control_period
+            max_step_rad = min(
+                max_step_rad, math.radians(max_joint_deg_s) * self._control_period
             )
         attrs["is_moving_velocity_threshold_rad_s"] = (
             _is_moving_velocity_threshold(attrs, config.name)
@@ -453,6 +458,8 @@ class IsaacArm(Arm, EasyResource):
         self._kinematics, self._chain, self._models = None, None, None
         self._generation += 1
         self._handle = SimManager.get().create_arm(self.name, attrs)
+        # only once the sim took the save, so a rejected one leaves the step alone
+        self._max_step_rad = max_step_rad
         SimManager.get().attached(self, config, dependencies)
 
     async def close(self) -> None:
