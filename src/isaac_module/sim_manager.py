@@ -3291,14 +3291,14 @@ class SimManager:
             prim_path=prim_path,
             name=name,
             position=np.array(position),
-            size=_default(_prop_number(prop, "size", name), 0.05),
+            size=_prop_size(prop, name),
         )
         if prop.get("orientation_wxyz") is not None:
             kwargs["orientation"] = np.array(
                 _quaternion(prop["orientation_wxyz"], "orientation_wxyz")
             )
         if prop.get("scale") is not None:
-            kwargs["scale"] = np.array([float(v) for v in prop["scale"]])
+            kwargs["scale"] = np.array(_prop_scale(prop, name))
         if prop.get("color") is not None:
             kwargs["color"] = np.array([float(v) for v in prop["color"]])
         if prop.get("mass") is not None and not prop.get("fixed"):
@@ -7008,6 +7008,27 @@ def _default(value: float | None, default: float) -> float:
     return default if value is None else value
 
 
+def _prop_scale(prop: dict[str, Any], name: str) -> list[float]:
+    """A cube's scale as spawn reads it. Isaac builds the scale as a Vec3d,
+    which takes one number or three: any other length fails inside the spawn
+    (ArgumentError) and rolls the whole save back, so it is refused here."""
+    _prop_numbers(prop, "scale", name)
+    scale = [float(v) for v in prop["scale"]]
+    if len(scale) not in (1, 3):
+        raise ValueError(f"prop {name}: scale needs 1 or 3 numbers, got {len(scale)}")
+    return scale
+
+
+def _prop_size(prop: dict[str, Any], name: str) -> float:
+    """A cube's size (None is the 0.05 default). Isaac builds no collision
+    shape for a NaN, infinite or zero size (PhysX logs "Shape failed to be
+    created" and the prop falls forever), so those are refused."""
+    size = _default(_prop_number(prop, "size", name), 0.05)
+    if not math.isfinite(size) or size == 0.0:
+        raise ValueError(f"prop {name}: size must be a finite, non-zero number, got {prop['size']!r}")
+    return size
+
+
 def _prop_usd_path(prop: dict[str, Any], name: str) -> str:
     """A usd prop's usd_path, which has to be a non-blank string."""
     usd_path = prop.get("usd_path")
@@ -7045,8 +7066,9 @@ def check_prop_spec(prop: dict[str, Any], name: str) -> None:
     elif kind == "cube":
         if prop.get("visual_material") is not None:
             _visual_material_properties(prop["visual_material"])
-        _prop_number(prop, "size", name)
-        _prop_numbers(prop, "scale", name)
+        _prop_size(prop, name)
+        if prop.get("scale") is not None:
+            _prop_scale(prop, name)
         _prop_numbers(prop, "color", name)
         for key in ("static_friction", "dynamic_friction"):
             value = _prop_number(prop, key, name)
