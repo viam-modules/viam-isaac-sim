@@ -17,7 +17,13 @@ lint:
 clean:
 	rm -rf module.tar.gz run.sh
 
+# Rebuilds the kinematic model files the known arms and grippers serve (they
+# are committed; see the tool's docstring). VIAM names the viam CLI to use.
+VIAM ?= viam
+kinematic-models:
+	uv run tools/build_kinematic_models.py --viam $(VIAM)
+
 sim-config.json: live-config.json
 	python3 config_toggler.py set $^ --to sim --mapping lite6-sim-real-mapping.json --fragment 1141b2a7-1b20-4047-8766-12da9524c80f:lite-realsense-wrist-mount.json -o $@
 
-.PHONY: test clean
+.PHONY: test clean kinematic-models

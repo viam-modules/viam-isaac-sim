@@ -1,0 +1,470 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "fast-simplification",
+#   "numpy",
+#   "pycollada",
+#   "pyyaml",
+#   "scipy",
+#   "trimesh",
+#   "xacro",
+# ]
+# ///
+"""Builds the kinematic model files the known arms and grippers serve.
+
+    uv run tools/build_kinematic_models.py [--only lite6 ur5e ...] [--viam viam]
+
+Each asset is cut out of its maker's robot description (a xacro, fetched at a
+pinned commit), its visual meshes become one GLB per link and its collision
+meshes binary STL, and `viam kinematics convert` writes
+
+    src/isaac_module/assets/kinematic_models/<asset>/<asset>.json
+    src/isaac_module/assets/kinematic_models/<asset>/meshes/...
+
+which the arm and gripper models serve through GetKinematics and Get3DModels.
+The output is committed; rerun this only to change it. Needs git and a viam
+CLI whose `kinematics convert` takes `--output-frame` (the grippers branch
+into fingers); pass an RDK build's with `--viam`.
+
+A link's GLB is in the frame of the link's collision geometry, in meters,
+since that geometry is what a viewer hangs the link's 3D model on.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import shutil
+import subprocess
+import sys
+import tempfile
+import types
+from pathlib import Path
+from xml.etree import ElementTree
+
+import numpy as np
+
+OUTPUT = Path(__file__).resolve().parents[1] / "src/isaac_module/assets/kinematic_models"
+VISUAL_FACE_CAP = 10_000  # per link, as stage_geometry caps a derived arm's models
+COLLISION_FACE_CAP = 2_000  # per link: every GetKinematics answer carries these
+EXTENT_TOLERANCE_M = 0.02  # a link's visual and collision meshes must span the same box
+
+# name: (git url, commit, {ROS package name: its directory in the repo})
+SOURCES = {
+    "xarm": (
+        "https://github.com/xArm-Developer/xarm_ros2",
+        "34f6b76",
+        {"xarm_description": "xarm_description"},
+    ),
+    "ur": (
+        "https://github.com/UniversalRobots/Universal_Robots_ROS2_Description",
+        "d2d53bb",
+        {"ur_description": "."},
+    ),
+    "franka": (
+        "https://github.com/frankaemika/franka_description",
+        "7aeeddc",
+        {"franka_description": "."},
+    ),
+    "robotiq": (
+        "https://github.com/PickNikRobotics/ros2_robotiq_gripper",
+        "5cede13",
+        {"robotiq_description": "robotiq_description"},
+    ),
+}
+
+_XARM = "xarm_description/urdf/xarm_device.urdf.xacro"
+
+
+def _ur(kind: str, base_yaw_deg: float = 0.0) -> dict:
+    # base_link is the REP-103 base the Isaac UR USDs are rooted at; the model
+    # ends at wrist_3_link, the link the arm reports its end position from.
+    # base_yaw_deg turns the model's base to the controller's base frame, as
+    # the asset is spawned turned (its base_yaw_offset_deg in KNOWN_ASSETS).
+    spec = {
+        "source": "ur", "xacro": "urdf/ur.urdf.xacro", "args": {"ur_type": kind, "name": kind},
+        "root": "base_link", "leaves": ["wrist_3_link"],
+    }
+    if base_yaw_deg:
+        spec["base_yaw_deg"] = base_yaw_deg
+    if kind == "ur20":
+        # its meshes are under Universal Robots' terms for graphical
+        # documentation, which must travel with every copy of them
+        spec["license"] = "meshes/ur20/LICENSE.txt"
+    return spec
+
+
+# root: the link the model starts at. leaves: the links it is cut off below
+# (their children are dropped); an arm keeps only the links on the way to them.
+# tcp_offset_m: a gripper's model is rooted this far behind its component
+# frame, which sits at the TCP. limits: joint limits (lower, upper; rad or m)
+# that replace the description's, where the simulated joint travels further.
+# license: a license file in the source that is copied beside the model.
+ASSETS: dict[str, dict] = {
+    "lite6": {
+        "source": "xarm", "xacro": _XARM, "args": {"robot_type": "lite", "dof": "6"},
+        "root": "link_base", "leaves": ["link6"],
+    },
+    "uf850_g2": {
+        "source": "xarm", "xacro": _XARM, "args": {"robot_type": "uf850", "dof": "6"},
+        "root": "link_base", "leaves": ["link6"],
+    },
+    "franka": {
+        "source": "franka", "xacro": "robots/fer/fer.urdf.xacro", "args": {"hand": "false"},
+        "root": "fer_link0", "leaves": ["fer_link8"],
+    },
+    **{kind: _ur(kind) for kind in ("ur3e", "ur10", "ur10e", "ur16e")},
+    **{kind: _ur(kind, 180.0) for kind in ("ur5e", "ur20")},
+    "lite6_gripper": {
+        "source": "xarm", "xacro": _XARM,
+        "args": {"robot_type": "lite", "dof": "6", "add_gripper": "true"},
+        "root": "uflite_gripper_link", "leaves": ["link_tcp"], "tcp_offset_m": 0.0836,
+    },
+    "g2": {
+        "source": "xarm", "xacro": _XARM,
+        "args": {"robot_type": "uf850", "dof": "6", "add_gripper": "true", "gripper_version": "G2"},
+        "root": "xarm_gripper_base_link", "leaves": ["link_tcp"], "tcp_offset_m": 0.172,
+        # the uf850_g2 USD's drive range, set to a measured G2 (see its NOTICE.md)
+        "limits": {"drive_joint": (-0.074618, 0.865155)},
+    },
+    "robotiq_2f_85": {
+        "source": "robotiq", "xacro": "robotiq_description/urdf/robotiq_2f_85_gripper.urdf.xacro",
+        "args": {}, "root": "robotiq_85_base_link", "leaves": [], "tcp_offset_m": 0.134,
+    },
+}
+
+
+def fetch(name: str, cache: Path) -> Path:
+    """The source repo checked out at its pinned commit, under cache."""
+    url, commit, _ = SOURCES[name]
+    repo = cache / f"{name}-{commit}"
+    if not repo.exists():
+        print(f"fetching {url} at {commit}")
+        subprocess.run(["git", "clone", "--quiet", url, str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "--quiet", commit], check=True)
+    return repo
+
+
+def expand(xacro_file: Path, packages: dict[str, Path], args: dict[str, str]) -> ElementTree.Element:
+    """A xacro expanded to URDF. `$(find pkg)` resolves through `packages`
+    rather than a ROS install, which xacro otherwise needs for it."""
+    index = types.ModuleType("ament_index_python")
+    index.packages = types.ModuleType("ament_index_python.packages")  # type: ignore[attr-defined]
+    index.packages.get_package_share_directory = lambda pkg: str(packages[pkg])  # type: ignore[attr-defined]
+    sys.modules["ament_index_python"] = index
+    sys.modules["ament_index_python.packages"] = index.packages  # type: ignore[attr-defined]
+    import xacro
+
+    return ElementTree.fromstring(xacro.process_file(str(xacro_file), mappings=args).toxml())
+
+
+def cut(
+    robot: ElementTree.Element, name: str, root: str, leaves: list[str], chain: bool
+) -> ElementTree.Element:
+    """The links from `root` down to `leaves` and the joints between them, as a
+    robot of their own. With `chain`, only the links on the way to a leaf are
+    kept (an arm: no sensor frames branching off it). A mimic joint must
+    follow a joint that was kept."""
+    links = {link.get("name"): link for link in robot.findall("link")}
+    below: dict[str, list[ElementTree.Element]] = {}
+    above: dict[str, str] = {}
+    for joint in robot.findall("joint"):
+        if joint.get("type"):  # ros2_control and gazebo blocks hold untyped <joint>s
+            parent = joint.find("parent").get("link")  # type: ignore[union-attr]
+            below.setdefault(parent, []).append(joint)
+            above[joint.find("child").get("link")] = parent  # type: ignore[union-attr]
+    if root not in links:
+        raise ValueError(f"{name}: no link {root!r}; links are {sorted(links)}")
+    wanted = None
+    if chain:
+        wanted = set()
+        for leaf in leaves:
+            while leaf != root:
+                wanted.add(leaf)
+                if leaf not in above:
+                    raise ValueError(f"{name}: {leaf!r} is not below {root!r}")
+                leaf = above[leaf]
+    result = ElementTree.Element("robot", name=name)
+    queue = [root]
+    while queue:
+        link = queue.pop(0)
+        result.append(copy.deepcopy(links[link]))
+        if link in leaves:
+            continue
+        for joint in below.get(link, []):
+            child = joint.find("child").get("link")  # type: ignore[union-attr]
+            if wanted is None or child in wanted:
+                result.append(copy.deepcopy(joint))
+                queue.append(child)
+    missing = [leaf for leaf in leaves if result.find(f"link[@name='{leaf}']") is None]
+    if missing:
+        raise ValueError(f"{name}: {missing} are not below {root!r}")
+    kept = {joint.get("name") for joint in result.findall("joint")}
+    for joint in result.findall("joint"):
+        mimic = joint.find("mimic")
+        if mimic is not None and mimic.get("joint") not in kept:
+            raise ValueError(f"{name}: {joint.get('name')} mimics {mimic.get('joint')}, which was cut")
+    return result
+
+
+def _matrix(origin: ElementTree.Element | None) -> np.ndarray:
+    """A URDF <origin> (xyz, fixed-axis rpy) as a 4x4."""
+    matrix = np.eye(4)
+    if origin is None:
+        return matrix
+    roll, pitch, yaw = (float(v) for v in origin.get("rpy", "0 0 0").split())
+    cr, sr, cp, sp, cy, sy = np.cos(roll), np.sin(roll), np.cos(pitch), np.sin(pitch), np.cos(yaw), np.sin(yaw)
+    matrix[:3, :3] = [
+        [cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+        [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+        [-sp, cp * sr, cp * cr],
+    ]
+    matrix[:3, 3] = [float(v) for v in origin.get("xyz", "0 0 0").split()]
+    return matrix
+
+
+def _load(element: ElementTree.Element, packages: dict[str, Path]):
+    """A URDF <visual> or <collision> mesh as a trimesh scene in the link's
+    frame, in meters; None for a primitive shape."""
+    import trimesh
+
+    mesh = element.find("geometry/mesh")
+    if mesh is None:
+        return None
+    filename = mesh.get("filename", "")
+    if filename.startswith("package://"):
+        package, _, rest = filename[len("package://"):].partition("/")
+        path = packages[package] / rest
+    else:
+        path = Path(filename.removeprefix("file://"))
+    scene = trimesh.load(path, force="scene")
+    scale = np.ones(3) * [float(v) for v in mesh.get("scale", "1 1 1").split()]
+    transform = _matrix(element.find("origin")) @ np.diag([*scale, 1.0])
+    scene.apply_transform(transform)
+    return scene
+
+
+def _faces(scene) -> int:
+    return sum(len(geometry.faces) for geometry in scene.geometry.values())
+
+
+def _capped(scene, cap: int):
+    """The scene with its meshes decimated to about `cap` triangles in all."""
+    import trimesh
+
+    total = _faces(scene)
+    if total <= cap:
+        return scene
+    for key, geometry in list(scene.geometry.items()):
+        target = max(int(len(geometry.faces) * cap / total), 4)
+        if target < len(geometry.faces):
+            # A DAE splits its vertices along normal and texture seams, and
+            # decimating split vertices tears holes: weld them by position first.
+            welded = trimesh.Trimesh(geometry.vertices, geometry.faces, process=False)
+            welded.merge_vertices(merge_tex=True, merge_norm=True)
+            simplified = welded.simplify_quadric_decimation(face_count=target)
+            simplified.visual = _flat_visual(geometry)
+            scene.geometry[key] = simplified
+    return scene
+
+
+def _material(rgba):
+    """A plain glTF material of one color (0-255 RGBA)."""
+    import trimesh
+
+    color = np.asarray(rgba, np.uint8)
+    return trimesh.visual.TextureVisuals(
+        material=trimesh.visual.material.PBRMaterial(
+            baseColorFactor=color, metallicFactor=0.2, roughnessFactor=0.6
+        )
+    )
+
+
+def _flat_visual(geometry):
+    """Decimation drops a mesh's colors and texture coordinates: give the
+    result one material of the mesh's main color."""
+    import trimesh
+
+    visual = geometry.visual
+    if isinstance(visual, trimesh.visual.TextureVisuals):
+        return _material(visual.material.main_color)
+    return _material(visual.main_color)
+
+
+def _colored(scene, visual: ElementTree.Element, materials: dict[str, list[float]]):
+    """An STL has no color of its own: give it the URDF material's."""
+    import trimesh
+
+    material = visual.find("material")
+    if material is None:
+        return scene
+    color = material.find("color")
+    rgba = (
+        [float(v) for v in color.get("rgba", "").split()]
+        if color is not None
+        else materials.get(material.get("name", ""))
+    )
+    if not rgba:
+        return scene
+    for geometry in scene.geometry.values():
+        if not isinstance(geometry.visual, trimesh.visual.TextureVisuals):
+            geometry.visual = _material(np.array(rgba) * 255)
+    return scene
+
+
+def stage(robot: ElementTree.Element, packages: dict[str, Path], folder: Path, materials: dict) -> None:
+    """Rewrites each link to one GLB <visual> and binary STL <collision>s whose
+    files are written under folder/meshes, and drops everything a kinematic
+    model has no use for."""
+    import trimesh
+
+    meshes = folder / "meshes"
+    meshes.mkdir(parents=True)
+    for link in robot.findall("link"):
+        name = link.get("name")
+        for extra in [child for child in link if child.tag not in ("visual", "collision")]:
+            link.remove(extra)
+        collisions, bounds = link.findall("collision"), []
+        for number, collision in enumerate(collisions):
+            scene = _load(collision, packages)
+            if scene is None:
+                continue  # a primitive stays as the URDF has it
+            mesh = scene.to_geometry()
+            if len(mesh.faces) > COLLISION_FACE_CAP:
+                mesh = mesh.simplify_quadric_decimation(face_count=COLLISION_FACE_CAP)
+            bounds.append(mesh.bounds)
+            suffix = "" if len(collisions) == 1 else f"_{number}"
+            (meshes / f"{name}_collision{suffix}.stl").write_bytes(mesh.export(file_type="stl"))
+            _set_mesh(collision, f"meshes/{name}_collision{suffix}.stl")
+        # the first collision's frame is where a viewer draws the link's model
+        frame = _matrix(collisions[0].find("origin")) if collisions and bounds else np.eye(4)
+        if bounds:
+            for collision in collisions:
+                if collision.find("geometry/mesh") is not None:
+                    _set_origin(collision, None)  # baked into the STL
+            frame = np.eye(4)
+        visuals = link.findall("visual")
+        scenes = [
+            _colored(scene, visual, materials)
+            for visual in visuals
+            if (scene := _load(visual, packages)) is not None
+        ]
+        for visual in visuals:
+            link.remove(visual)
+        if not scenes:
+            continue
+        scene = _capped(trimesh.util.concatenate(scenes) if len(scenes) > 1 else scenes[0], VISUAL_FACE_CAP)
+        if not isinstance(scene, trimesh.Scene):
+            scene = trimesh.Scene(scene)
+        scene.apply_transform(np.linalg.inv(frame))
+        if bounds:
+            lo = np.min([b[0] for b in bounds], axis=0)
+            hi = np.max([b[1] for b in bounds], axis=0)
+            off = max(np.abs(scene.bounds[0] - lo).max(), np.abs(scene.bounds[1] - hi).max())
+            if off > EXTENT_TOLERANCE_M:
+                print(f"  warning: {name}: visual and collision extents differ by {off * 1000:.0f} mm")
+        (meshes / f"{name}.glb").write_bytes(scene.export(file_type="glb", include_normals=True))
+        visual = ElementTree.Element("visual")
+        _set_origin(visual, frame)
+        ElementTree.SubElement(ElementTree.SubElement(visual, "geometry"), "mesh", filename=f"meshes/{name}.glb")
+        link.insert(0, visual)
+    for joint in robot.findall("joint"):
+        for extra in [child for child in joint if child.tag in ("dynamics", "calibration", "safety_controller")]:
+            joint.remove(extra)
+        if joint.get("type") == "continuous":
+            # viam-server cannot write an unbounded joint into its frame system
+            # config: serve one over a turn each way, as a stage-derived arm does
+            joint.set("type", "revolute")
+            limit = joint.find("limit")
+            if limit is None:
+                limit = ElementTree.SubElement(joint, "limit", effort="0", velocity="0")
+            limit.set("lower", f"{-2 * np.pi:.12g}")
+            limit.set("upper", f"{2 * np.pi:.12g}")
+
+
+def _set_mesh(element: ElementTree.Element, filename: str) -> None:
+    mesh = element.find("geometry/mesh")
+    mesh.attrib.clear()  # type: ignore[union-attr]
+    mesh.set("filename", filename)  # type: ignore[union-attr]
+
+
+def _set_origin(element: ElementTree.Element, matrix: np.ndarray | None) -> None:
+    for origin in element.findall("origin"):
+        element.remove(origin)
+    if matrix is None or np.allclose(matrix, np.eye(4)):
+        return
+    if not np.allclose(matrix[:3, :3], np.eye(3)):
+        raise ValueError("a rotated collision primitive cannot anchor a link's visual model")
+    ElementTree.SubElement(element, "origin", xyz=" ".join(f"{v:.9g}" for v in matrix[:3, 3]), rpy="0 0 0")
+
+
+def rooted(robot: ElementTree.Element, name: str, child: str, xyz: str, rpy: str) -> None:
+    """Gives the robot a new root link `name`, with `child` (its old root)
+    fixed to it at xyz, rpy."""
+    robot.insert(0, ElementTree.Element("link", name=name))
+    joint = ElementTree.Element("joint", name=f"{name}_mount", type="fixed")
+    ElementTree.SubElement(joint, "origin", xyz=xyz, rpy=rpy)
+    ElementTree.SubElement(joint, "parent", link=name)
+    ElementTree.SubElement(joint, "child", link=child)
+    robot.insert(1, joint)
+
+
+def build(name: str, cache: Path, work: Path, viam: str) -> None:
+    spec = ASSETS[name]
+    repo = fetch(spec["source"], cache)
+    packages = {pkg: (repo / path).resolve() for pkg, path in SOURCES[spec["source"]][2].items()}
+    print(f"building {name}")
+    urdf = expand(repo / spec["xacro"], packages, spec["args"])
+    materials = {
+        material.get("name"): [float(v) for v in material.find("color").get("rgba").split()]  # type: ignore[union-attr]
+        for material in urdf.findall("material")
+        if material.find("color") is not None
+    }
+    robot = cut(urdf, name, spec["root"], spec["leaves"], "tcp_offset_m" not in spec)
+    for joint, (lower, upper) in spec.get("limits", {}).items():
+        limit = robot.find(f"joint[@name='{joint}']/limit")
+        limit.set("lower", f"{lower:.9g}")  # type: ignore[union-attr]
+        limit.set("upper", f"{upper:.9g}")  # type: ignore[union-attr]
+    folder = work / name
+    stage(robot, packages, folder, materials)
+    if "tcp_offset_m" in spec:
+        # a gripper's component frame sits at its TCP, the hand behind it along -z
+        rooted(robot, f"{name}_tcp", spec["root"], f"0 0 {-spec['tcp_offset_m']:.9g}", "0 0 0")
+    if "base_yaw_deg" in spec:
+        rooted(robot, f"{name}_base", spec["root"], "0 0 0", f"0 0 {np.radians(spec['base_yaw_deg']):.12g}")
+    ElementTree.indent(robot)
+    (folder / f"{name}.urdf").write_bytes(ElementTree.tostring(robot))
+
+    output = OUTPUT / name
+    shutil.rmtree(output, ignore_errors=True)
+    output.mkdir(parents=True)
+    command = [viam, "kinematics", "convert", "--input-file", str(folder / f"{name}.urdf"),
+               "--output-file", str(output / f"{name}.json")]
+    if "tcp_offset_m" in spec:
+        # a hand branches into fingers: its pose is its component frame's, the TCP
+        command += ["--output-frame", f"{name}_tcp"]
+    subprocess.run(command, check=True)
+    if "license" in spec:
+        shutil.copy(repo / spec["license"], output / "LICENSE.txt")
+    size = sum(path.stat().st_size for path in output.rglob("*") if path.is_file())
+    print(f"  {output.relative_to(OUTPUT.parents[3])}: {size / 1e6:.1f} MB")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", nargs="+", choices=sorted(ASSETS), help="build just these assets")
+    parser.add_argument("--viam", default="viam", help="the viam CLI to convert with")
+    parser.add_argument("--cache", type=Path, help="keep the fetched sources here between runs")
+    parser.add_argument("--keep", type=Path, help="keep the staged URDFs and meshes here")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as temporary:
+        cache = args.cache or Path(temporary) / "sources"
+        work = args.keep or Path(temporary) / "work"
+        cache.mkdir(parents=True, exist_ok=True)
+        for name in args.only or sorted(ASSETS):
+            shutil.rmtree(work / name, ignore_errors=True)
+            build(name, cache, work, args.viam)
+
+
+if __name__ == "__main__":
+    main()
