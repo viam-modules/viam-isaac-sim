@@ -8,7 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from isaac_module.sim_manager import SimConfig, SimManager, check_prop_spec
+from isaac_module.sim_manager import (
+    SimConfig,
+    SimManager,
+    _visual_material_properties,
+    check_prop_spec,
+)
 
 TRAY = {"name": "tray", "fixed": True, "position": [0.3, 0.0, 0.0]}
 PEG = {"name": "peg", "mass": 0.03, "position": [0.1, 0.2, 0.02]}
@@ -60,6 +65,14 @@ def _spies(sim, monkeypatch):
         ({"dynamic_friction": "x"}, "dynamic_friction must be a number"),
         ({"ccd": "fast"}, "ccd must be"),
         ({"ccd": 1}, "ccd must be"),
+        ({"type": "usd", "usd_path": 5}, "usd_path"),
+        ({"type": "usd", "usd_path": ["a.usd"]}, "usd_path"),
+        ({"type": "usd", "usd_path": {"x": 1}}, "usd_path"),
+        ({"type": "usd", "usd_path": "  "}, "usd_path"),
+        ({"mass": "heavy"}, "mass must be a number"),
+        ({"position": None}, "position"),
+        ({"orientation_wxyz": [1, 0, 0]}, "orientation_wxyz"),
+        ({"visual_material": "gold-plated"}, "visual_material"),
     ],
 )
 def test_check_prop_spec_refuses_what_spawn_refuses(prop, message):
@@ -72,6 +85,9 @@ def test_check_prop_spec_refuses_what_spawn_refuses(prop, message):
     [
         {},
         {"size": None, "scale": None, "color": None},
+        {"static_friction": None, "dynamic_friction": None, "mass": None},
+        {"type": "usd", "usd_path": "a.usd"},
+        {"mass": "heavy", "fixed": True},  # spawn ignores mass on a fixed prop
         {"scale": [2], "color": [1, 2]},  # no length rule: spawn takes what it is given
         {"size": "0.05", "static_friction": 0},
         {"ccd": True},
@@ -317,10 +333,25 @@ def test_ccd_swept_sets_the_body_flag_and_the_scene_flag_if_missing(ccd_manager)
     assert scene["enabled"] == []  # Isaac already set it
 
 
-def test_a_fixed_prop_never_gets_ccd(ccd_manager):
+def _warnings(caplog):
+    return [
+        r for r in caplog.records
+        if r.levelname == "WARNING" and "no dynamic rigid body" in r.getMessage()
+    ]  # fmt: skip
+
+
+def test_a_fixed_cube_with_ccd_warns_because_it_has_no_body(ccd_manager, caplog):
     manager, applied, _ = ccd_manager
-    manager._spawn_prop({"name": "a", "fixed": True, "ccd": True})
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "a", "fixed": True, "ccd": True})
     assert applied == {}
+    assert len(_warnings(caplog)) == 1
+
+
+def test_a_cube_with_the_kinematic_flag_still_falls_and_gets_ccd(ccd_manager):
+    manager, applied, _ = ccd_manager  # spawn never reads `kinematic` for a cube
+    manager._spawn_prop({"name": "a", "kinematic": True, "ccd": True})
+    assert applied == {"/World/a": {("speculative", True)}}
 
 
 def test_a_usd_props_rigid_body_below_its_root_gets_ccd(ccd_manager):
@@ -329,24 +360,26 @@ def test_a_usd_props_rigid_body_below_its_root_gets_ccd(ccd_manager):
     assert applied == {"/World/u/link": {("speculative", True)}}
 
 
-def test_a_kinematic_usd_prop_never_gets_ccd(ccd_manager):
+def test_ccd_follows_the_authored_body_not_the_kinematic_flag(ccd_manager, caplog):
     manager, applied, _ = ccd_manager
-    manager._reference_kinematic(True)  # a kinematic body
-    manager._spawn_prop({"name": "u", "type": "usd", "usd_path": "x.usd", "ccd": True})
+    manager._reference_kinematic(True)  # an authored kinematic body is skipped, with a warning
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "u", "type": "usd", "usd_path": "x.usd", "ccd": True})
     assert applied == {}
-    manager._reference_kinematic(False)  # the prop says so itself
+    assert len(_warnings(caplog)) == 1
+    manager._reference_kinematic(False)  # the flag alone does not change a dynamic body
     manager._spawn_prop(
         {"name": "v", "type": "usd", "usd_path": "x.usd", "ccd": True, "kinematic": True}
     )
-    assert applied == {}
+    assert applied == {"/World/v/link": {("speculative", True)}}
 
 
-def test_a_fixed_usd_prop_never_gets_ccd(ccd_manager):
+def test_ccd_follows_the_authored_body_not_the_fixed_flag(ccd_manager):
     manager, applied, _ = ccd_manager  # the fake asset has a dynamic body below the root
     manager._spawn_prop(
         {"name": "u", "type": "usd", "usd_path": "x.usd", "fixed": True, "ccd": True}
     )
-    assert applied == {}
+    assert applied == {"/World/u/link": {("speculative", True)}}
 
 
 def test_ccd_on_a_prop_without_a_body_warns(ccd_manager, caplog):
@@ -414,3 +447,77 @@ def test_a_failed_update_logs_what_it_rolls_back(sim, monkeypatch, caplog):
         sim.mock = True
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
     assert any("rolling back" in m and "'ok'" in m and "'zzz'" in m for m in warnings), warnings
+
+
+# --- check and spawn agree ---
+
+AGREEMENT_CASES = [
+    {},
+    {"size": None, "static_friction": None, "dynamic_friction": None},
+    {"size": "big"},
+    {"size": "0.05", "static_friction": 0},
+    {"scale": None, "color": None},
+    {"scale": [2], "color": [1, 2]},
+    {"scale": 2},
+    {"color": "red"},
+    {"static_friction": -1},
+    {"dynamic_friction": "x"},
+    {"mass": "heavy"},
+    {"mass": "heavy", "fixed": True},
+    {"mass": None},
+    {"position": None},
+    {"position": [1, 2]},
+    {"position": [1, 2, 3]},
+    {"orientation_wxyz": [1, 0, 0]},
+    {"orientation_wxyz": None},
+    {"orientation_wxyz": [1, 0, 0, 0]},
+    {"visual_material": "gold-plated"},
+    {"visual_material": None},
+    {"ccd": "fast"},
+    {"ccd": True},
+    {"type": "mesh"},
+    {"type": "usd"},
+    {"type": "usd", "usd_path": ""},
+    {"type": "usd", "usd_path": "  "},
+    {"type": "usd", "usd_path": 5},
+    {"type": "usd", "usd_path": ["a.usd"]},
+    {"type": "usd", "usd_path": {"x": 1}},
+    {"type": "usd", "usd_path": "a.usd"},
+    {"type": "usd", "usd_path": "a.usd", "size": "big", "scale": 3, "static_friction": -1},
+    {"type": "usd", "usd_path": "a.usd", "position": None},
+    {"type": "usd", "usd_path": "a.usd", "mass": "heavy", "fixed": True},
+    {"type": "usd", "usd_path": "a.usd", "orientation_wxyz": [1, 2]},
+]
+
+
+def _raises(call) -> bool:
+    try:
+        call()
+    except (ValueError, TypeError):  # spawn's own float()/iteration errors count
+        return True
+    return False
+
+
+@pytest.mark.parametrize("extra", AGREEMENT_CASES, ids=[str(c) for c in AGREEMENT_CASES])
+def test_check_prop_spec_and_spawn_agree(ccd_manager, extra):
+    manager, _, _ = ccd_manager
+    manager._apply_visual_material = lambda path, preset: _visual_material_properties(preset)
+    prop = {"name": "p", **extra}
+    checked = _raises(lambda: check_prop_spec(prop, "p"))
+    spawned = _raises(lambda: manager._spawn_prop(prop))
+    assert checked == spawned
+
+
+def test_a_null_size_and_friction_spawn_with_the_defaults(ccd_manager):
+    manager, _, _ = ccd_manager
+    seen = {}
+    manager._isaac.DynamicCuboid = lambda **kw: (
+        seen.update(kw), SimpleNamespace(set_rest_offset=lambda v: None, set_contact_offset=lambda v: None)
+    )[1]  # fmt: skip
+    manager._isaac.PhysicsMaterial = lambda **kw: seen.update(material=kw)
+    manager._spawn_prop(
+        {"name": "n", "size": None, "static_friction": None, "dynamic_friction": None}
+    )
+    assert seen["size"] == 0.05
+    assert seen["material"]["static_friction"] == 1.0
+    assert seen["material"]["dynamic_friction"] == 1.0

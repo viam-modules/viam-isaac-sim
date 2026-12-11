@@ -3266,9 +3266,7 @@ class SimManager:
         kind = str(prop.get("type", "cube"))
 
         if kind == "usd":
-            usd_path = prop.get("usd_path")
-            if not usd_path:
-                raise ValueError(f"prop {name}: type 'usd' needs usd_path")
+            usd_path = _prop_usd_path(prop, name)
             self._check_usd_file(name, usd_path)
             self._isaac.add_reference_to_stage(usd_path=usd_path, prim_path=prim_path)
             pose = {"position": position}
@@ -3293,7 +3291,7 @@ class SimManager:
             prim_path=prim_path,
             name=name,
             position=np.array(position),
-            size=float(prop.get("size", 0.05)),
+            size=_default(_prop_number(prop, "size", name), 0.05),
         )
         if prop.get("orientation_wxyz") is not None:
             kwargs["orientation"] = np.array(
@@ -3305,8 +3303,8 @@ class SimManager:
             kwargs["color"] = np.array([float(v) for v in prop["color"]])
         if prop.get("mass") is not None and not prop.get("fixed"):
             kwargs["mass"] = float(prop["mass"])
-        static_friction = float(prop.get("static_friction", 1.0))
-        dynamic_friction = float(prop.get("dynamic_friction", 1.0))
+        static_friction = _default(_prop_number(prop, "static_friction", name), 1.0)
+        dynamic_friction = _default(_prop_number(prop, "dynamic_friction", name), 1.0)
         if static_friction < 0.0 or dynamic_friction < 0.0:
             raise ValueError(f"prop {name}: friction must be non-negative")
         kwargs["physics_material"] = self._isaac.PhysicsMaterial(
@@ -3335,9 +3333,12 @@ class SimManager:
         through it. "speculative" (`ccd: true`) widens the body's contact
         distance with its speed; "swept" sweeps the body (and needs the scene's
         CCD flag, which Isaac sets on CPU dynamics). Fixed and kinematic props,
-        and a usd prop's non-body prims, never get it."""
+        and a usd prop's non-body prims, never get it. The stage decides, not
+        the `fixed` and `kinematic` flags: a cube is a falling DynamicCuboid
+        unless `fixed`, and a usd body is dynamic unless it authors itself
+        kinematic; a prop with no dynamic body gets the warning below."""
         mode = prop_ccd_mode(prop, name)
-        if mode is None or prop.get("fixed") or prop.get("kinematic"):
+        if mode is None:
             return
         from pxr import PhysxSchema
 
@@ -7003,6 +7004,18 @@ def _prop_numbers(prop: dict[str, Any], key: str, name: str) -> None:
         raise ValueError(f"prop {name}: {key} must be a list of numbers, got {value!r}") from None
 
 
+def _default(value: float | None, default: float) -> float:
+    return default if value is None else value
+
+
+def _prop_usd_path(prop: dict[str, Any], name: str) -> str:
+    """A usd prop's usd_path, which has to be a non-blank string."""
+    usd_path = prop.get("usd_path")
+    if not isinstance(usd_path, str) or not usd_path.strip():
+        raise ValueError(f"prop {name}: type 'usd' needs usd_path (a non-empty string)")
+    return usd_path
+
+
 def prop_ccd_mode(prop: dict[str, Any], name: str) -> str | None:
     """The prop's `ccd` setting as a mode: None (off, the default), or
     "speculative" (`true`) or "swept"."""
@@ -7022,10 +7035,16 @@ def check_prop_spec(prop: dict[str, Any], name: str) -> None:
     only checks what spawn reads: a usd prop never reads size, scale, color or
     friction, so junk there still loads and must keep loading."""
     kind = str(prop.get("type", "cube"))
+    _vector3(prop.get("position", (0.0, 0.0, 0.0)), "position")
+    if prop.get("orientation_wxyz") is not None:
+        _quaternion(prop["orientation_wxyz"], "orientation_wxyz")
+    if not prop.get("fixed"):
+        _prop_number(prop, "mass", name)
     if kind == "usd":
-        if not prop.get("usd_path"):
-            raise ValueError(f"prop {name}: type 'usd' needs usd_path")
+        _prop_usd_path(prop, name)
     elif kind == "cube":
+        if prop.get("visual_material") is not None:
+            _visual_material_properties(prop["visual_material"])
         _prop_number(prop, "size", name)
         _prop_numbers(prop, "scale", name)
         _prop_numbers(prop, "color", name)
