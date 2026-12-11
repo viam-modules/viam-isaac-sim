@@ -1940,7 +1940,15 @@ class SimManager:
                     stage_touched = True
                 if not self.mock:
                     self._reset_world()
-            except BaseException:
+            except BaseException as exc:
+                LOGGER.warning(
+                    "props update failed (%r); rolling back: removed %s stay gone, "
+                    "removing %s, world reset %s",
+                    exc,
+                    sorted(removed | changed),
+                    sorted(added | changed),
+                    "follows" if stage_touched and not self.mock else "not needed",
+                )
                 self._props_dirty = True
                 # cfg keeps the old props, so leave no spec behind for a name
                 # that is not (fully) spawned: a retry or a corrected config
@@ -3345,7 +3353,16 @@ class SimManager:
             context = self.world.get_physics_context()
             if not context.is_ccd_enabled():
                 context.enable_ccd(True)
-        LOGGER.info("prop %r: %s ccd on %d rigid body(ies)", name, mode, len(bodies))
+        if bodies:
+            LOGGER.info("prop %r: %s ccd on %d rigid body(ies)", name, mode, len(bodies))
+        else:
+            LOGGER.warning(
+                "prop %r: ccd %s was set but no dynamic rigid body was found under %s "
+                "(a usd prop needs an authored body when it is spawned), so it does nothing",
+                name,
+                mode,
+                prim_path,
+            )
 
     def _apply_rigid_body_mass(self, prim_path: str, mass_kg: float, name: str) -> None:
         """Set a referenced USD prop's mass. The prim has to be a rigid body

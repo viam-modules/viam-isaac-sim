@@ -347,3 +347,70 @@ def test_a_fixed_usd_prop_never_gets_ccd(ccd_manager):
         {"name": "u", "type": "usd", "usd_path": "x.usd", "fixed": True, "ccd": True}
     )
     assert applied == {}
+
+
+def test_ccd_on_a_prop_without_a_body_warns(ccd_manager, caplog):
+    manager, applied, _ = ccd_manager
+    manager._isaac.add_reference_to_stage = lambda usd_path, prim_path: __import__(
+        "pxr"
+    ).UsdGeom.Xform.Define(manager.world.stage, prim_path)
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "u", "type": "usd", "usd_path": "x.usd", "ccd": True})
+    assert applied == {}
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and "no dynamic rigid body" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+def test_ccd_on_a_body_logs_at_info_not_warning(ccd_manager, caplog):
+    manager, _, _ = ccd_manager
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "a", "ccd": True})
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+    assert "speculative ccd on 1 rigid body" in caplog.text
+
+
+# --- stale and boot-time files ---
+
+
+def test_a_cube_with_a_stale_usd_path_still_loads(sim):
+    # the type decides what is checked: a cube never reads usd_path
+    stale = {"name": "stale", "type": "cube", "usd_path": "/nonexistent/old.usd", "mass": 0.03}
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, stale]))
+    assert "stale" in sim._prop_specs
+
+
+def test_spawn_refuses_a_missing_usd_as_boot_does(ccd_manager):
+    manager, _, _ = ccd_manager  # _build_stage spawns every prop through _spawn_prop
+    manager._usd_exists = lambda path: False
+    with pytest.raises(ValueError, match="usd not found: x.usd"):
+        manager._spawn_prop({"name": "u", "type": "usd", "usd_path": "x.usd"})
+
+
+def test_a_failed_update_logs_what_it_rolls_back(sim, monkeypatch, caplog):
+    real_body, real_remove = sim._mock_body_for_prop, sim._remove_prop
+
+    def body(spec):
+        if spec["name"] == "zzz":
+            raise ValueError("prop zzz: no RigidBodyAPI")
+        return real_body(spec)
+
+    def remove(name):
+        sim.mock = True
+        try:
+            real_remove(name)
+        finally:
+            sim.mock = False
+
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_spawn_prop", body)
+    monkeypatch.setattr(sim, "_remove_prop", remove)
+    monkeypatch.setattr(sim, "_reset_world", lambda: True)
+    zzz = {"name": "zzz", "mass": 0.03, "position": [0.3, 0.2, 0.02]}
+    sim.mock = False
+    try:
+        with pytest.raises(ValueError, match="RigidBodyAPI"):
+            sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, OK, zzz]))
+    finally:
+        sim.mock = True
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert any("rolling back" in m and "'ok'" in m and "'zzz'" in m for m in warnings), warnings

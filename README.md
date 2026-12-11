@@ -222,9 +222,11 @@ python examples/bench_sweep.py <machine-address> runs/perf/my-run
 
 `examples/batch_picks.py --perf` adds the same whole-run block to a scripted-pick batch.
 
-Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back. Settings a spawn would refuse (an unknown `type`, a `usd` prop without `usd_path`, a `usd_path` that does not exist, a non-numeric `size`, `scale`, `color` or friction on a cube prop, a negative friction, a bad `ccd`) are refused before anything is spawned or removed, so such a save makes `sim-world` report the error without touching the stage or resetting the world, however often viam-server retries it. A prop whose spawn fails for a reason that cannot be seen in advance (for example `mass` on a `usd` whose root is not a rigid body) still rolls back and resets, as above. Mock mode applies the same checks to the settings (an unknown `type` or a `usd` prop without `usd_path` is now an error there too).
+Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back. Settings a spawn would refuse (an unknown `type`, a `usd` prop without `usd_path`, a `usd_path` that does not exist, a non-numeric `size`, `scale`, `color` or friction on a cube prop, a negative friction, a bad `ccd`) are refused before anything is spawned or removed, so such a save makes `sim-world` report the error without spawning, removing or resetting any prop, however often viam-server retries it. While `sim-world` reports the error its dependents are rebuilt: obstacles are removed and re-added, so a prop resting on an obstacle falls and is not put back. Send `reset` after you correct the save. A prop whose spawn fails for a reason that cannot be seen in advance (for example `mass` on a `usd` whose root is not a rigid body) still rolls back and resets, as above. Mock mode applies the same checks to the settings (an unknown `type` or a `usd` prop without `usd_path` is now an error there too).
 
-Falling props and mesh obstacles: a prop can carry `ccd` (default off; `true` or `"speculative"` widens the body's contact distance with its speed, `"swept"` sweeps it between steps). Set it on props that fall onto a [mesh obstacle](#mesh-obstacles), which has no thickness. It is applied to the prop's dynamic rigid bodies only; `fixed` and `kinematic` props never get it. The boot log line `physics: ... ccd_enabled=...` shows the scene's CCD flag.
+Falling props and mesh obstacles: a prop can carry `ccd` (default off; `true` or `"speculative"` widens the body's contact distance with its speed, `"swept"` sweeps it between steps and works with CPU dynamics only, which is what the world uses; its scene flag may not act on a prop created while the sim runs until the next `reset`). Set it on props that fall onto a [mesh obstacle](#mesh-obstacles), which has no thickness. It is applied to the prop's dynamic rigid bodies only; `fixed` and `kinematic` props never get it, and a `usd` prop whose root has no rigid body gets a warning in the log instead. The boot log line `physics: ... ccd_enabled=...` shows the scene's CCD flag.
+
+Put `ccd` on the prop in the save that creates it. Changing any field of a prop that already exists (including adding `ccd`) respawns it: `sim-world` reports one error, the world resets twice and it recovers by itself within a few seconds.
 
 The world supports low-level `DoCommand` operations for pre-created props. Use
 `set_prop_pose` to place a prop at a specific world pose:
@@ -562,7 +564,12 @@ In the simulation a mesh collider has no thickness either, so a body that moves
 more than about its half size plus `contact_offset_m` in one physics step
 (`speed * physics_dt`) can pass through it; a 0.04 m cube dropped 0.3 m onto a
 mesh sphere reaches 2.4 m/s, 40 mm per step at the default 1/60 s. The default
-`contact_offset_m` of 0.02 only just covers that, and not faster falls. For props that fall onto a
+`contact_offset_m` of 0.02 only just covers that, and not faster falls. Measured on CPU dynamics with
+31 to 40 mm cubes: with the defaults, every drop up to a fall of about 0.33 m held (20 of 20), while 7 of 20
+drops tunnelled at falls of 0.6 to 1.1 m; with `ccd: true`, 0 of 61 drops tunnelled, up to 1.5 m start
+heights, on a mesh sphere and a mesh cube (0 of 61 cells of a deterministic grid, not a rate; larger falls,
+smaller props, `usd` props and GPU dynamics were not tested). The symptom is a prop that ends up inside or
+under the mesh. For props that fall onto a
 mesh set `ccd: true` (or `"swept"`) on the prop, spawn props at rest, use a
 box, sphere or capsule for a surface things land on, or lower `physics_dt`.
 
