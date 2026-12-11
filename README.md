@@ -401,6 +401,9 @@ For a part that is not a box, sphere or capsule (a bin, a fixture with legs),
 set `mesh` instead of `frame.geometry`; setting both is an error. The file is
 a binary or ASCII STL, an OBJ or a PLY (ASCII or binary), read as **meters** in
 the frame's own axes, so the frame's `translation` and `orientation` place it.
+The frame origin is the file's origin, not the mesh's centre: an STL whose
+vertices run 0 to 0.2 m has its corner at the frame, and its top face at
+the frame's z plus 200 mm.
 Use `scale` for a file in other units (`0.001` for mm). Quads and larger
 polygons are split into triangles by fanning, which is wrong for a concave
 polygon. A PLY needs the vertex element first, then one face element with a
@@ -439,11 +442,29 @@ config round, and the planner builds a collision tree from it.
 
 A mesh with more than `max_triangles` triangles is decimated by merging
 vertices on a grid. The cell size is chosen to meet the cap and is logged at
-load (`<name>: N -> M triangles (grid cell X mm)`); it depends on the mesh's
-surface area, so no fixed thickness can be promised (15 to 53 mm on 1 m
-meshes at the default cap). Edges and corners are rounded by up to a cell. A
-feature thinner than a cell would vanish without a trace, so the load fails
-instead and names the cell size; raise `max_triangles` or simplify the file.
+load (`<name>: N -> M triangles (grid cell X mm), ... bounds A to B m`); it
+depends on the mesh's surface area, so no fixed thickness can be promised (15
+to 53 mm on 1 m meshes at the default cap). Edges and corners are rounded by up
+to a cell, and the mesh is a little smaller than the file. A mesh a little over
+the cap loses far more than the excess (10200 to 3532 triangles at a cap of
+5000), because the grid steps in whole cells. A closed shape cannot be reduced
+below about a dozen triangles.
+
+A part thinner than a cell is not guaranteed to survive. When decimation would
+remove a whole part, leaving material more than two cells from what is left (a
+10 mm rod standing beside a block), the load fails and names the cell size;
+raise `max_triangles` or simplify the file. A thin part that is only
+flattened rather than removed (a 10 mm rod tilted 20 degrees becomes a
+zero-thickness ribbon) loads without an error, so compare the logged bounds
+and `max_triangles` with your part. Check the bounds in the log line for a
+wrong `scale`: a mm file loaded without `scale` is 1000 times too big and
+loads cleanly.
+
+Files are refused before they are parsed if they are over 200 MB or hold more
+than 500,000 triangles; decimate them first. A mesh is read when the component
+is built or reconfigured, so replacing the file at the same path does nothing
+until the component is reconfigured (edit its config) or the module restarts;
+a new package version changes the path, and so does reconfigure.
 
 A mesh is a surface. The planner does not flag a link that sits wholly inside
 a closed mesh, and RDK ignores any pair already touching when a move starts.

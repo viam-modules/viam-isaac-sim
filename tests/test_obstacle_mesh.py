@@ -658,3 +658,256 @@ def test_a_mesh_rebuilds_in_place_as_a_box_and_removes_cleanly(stage_manager, tm
     assert stage.GetPrimAtPath("/World/Obstacles/bin").IsValid()
     manager.remove_obstacle("bin", new_token)
     assert not stage.GetPrimAtPath("/World/Obstacles/bin").IsValid()
+
+
+# ------------------------------------------------- review round: more cases
+
+
+def grid_box(size, origin, n):
+    """A closed box, tessellated about n cells along its longest side."""
+    size = np.asarray(size, float)
+    counts = np.maximum(1, np.round(size / (size.max() / n)).astype(int))
+    vertices, faces = [], []
+    for axis in range(3):
+        u, w = [a for a in range(3) if a != axis]
+        for side in (0, 1):
+            base = len(vertices)
+            for i in range(counts[u] + 1):
+                for j in range(counts[w] + 1):
+                    p = [0.0, 0.0, 0.0]
+                    p[axis], p[u], p[w] = (
+                        size[axis] * side,
+                        size[u] * i / counts[u],
+                        size[w] * j / counts[w],
+                    )
+                    vertices.append(p)
+            for i in range(counts[u]):
+                for j in range(counts[w]):
+                    a = base + i * (counts[w] + 1) + j
+                    b, c = a + 1, a + counts[w] + 1
+                    faces += [(a, c, b), (b, c, c + 1)] if side else [(a, b, c), (b, c + 1, c)]
+    return np.array(vertices) + np.asarray(origin), np.array(faces)
+
+
+def rotated(vertices, angle_deg):
+    """Turned about z by the angle, then about x by 0.37 of it."""
+    out = vertices
+    for axis, deg in (("z", angle_deg), ("x", angle_deg * 0.37)):
+        a = math.radians(deg)
+        c, s = math.cos(a), math.sin(a)
+        r = {"z": [[c, -s, 0], [s, c, 0], [0, 0, 1]], "x": [[1, 0, 0], [0, c, -s], [0, s, c]]}[axis]
+        out = out @ np.array(r).T
+    return out
+
+
+def joined(*parts):
+    vertices, faces, offset = [], [], 0
+    for v, f in parts:
+        vertices.append(v)
+        faces.append(f + offset)
+        offset += len(v)
+    return np.vstack(vertices), np.vstack(faces)
+
+
+def _shape(name):
+    if name == "box":
+        return grid_box((0.6, 0.4, 0.3), (0, 0, 0), 60)
+    if name == "bracket":
+        return joined(
+            grid_box((0.6, 0.3, 0.08), (0, 0, 0), 70), grid_box((0.08, 0.3, 0.5), (0, 0, 0.08), 60)
+        )
+    legs = [grid_box((0.06, 0.06, 0.6), (x, y, 0), 60) for x in (0, 0.94) for y in (0, 0.54)]
+    return joined(grid_box((1.0, 0.6, 0.06), (0, 0, 0.6), 80), *legs)
+
+
+# every one of these was refused as a "thin part" by the first detector, though
+# nothing in them is thinner than 60 mm
+@pytest.mark.parametrize(
+    "name, angle, cap",
+    [
+        ("box", 30, 2000), ("bracket", 50, 2000), ("bracket", 75, 5000),
+        ("table", 10, 2000), ("table", 30, 2000), ("table", 30, 5000), ("table", 40, 2000),
+    ]
+    + [("table", a, 2000) for a in range(0, 90, 10)],
+)  # fmt: skip
+def test_chunky_rotated_shapes_are_not_mistaken_for_thin_parts(name, angle, cap):
+    vertices, faces = weld(rotated(_shape(name)[0], angle), _shape(name)[1])
+    out_vertices, out_faces, cell = decimate(vertices, faces, cap)
+    assert 0 < len(out_faces) <= cap and cell > 0
+
+
+def test_a_thin_rod_beside_a_block_is_still_refused():
+    block = grid_box((0.3, 0.3, 0.3), (0.5, 0, 0), 40)
+    rod = grid_box((0.01, 0.01, 1.0), (0, 0, 0), 200)
+    vertices, faces = weld(*joined(block, rod))
+    with pytest.raises(ValueError, match="thin part"):
+        decimate(vertices, faces, 5000)
+
+
+def _binary_stl_header(count, payload=b""):
+    return b"x" * 80 + struct.pack("<I", count) + payload
+
+
+def test_a_huge_binary_header_is_refused_before_any_parsing(tmp_path):
+    path = write(tmp_path, "a.stl", _binary_stl_header(50_000_000, b"\0" * 100))
+    with pytest.raises(ValueError, match="decimate it below"):
+        load_mesh(path, 1.0, 5000)
+
+
+def test_a_huge_file_is_refused_before_it_is_read(tmp_path, monkeypatch):
+    path = write(tmp_path, "a.stl", stl_binary(*cube()))
+    monkeypatch.setattr(obstacle_mesh, "MAX_FILE_BYTES", 100)
+
+    def boom(*args):
+        raise AssertionError("the file was read")
+
+    monkeypatch.setitem(obstacle_mesh._LOADERS, ".stl", boom)
+    with pytest.raises(ValueError, match="MB; the limit"):
+        load_mesh(path, 1.0, 5000)
+
+
+@pytest.mark.parametrize(
+    "name, data",
+    [
+        ("a.stl", stl_ascii(*cube())),
+        ("a.obj", obj_text(*cube())),
+        ("a.ply", ply_ascii_file(*cube())),
+    ],
+)
+def test_the_triangle_count_is_checked_before_lists_are_built(tmp_path, monkeypatch, name, data):
+    monkeypatch.setattr(obstacle_mesh, "MAX_INPUT_TRIANGLES", 2)
+    monkeypatch.setattr(np, "asarray", None)  # building the vertex arrays would crash
+    with pytest.raises((ValueError, TypeError)) as info:
+        load_mesh(write(tmp_path, name, data), 1.0, 5000)
+    assert "decimate it below" in str(info.value)
+
+
+def test_a_huge_obj_index_is_a_value_error_naming_the_file(tmp_path):
+    text = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99999999999999999999999\n"
+    path = write(tmp_path, "a.obj", text)
+    with pytest.raises(ValueError, match="cannot load mesh") as info:
+        load_mesh(path, 1.0, 5000)
+    assert path in str(info.value)
+
+
+def test_a_binary_stl_whose_count_is_too_low_is_refused(tmp_path):
+    v, f = cube()
+    data = bytearray(stl_binary(v, f))
+    data[80:84] = struct.pack("<I", 6)  # six of twelve triangles
+    with pytest.raises(ValueError, match="count is wrong"):
+        load_mesh(write(tmp_path, "a.stl", bytes(data)), 1.0, 5000)
+
+
+def test_a_cut_ascii_stl_is_refused(tmp_path):
+    text = stl_ascii(*cube())
+    cut = text[: text.index(b"endsolid")]  # whole facets, no endsolid
+    with pytest.raises(ValueError, match="cut short"):
+        load_mesh(write(tmp_path, "a.stl", cut), 1.0, 5000)
+
+
+def test_upper_case_ascii_stl_and_a_byte_order_mark_load(tmp_path):
+    upper = stl_ascii(*cube()).upper()
+    assert load_mesh(write(tmp_path, "a.stl", upper), 1.0, 5000).triangle_count == 12
+    bom = b"\xef\xbb\xbf" + obj_text(*cube()).split(b"\n", 1)[1]  # BOM on the first vertex
+    assert load_mesh(write(tmp_path, "a.obj", bom), 1.0, 5000).triangle_count == 12
+
+
+def test_a_ply_face_row_with_the_wrong_index_count_is_refused(tmp_path):
+    data = ply_ascii_file(*cube()).replace(b"\n3 0 2 1\n", b"\n5 0 2 1\n")
+    assert data != ply_ascii_file(*cube())
+    with pytest.raises(ValueError, match="wrong number of indices"):
+        load_mesh(write(tmp_path, "a.ply", data), 1.0, 5000)
+
+
+def test_a_degenerate_triangle_decimation_leaves_behind_is_dropped(tmp_path, monkeypatch):
+    path = write(tmp_path, "a.stl", stl_binary(*cube()))
+    real = obstacle_mesh.decimate
+
+    def sliver_maker(vertices, faces, cap):
+        v, f, cell = real(vertices, faces, cap)
+        extra = np.vstack([v, v[0], v[0] * 2 - v[1] * 0, v[0] * 3])  # collinear with the origin
+        return extra, np.vstack([f, [(len(v), len(v) + 1, len(v) + 2)]]), cell
+
+    monkeypatch.setattr(obstacle_mesh, "decimate", sliver_maker)
+    mesh = load_mesh(path, 1.0, 5000)
+    assert mesh.triangle_count == 12 and (areas(mesh.vertices, mesh.faces) > 0).all()
+
+
+def test_a_failed_reattach_does_not_leave_the_old_mesh_for_the_planner(sim, tmp_path):
+    path = tmp_path / "a.stl"
+    path.write_bytes(stl_binary(*cube(0.2)))
+    cfg = _config("stale", {"mesh": str(path)})
+    obstacle = IsaacObstacle.new(cfg, {})
+    assert len(asyncio.run(obstacle.get_geometries())) == 1
+    path.unlink()
+    with pytest.raises(ValueError, match="cannot read mesh"):
+        obstacle.reconfigure(cfg, {})  # what a stage rebuild does to each component
+    assert asyncio.run(obstacle.get_geometries()) == []
+    asyncio.run(obstacle.close())
+
+
+def test_the_planner_geometry_is_centred_on_the_frame(sim, tmp_path):
+    path = write(tmp_path, "a.stl", stl_binary(*cube(0.2)))
+    obstacle = IsaacObstacle.new(_config("centred", {"mesh": path}, x=400), {})
+    (geometry,) = asyncio.run(obstacle.get_geometries())
+    center = geometry.center
+    assert (center.x, center.y, center.z, center.theta) == (0, 0, 0, 0)  # frame carries the pose
+    asyncio.run(obstacle.close())
+
+
+def test_the_load_line_reports_bounds(sim, tmp_path, caplog):
+    path = write(tmp_path, "a.stl", stl_binary(*cube(200.0)))  # mm file, no scale
+    with caplog.at_level("INFO"):
+        obstacle = IsaacObstacle.new(_config("big", {"mesh": path}), {})
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("big:"))
+    assert "12 -> 12 triangles" in line
+    assert "bounds (0.0, 0.0, 0.0) to (200.0, 200.0, 200.0) m" in line
+    asyncio.run(obstacle.close())
+
+
+def test_the_load_line_goes_out_through_the_module_logger(sim, tmp_path):
+    """viam-server forwards the "viam-isaac-sim" loggers to machine logs; a
+    plain logging.getLogger(__name__) never reaches them (found live)."""
+    import logging
+
+    from isaac_module.models import obstacle as obstacle_module
+
+    assert obstacle_module.LOGGER.name.startswith("viam-isaac-sim")
+    seen = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    handler = Collect(level=logging.INFO)
+    parent = logging.getLogger("viam-isaac-sim")
+    parent.addHandler(handler)
+    try:
+        path = write(tmp_path, "a.stl", stl_binary(*cube(0.2)))
+        obstacle = IsaacObstacle.new(_config("logged", {"mesh": path}), {})
+    finally:
+        parent.removeHandler(handler)
+    assert any(m.startswith("logged: 12 -> 12 triangles") for m in seen)
+    asyncio.run(obstacle.close())
+
+
+def test_the_stage_gets_the_loaded_triangles_in_a_turned_frame(stage_manager, tmp_path):
+    from pxr import Usd, UsdGeom
+
+    manager, stage, _ = stage_manager
+    path = write(tmp_path, "a.stl", stl_binary(*cube(0.2)))
+    cfg = _config("turned", {"mesh": path}, x=1000)
+    cfg.frame.orientation.euler_angles.yaw = math.pi / 2  # +x of the part runs along world +y
+    from isaac_module.models.obstacle import load_obstacle_mesh
+
+    spec = load_obstacle_mesh(parse_obstacle(cfg))
+    manager._author_obstacle(spec)
+    prim = stage.GetPrimAtPath("/World/Obstacles/turned")
+    mesh = UsdGeom.Mesh(prim)
+    assert list(mesh.GetFaceVertexIndicesAttr().Get()) == spec.mesh.faces.reshape(-1).tolist()
+    points = np.array([tuple(p) for p in mesh.GetPointsAttr().Get()])
+    assert np.allclose(points, spec.mesh.vertices, atol=1e-6)
+    cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    box = cache.ComputeWorldBound(prim).ComputeAlignedRange()
+    assert tuple(box.GetMin()) == pytest.approx((0.8, 0.0, 0.0), abs=1e-5)  # the part's y runs along world -x
+    assert tuple(box.GetMax()) == pytest.approx((1.0, 0.2, 0.2), abs=1e-5)

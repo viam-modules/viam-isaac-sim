@@ -23,7 +23,6 @@ editing the component removes or rebuilds its prim, with no module restart.
 """
 
 import asyncio
-import logging
 import math
 import time
 from dataclasses import dataclass, field, replace
@@ -31,6 +30,7 @@ from typing import Any, ClassVar, Mapping, Optional, Sequence, Tuple
 
 from typing_extensions import Self
 from viam.components.generic import Generic
+from viam.logging import getLogger
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import Geometry, Mesh, Pose, ResourceName
 from viam.resource.base import ResourceBase
@@ -51,7 +51,8 @@ from ..spatial import Quat, Vec3, ov_to_quat, quat_mul, quat_rotate
 from .utils import frame_pose, get_attrs, validate_sim_component
 
 DEFAULT_COLOR = (0.7, 0.7, 0.7)
-LOGGER = logging.getLogger(__name__)
+# the module logger: viam-server forwards "viam-isaac-sim..." loggers to machine logs
+LOGGER = getLogger("viam-isaac-sim.obstacle")
 
 
 @dataclass(frozen=True)
@@ -240,12 +241,15 @@ def load_obstacle_mesh(spec: ObstacleSpec) -> ObstacleSpec:
     except ValueError as error:
         raise ValueError(f"{spec.name}: {error}") from None
     LOGGER.info(
-        "%s: %d -> %d triangles (grid cell %.1f mm), %d vertices, in %.2f s",
+        "%s: %d -> %d triangles (grid cell %.1f mm), %d vertices, bounds %s to %s m, "
+        "in %.2f s",
         spec.name,
         mesh.source_triangles,
         mesh.triangle_count,
         mesh.cell_m * 1000,
         len(mesh.vertices),
+        tuple(round(v, 3) for v in mesh.bounds()[0]),
+        tuple(round(v, 3) for v in mesh.bounds()[1]),
         time.monotonic() - started,
     )
     return replace(spec, mesh=mesh, mesh_digest=mesh.digest)
@@ -279,6 +283,8 @@ class IsaacObstacle(Generic, EasyResource):
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
+        # a failed load must not leave the previous mesh served to the planner
+        self._geometries = []
         # the file is read before anything touches the stage
         spec = load_obstacle_mesh(parse_obstacle(config))
         self._token = SimManager.get().add_obstacle(spec)

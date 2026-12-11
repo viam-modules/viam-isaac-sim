@@ -27,6 +27,15 @@ MIN_MAX_TRIANGLES = 4
 MAX_MAX_TRIANGLES = 50_000
 # a bound on load and decimation time, not a quality limit
 MAX_INPUT_TRIANGLES = 500_000
+# ASCII STL and OBJ cost about 250 bytes a triangle; this is a little over the
+# 500k-triangle limit, and refuses a huge file before it is read into memory
+MAX_FILE_BYTES = 200_000_000
+
+
+def _too_many(count: int) -> ValueError:
+    return ValueError(
+        f"{count} triangles; decimate it below {MAX_INPUT_TRIANGLES} first"
+    )
 
 
 @dataclass(frozen=True)
@@ -120,7 +129,14 @@ def load_stl(data: bytes) -> Tuple[np.ndarray, np.ndarray]:
     if len(data) >= 84 and not ascii_looking:
         (count,) = struct.unpack_from("<I", data, 80)
         # RDK accepts a binary file with bytes past the last triangle
+        if count > MAX_INPUT_TRIANGLES:
+            raise _too_many(count)
         if count > 0 and len(data) >= 84 + 50 * count:
+            if len(data) - (84 + 50 * count) >= 50:
+                raise ValueError(
+                    f"the header says {count} triangles but the file has room for "
+                    f"{(len(data) - 84) // 50}; it is corrupt or its count is wrong"
+                )
             record = np.dtype(
                 [("normal", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")]
             )
@@ -129,10 +145,15 @@ def load_stl(data: bytes) -> Tuple[np.ndarray, np.ndarray]:
             return vertices, np.arange(len(vertices)).reshape(-1, 3)
     if not head.startswith(b"solid"):
         raise ValueError("not a valid STL file")
+    lowered = data.lower()
+    if lowered.count(b"vertex") // 3 > MAX_INPUT_TRIANGLES:
+        raise _too_many(lowered.count(b"vertex") // 3)
+    if b"endsolid" not in lowered:
+        raise ValueError("ASCII STL has no endsolid; the file is cut short")
     values = []
     for line in data.decode("ascii", errors="replace").splitlines():
         parts = line.split()
-        if parts and parts[0] == "vertex":
+        if parts and parts[0].lower() == "vertex":
             values.append([float(p) for p in parts[1:4]])
     if not values or len(values) % 3:
         raise ValueError("STL has no triangles")
@@ -141,6 +162,8 @@ def load_stl(data: bytes) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def load_obj(data: bytes) -> Tuple[np.ndarray, np.ndarray]:
+    if data.count(b"\nf ") + data.count(b"\nF ") > MAX_INPUT_TRIANGLES:
+        raise _too_many(data.count(b"\nf "))
     vertices: List[List[float]] = []
     polygons: List[List[int]] = []
     for line in data.decode("utf-8", errors="replace").splitlines():
@@ -206,6 +229,8 @@ def load_ply(data: bytes) -> Tuple[np.ndarray, np.ndarray]:
         raise ValueError("PLY must list the face element right after the vertices")
     _, vertex_count, vertex_props = elements[0]
     _, face_count, face_props = face_element
+    if face_count > MAX_INPUT_TRIANGLES or vertex_count > 6 * MAX_INPUT_TRIANGLES:
+        raise _too_many(face_count)
     if len(face_props) != 1 or face_props[0][0] != "list":
         raise ValueError("PLY faces must be a single list property")
     _, _, count_type, index_type = face_props[0]
@@ -220,10 +245,11 @@ def load_ply(data: bytes) -> Tuple[np.ndarray, np.ndarray]:
             [[float(r[column[a]]) for a in "xyz"] for r in rows[:vertex_count]],
             dtype=np.float64,
         )
-        polygons = [
-            [int(i) for i in r[1 : 1 + int(r[0])]]
-            for r in rows[vertex_count : vertex_count + face_count]
-        ]
+        polygons = []
+        for r in rows[vertex_count : vertex_count + face_count]:
+            if len(r) != 1 + int(r[0]):
+                raise ValueError(f"face row {' '.join(r)!r} has the wrong number of indices")
+            polygons.append([int(i) for i in r[1:]])
         return vertices, _triangulate(polygons)
     if fmt not in ("binary_little_endian", "binary_big_endian"):
         raise ValueError(f"unsupported PLY format {fmt!r}")
@@ -298,6 +324,20 @@ def weld(vertices: np.ndarray, faces: np.ndarray) -> Tuple[np.ndarray, np.ndarra
     return drop_degenerate(unique, faces)
 
 
+LOST_REACH_CELLS = 2.0
+
+
+def _farthest_from(points: np.ndarray, anchors: np.ndarray) -> float:
+    """The largest distance from a point to its nearest anchor."""
+    worst = 0.0
+    step = max(1, 4_000_000 // max(1, len(anchors)))
+    for start in range(0, len(points), step):
+        chunk = points[start : start + step]
+        d2 = ((chunk[:, None, :] - anchors[None, :, :]) ** 2).sum(axis=2)
+        worst = max(worst, float(np.sqrt(d2.min(axis=1).max())))
+    return worst
+
+
 def decimate(
     vertices: np.ndarray, faces: np.ndarray, max_triangles: int
 ) -> Tuple[np.ndarray, np.ndarray, float]:
@@ -346,14 +386,21 @@ def decimate(
             f"decimation to {max_triangles} triangles (cell {cell * 1000:.1f} mm) "
             "left no triangles; raise max_triangles"
         )
-    lost = int((~np.isin(cluster, np.unique(mapped))).sum())
-    if lost:
-        raise ValueError(
-            f"decimation to {max_triangles} triangles uses a {cell * 1000:.1f} mm "
-            f"grid and would delete a thin part of the mesh ({lost} of "
-            f"{len(vertices)} vertices vanish). Raise max_triangles or simplify "
-            "the file"
-        )
+    # A source vertex whose cluster has no surviving face is "lost". Most are
+    # harmless: a corner whose neighbours all fell in one other cell still has
+    # that cell's surface within a cell or two. Only a vertex far from every
+    # surviving vertex means a whole part (a thin rod, a fin) is gone.
+    surviving = np.unique(mapped)
+    lost = vertices[~np.isin(cluster, surviving)]
+    if len(lost):
+        reach = _farthest_from(lost, merged[surviving])
+        if reach > LOST_REACH_CELLS * cell:
+            raise ValueError(
+                f"decimation to {max_triangles} triangles uses a {cell * 1000:.1f} mm "
+                f"grid and would delete a thin part of the mesh (it would lose "
+                f"material {reach * 1000:.0f} mm from what is left). Raise "
+                "max_triangles or simplify the file"
+            )
     out_vertices, out_faces = _compact(merged, mapped)
     return out_vertices, out_faces, cell
 
@@ -386,17 +433,21 @@ def load_mesh(path: str, scale: float, max_triangles: int) -> MeshData:
     if extension not in _LOADERS:
         raise ValueError(f"mesh must be a .stl, .obj or .ply file, got {path!r}")
     try:
+        size = os.path.getsize(path)
+        if size > MAX_FILE_BYTES:
+            raise ValueError(
+                f"mesh {path!r} is {size / 1e6:.0f} MB; the limit is "
+                f"{MAX_FILE_BYTES / 1e6:.0f} MB. Decimate it first"
+            )
         with open(path, "rb") as handle:
             data = handle.read()
     except OSError as error:
         raise ValueError(f"cannot read mesh {path!r}: {error.strerror or error}") from None
     try:
-        vertices, faces = _LOADERS[extension](data)
+        vertices, faces = _LOADERS[extension](data.removeprefix(b"\xef\xbb\xbf"))
         faces = np.asarray(faces, dtype=np.int64)
         if len(faces) > MAX_INPUT_TRIANGLES:
-            raise ValueError(
-                f"{len(faces)} triangles; decimate it below {MAX_INPUT_TRIANGLES} first"
-            )
+            raise _too_many(len(faces))
         if faces.size and (faces.min() < 0 or faces.max() >= len(vertices)):
             raise ValueError("a face refers to a vertex that does not exist")
         vertices = vertices * scale
@@ -411,7 +462,7 @@ def load_mesh(path: str, scale: float, max_triangles: int) -> MeshData:
         vertices, faces = drop_degenerate(vertices, faces)
         if not len(faces):
             raise ValueError("no triangles with area after decimation")
-    except (ValueError, IndexError, struct.error) as error:
+    except (ValueError, IndexError, OverflowError, struct.error) as error:
         raise ValueError(f"cannot load mesh {path!r}: {error}") from None
     faces = faces.astype(np.int32)
     digest = hashlib.sha256(
