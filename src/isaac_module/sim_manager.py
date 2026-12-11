@@ -3300,13 +3300,11 @@ class SimManager:
         if prop.get("scale") is not None:
             kwargs["scale"] = np.array(_prop_scale(prop, name))
         if prop.get("color") is not None:
-            kwargs["color"] = np.array([float(v) for v in prop["color"]])
+            kwargs["color"] = np.array(_prop_color(prop, name))
         if prop.get("mass") is not None and not prop.get("fixed"):
             kwargs["mass"] = float(prop["mass"])
-        static_friction = _default(_prop_number(prop, "static_friction", name), 1.0)
-        dynamic_friction = _default(_prop_number(prop, "dynamic_friction", name), 1.0)
-        if static_friction < 0.0 or dynamic_friction < 0.0:
-            raise ValueError(f"prop {name}: friction must be non-negative")
+        static_friction = _prop_friction(prop, "static_friction", name)
+        dynamic_friction = _prop_friction(prop, "dynamic_friction", name)
         kwargs["physics_material"] = self._isaac.PhysicsMaterial(
             prim_path=f"/World/Physics_Materials/{name}",
             static_friction=static_friction,
@@ -6987,7 +6985,15 @@ def normalised_prop(raw: dict[str, Any]) -> dict[str, Any]:
     """The prop as every reader sees it: a key whose value is null is absent
     (so it means its default), whatever the key. Done once, where props are
     parsed, so no reader needs its own null handling."""
-    return {key: value for key, value in raw.items() if value is not None}
+    prop = {key: value for key, value in raw.items() if value is not None}
+    for key in ("scale", "color"):
+        # Isaac builds both as a Vec3 that takes one number or three, and a
+        # single number is the same on every axis: spell it out once, so no
+        # reader indexes past the end of it
+        value = prop.get(key)
+        if isinstance(value, (list, tuple)) and len(value) == 1:
+            prop[key] = [value[0]] * 3
+    return prop
 
 
 def _prop_number(prop: dict[str, Any], key: str, name: str) -> float | None:
@@ -7024,6 +7030,29 @@ def _prop_scale(prop: dict[str, Any], name: str) -> list[float]:
     if len(scale) not in (1, 3):
         raise ValueError(f"prop {name}: scale needs 1 or 3 numbers, got {len(scale)}")
     return scale
+
+
+def _prop_color(prop: dict[str, Any], name: str) -> list[float]:
+    """A cube's color as spawn reads it. Isaac builds it as a Vec3f, which takes
+    one number or three: any other length fails inside the spawn (ArgumentError)
+    and rolls the whole save back on every retry, so it is refused here."""
+    _prop_numbers(prop, "color", name)
+    color = [float(v) for v in prop["color"]]
+    if len(color) not in (1, 3):
+        raise ValueError(f"prop {name}: color needs 1 or 3 numbers, got {len(color)}")
+    return color
+
+
+def _prop_friction(prop: dict[str, Any], key: str, name: str) -> float:
+    """A friction (None is the 1.0 default). A NaN crashes PhysX, and the module
+    crashes again on every restart while the config holds it, so it is refused;
+    infinity loads."""
+    value = _default(_prop_number(prop, key, name), 1.0)
+    if math.isnan(value):
+        raise ValueError(f"prop {name}: {key} must not be NaN")
+    if value < 0.0:
+        raise ValueError(f"prop {name}: friction must be non-negative")
+    return value
 
 
 def _prop_size(prop: dict[str, Any], name: str) -> float:
@@ -7076,11 +7105,10 @@ def check_prop_spec(prop: dict[str, Any], name: str) -> None:
         _prop_size(prop, name)
         if prop.get("scale") is not None:
             _prop_scale(prop, name)
-        _prop_numbers(prop, "color", name)
+        if prop.get("color") is not None:
+            _prop_color(prop, name)
         for key in ("static_friction", "dynamic_friction"):
-            value = _prop_number(prop, key, name)
-            if value is not None and value < 0.0:
-                raise ValueError(f"prop {name}: friction must be non-negative")
+            _prop_friction(prop, key, name)
     else:
         raise ValueError(f"prop {name}: unknown type {kind!r} (cube or usd)")
     prop_ccd_mode(prop, name)

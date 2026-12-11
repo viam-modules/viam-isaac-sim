@@ -67,6 +67,11 @@ def _spies(sim, monkeypatch):
         ({"scale": [1, 1, 1, 1]}, "scale needs 1 or 3"),
         ({"scale": ["a", 1, 1]}, "scale must be a list of numbers"),
         ({"color": "red"}, "color must be a list of numbers"),
+        ({"color": [1, 2]}, "color needs 1 or 3"),
+        ({"color": [1, 0, 0, 1]}, "color needs 1 or 3"),
+        ({"color": []}, "color needs 1 or 3"),
+        ({"static_friction": "nan"}, "static_friction must not be NaN"),
+        ({"dynamic_friction": float("nan")}, "dynamic_friction must not be NaN"),
         ({"static_friction": -1}, "friction must be non-negative"),
         ({"dynamic_friction": -0.1}, "friction must be non-negative"),
         ({"dynamic_friction": "x"}, "dynamic_friction must be a number"),
@@ -95,7 +100,8 @@ def test_check_prop_spec_refuses_what_spawn_refuses(prop, message):
         {"static_friction": None, "dynamic_friction": None, "mass": None},
         {"type": "usd", "usd_path": "a.usd"},
         {"mass": "heavy", "fixed": True},  # spawn ignores mass on a fixed prop
-        {"scale": [2], "color": [1, 2]},  # Vec3d takes 1 or 3 numbers; color has no length rule
+        {"scale": [2], "color": [1]},  # Vec3d and Vec3f take 1 or 3 numbers
+        {"static_friction": float("inf"), "dynamic_friction": "inf"},  # measured: loads
         {"scale": [1, 2, 3]},
         {"size": "0.05", "static_friction": 0},
         {"size": -1},  # Isaac builds a 1 m cube from this; measured, so not refused
@@ -271,6 +277,9 @@ def ccd_manager(monkeypatch):
 
     def cuboid(rigid):
         def make(**kwargs):
+            for key in ("scale", "color"):  # Gf.Vec3d / Gf.Vec3f(*value)
+                if key in kwargs and len(kwargs[key]) not in (1, 3):
+                    raise ValueError(f"{key}: Vec3 takes 1 or 3 numbers")
             prim = UsdGeom.Cube.Define(stage, kwargs["prim_path"]).GetPrim()
             UsdPhysics.CollisionAPI.Apply(prim)
             if rigid:
@@ -469,7 +478,14 @@ AGREEMENT_CASES = [
     {"size": -1},
     {"size": "0.05", "static_friction": 0},
     {"scale": None, "color": None},
-    {"scale": [2], "color": [1, 2]},
+    {"scale": [2], "color": [1]},
+    {"color": [1, 2]},
+    {"color": [1, 2, 3, 4]},
+    {"color": [1, 2, 3]},
+    {"color": []},
+    {"static_friction": "nan"},
+    {"dynamic_friction": float("nan")},
+    {"static_friction": float("inf")},
     {"scale": [2, 2]},
     {"scale": [1, 2, 3]},
     {"scale": [1, 2, 3, 4]},
@@ -640,3 +656,42 @@ def test_no_stored_prop_holds_a_null_after_boot_or_an_update(sim):
 def test_a_null_in_a_vector_is_still_refused(sim):
     with pytest.raises((ValueError, TypeError)):
         sim.update_props([TRAY, {"name": "n", "position": [None, 0, 0]}])
+
+
+def test_a_one_element_scale_and_color_are_spelled_out_as_three():
+    prop = normalised_prop({"name": "n", "scale": [2], "color": (0.5,)})
+    assert prop["scale"] == [2, 2, 2] and prop["color"] == [0.5, 0.5, 0.5]
+    assert normalised_prop({"scale": [1, 2]})["scale"] == [1, 2]  # refused later, not here
+    assert normalised_prop({"scale": 2})["scale"] == 2
+
+
+def test_a_one_element_scale_cube_is_in_the_world_state_store(sim):
+    sim.update_props([TRAY, PEG, {"name": "n", "scale": [2], "color": [0.5], "size": 0.1}])
+    (obstacle,) = [o for o in sim.world_state_obstacles() if o.name == "n"]
+    assert obstacle.collider.dims_m == pytest.approx((0.2, 0.2, 0.2))
+    assert obstacle.color == (0.5, 0.5, 0.5)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"color": [1, 2]}, {"static_friction": "nan"}, {"scale": [2, 2]}],
+)
+def test_a_save_that_spawn_would_refuse_resets_nothing(sim, monkeypatch, bad):
+    calls = _spies(sim, monkeypatch)
+    with pytest.raises(ValueError):
+        sim.update_props([TRAY, PEG, {"name": "n", **bad}])
+    assert calls == {"remove": [], "spawn": [], "body": [], "reset": []}
+
+
+@pytest.mark.parametrize(
+    "bad,message",
+    [
+        ({"color": [1, 2]}, "color needs 1 or 3"),
+        ({"scale": [2, 2]}, "scale needs 1 or 3"),
+        ({"static_friction": "nan"}, "must not be NaN"),
+    ],
+)
+def test_spawn_refuses_before_isaac_sees_it(ccd_manager, bad, message):
+    manager, _, _ = ccd_manager
+    with pytest.raises(ValueError, match=message):  # not the fake Isaac's own error
+        manager._spawn_prop({"name": "p", **bad})
