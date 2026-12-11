@@ -56,9 +56,11 @@ Attributes:
                                      robot_control_freq_hz
   kinematics_url (string)          - where to fetch the kinematics file served
                                      by GetKinematics (.json = SVA, .urdf =
-                                     URDF; file:// URLs work). Known assets with
-                                     official Viam kinematics fetch them automatically.
-                                     Without one, an arm whose base is a link (a .urdf
+                                     URDF; file:// URLs work). A known asset needs
+                                     none: it serves the kinematic model this module
+                                     ships for it, and each link's 3D model through
+                                     Get3DModels; a kinematics_url replaces both.
+                                     Without either, an arm whose base is a link (a .urdf
                                      usd_path, or joint_names on a shared prim_path)
                                      derives URDF kinematics from the live stage: its
                                      joints from the first joint's parent link to
@@ -117,14 +119,16 @@ from typing import (
 
 from typing_extensions import Self
 from viam.components.arm import Arm, JointPositions, KinematicsFileFormat, Mesh, Pose
+from viam.errors import MethodNotImplementedError
 from viam.proto.app.robot import ComponentConfig
-from viam.proto.common import Geometry, ResourceName
+from viam.proto.common import Geometry, KinematicModel, ResourceName
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
 from viam.utils import ValueTypes
 
 from .. import FAMILY, NAMESPACE
+from ..kinematic_models import bundled, driven_joints, link_models
 from ..sim_manager import (
     DEFAULT_ARM_IS_MOVING_VELOCITY_THRESHOLD_RAD_S,
     KNOWN_ASSETS,
@@ -701,12 +705,19 @@ class IsaacArm(Arm, EasyResource):
 
     def _kinematics_url(self) -> Optional[str]:
         url = self._attrs.get("kinematics_url")
-        if url:
-            return str(url)
-        asset = self._attrs.get("asset")
-        if asset and asset in KNOWN_ASSETS:
-            return KNOWN_ASSETS[asset].get("kinematics")
-        return None
+        return str(url) if url else None
+
+    def _bundled_model(self) -> Optional[KinematicModel]:
+        """The kinematic model shipped for this arm's asset; None when a
+        kinematics_url replaces it, or when the arm's joints aren't the
+        model's (a franka driving its hand's fingers too)."""
+        path = KNOWN_ASSETS.get(str(self._attrs.get("asset", "")), {}).get("kinematic_model")
+        if not path or self._kinematics_url():
+            return None
+        model = bundled(path)
+        if len(driven_joints(model)) != len(self._h().joint_names()):
+            return None
+        return model
 
     def _derive_kinematics(self) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
         chain = self._h().stage_chain(self.name, bool(self._attrs.get("visual_models")))
@@ -752,7 +763,21 @@ class IsaacArm(Arm, EasyResource):
             pass  # caching is best-effort
         return (fmt, data), None
 
+    async def get_kinematic_model(self, **kwargs) -> KinematicModel:
+        model = await asyncio.to_thread(self._bundled_model)
+        if model is None:
+            # the SDK then serves get_kinematics: a kinematics_url's file, or
+            # kinematics derived from the stage
+            raise MethodNotImplementedError("get_kinematic_model")
+        return model
+
     async def get_kinematics(self, **kwargs) -> Any:
+        if await asyncio.to_thread(self._bundled_model) is not None:
+            # the SDK writes the file an older client wants from the model
+            raise MethodNotImplementedError("get_kinematics")
+        return await self._file_kinematics()
+
+    async def _file_kinematics(self) -> Tuple[Any, ...]:
         if self._kinematics is not None:
             return self._kinematics
         generation = self._generation
@@ -762,9 +787,12 @@ class IsaacArm(Arm, EasyResource):
         return kinematics
 
     async def get_3d_models(self, **kwargs) -> Mapping[str, Mesh]:
+        model = await asyncio.to_thread(self._bundled_model)
+        if model is not None:
+            return link_models(model)
         if not self._attrs.get("visual_models"):
             return {}
-        await self.get_kinematics()
+        await self._file_kinematics()
         models = self._models
         if models is None:
             if self._chain is None:

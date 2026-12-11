@@ -1,0 +1,315 @@
+{
+  "name": "uf850_g2",
+  "links": [
+    {
+      "id": "link_base",
+      "pose": {
+        "translation": {
+          "z": 364
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link_base_collision.stl"
+          },
+          "label": "link_base"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link_base.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "link1",
+      "parent": "joint1",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "roll": 90.0002104591497,
+          "pitch": -90.0002104591497
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link1_collision.stl"
+          },
+          "label": "link1"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link1.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "link2",
+      "parent": "joint2",
+      "pose": {
+        "translation": {
+          "x": 390
+        },
+        "euler_angles": {
+          "roll": -180.0004209182994,
+          "yaw": -90.0002104591497
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link2_collision.stl"
+          },
+          "label": "link2"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link2.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "link3",
+      "parent": "joint3",
+      "pose": {
+        "translation": {
+          "x": 150,
+          "y": 426
+        },
+        "euler_angles": {
+          "roll": -90.0002104591497
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link3_collision.stl"
+          },
+          "label": "link3"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link3.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "link4",
+      "parent": "joint4",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "roll": -90.0002104591497
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link4_collision.stl"
+          },
+          "label": "link4"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link4.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "link5",
+      "parent": "joint5",
+      "pose": {
+        "translation": {
+          "y": -90
+        },
+        "euler_angles": {
+          "roll": 90.0002104591497
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link5_collision.stl"
+          },
+          "label": "link5"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link5.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "link6",
+      "parent": "joint6",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/collision/link6_collision.stl"
+          },
+          "label": "link6"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/uf850_g2/visual/link6.glb"
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "joint1",
+      "parent": "link_base",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    },
+    {
+      "id": "joint2",
+      "parent": "link1",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -131.99999927621022,
+        "max": 131.99999927621022
+      }
+    },
+    {
+      "id": "joint3",
+      "parent": "link2",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -242.00000058291135,
+        "max": 3.50002728311566
+      }
+    },
+    {
+      "id": "joint4",
+      "parent": "link3",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    },
+    {
+      "id": "joint5",
+      "parent": "link4",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -123.99952602221278,
+        "max": 123.99952602221278
+      }
+    },
+    {
+      "id": "joint6",
+      "parent": "link5",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    }
+  ]
+}

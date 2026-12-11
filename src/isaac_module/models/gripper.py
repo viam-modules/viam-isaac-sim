@@ -11,9 +11,10 @@ from typing import Any, ClassVar, Mapping, Optional, Sequence, Tuple
 from grpclib import Status
 from typing_extensions import Self
 from viam.components.gripper import Gripper
-from viam.errors import ViamGRPCError
+from viam.errors import MethodNotImplementedError, ViamGRPCError
 from viam.proto.app.robot import ComponentConfig
 from viam.proto.common import (
+    KinematicModel,
     Geometry,
     KinematicsFileFormat,
     Mesh,
@@ -28,6 +29,7 @@ from viam.resource.types import Model, ModelFamily
 from viam.utils import ValueTypes
 
 from .. import FAMILY, NAMESPACE
+from ..kinematic_models import bundled, driven_joints, input_limits, link_models
 from ..sim_manager import (
     LITE6_JAW_LAYOUTS,
     GripperHandle,
@@ -85,6 +87,11 @@ class IsaacGripper(Gripper, EasyResource):
         self._handle: Optional[GripperHandle] = None
         self._timeout = DEFAULT_TIMEOUT_S
         self._kinematics: Optional[Tuple[KinematicsFileFormat.ValueType, bytes]] = None
+        # a known hand's shipped kinematic model: its fingers as joints, each
+        # link's collision mesh and 3D model. None for a suction cup or a
+        # joint-name gripper.
+        self._model: Optional[KinematicModel] = None
+        self._input_scale = 1.0  # the drive joint's sim units (rad, m) to inputs (rad, mm)
         self._jaw_box_mm = JAW_BOX_MM
         self._jaw_box_center_z_mm = JAW_BOX_CENTER_Z_MM
         self._asset = ""
@@ -184,7 +191,9 @@ class IsaacGripper(Gripper, EasyResource):
         self._jaw_box_center_z_mm = self._jaw_box_mm[2] / 2.0 - tcp_offset_m * 1000.0
         self._kinematics = None
         self._stage_frame = None
-        if meta.get("joints_on_arm"):
+        self._model = bundled(meta["kinematic_model"]) if meta.get("kinematic_model") else None
+        self._input_scale = 1000.0 if meta.get("position_unit", "rad") == "m" else 1.0
+        if meta.get("joints_on_arm") and self._model is None:
             position, quat = frame_pose(config)
             self._stage_frame = (position or (0.0, 0.0, 0.0), quat or (1.0, 0.0, 0.0, 0.0))
         self._handle = SimManager.get().create_gripper(self.name, attrs)
@@ -302,9 +311,20 @@ class IsaacGripper(Gripper, EasyResource):
             return True
         return await asyncio.to_thread(self._h().is_moving)
 
+    async def get_kinematic_model(self, **kwargs) -> KinematicModel:
+        if self._model is None:
+            raise MethodNotImplementedError("get_kinematic_model")  # get_kinematics serves instead
+        return self._model
+
+    async def get_3d_models(self, **kwargs) -> Mapping[str, Mesh]:
+        return link_models(self._model) if self._model is not None else {}
+
     async def get_kinematics(
         self, **kwargs
     ) -> Tuple[KinematicsFileFormat.ValueType, bytes]:
+        if self._model is not None:
+            # the SDK writes the file an older client wants from the model
+            raise MethodNotImplementedError("get_kinematics")
         if self._stage_frame is not None:
             # RDK falls back to GetGeometries, which serves the hand's own shape
             raise NotImplementedError(
@@ -321,34 +341,30 @@ class IsaacGripper(Gripper, EasyResource):
             )
         return self._kinematics
 
-    async def get_current_inputs(self, **kwargs) -> list[float]:
+    async def _closure(self) -> float:
+        """How closed the jaw is: 0 open to 1 closed."""
         handle = self._h()
         if self._asset == "lite6_gripper":
             _, state = await asyncio.to_thread(handle.capture_state)
-            return [state]
+            return state
         open_position, closed_position = await asyncio.to_thread(handle.jaw_limits)
         jaw_position = await asyncio.to_thread(handle.get_jaw)
         span = closed_position - open_position
         normalized = (jaw_position - open_position) / span if span else 0.0
-        return [min(max(normalized, 0.0), 1.0)]
+        return min(max(normalized, 0.0), 1.0)
 
-    async def go_to_inputs(self, values: list[float], **kwargs) -> None:
-        if len(values) != 1:
-            raise ViamGRPCError(
-                f"gripper {self.name}: expected one input, got {len(values)}",
-                Status.INVALID_ARGUMENT,
-            )
-        value = float(values[0])
+    async def _go_to_closure(self, value: float, what: str = "input") -> None:
+        """Drives the jaw to a closure, 0 open to 1 closed, and waits for it."""
         if not math.isfinite(value) or not 0.0 <= value <= 1.0:
             raise ViamGRPCError(
-                f"gripper {self.name}: input must be in [0, 1], got {value}",
+                f"gripper {self.name}: {what} must be in [0, 1], got {value}",
                 Status.INVALID_ARGUMENT,
             )
         handle = self._h()
         if self._asset == "lite6_gripper":
             if value not in (0.0, 1.0):
                 raise ViamGRPCError(
-                    f"gripper {self.name}: Lite6 input must be binary, got {value}",
+                    f"gripper {self.name}: Lite6 {what} must be binary, got {value}",
                     Status.INVALID_ARGUMENT,
                 )
             await asyncio.to_thread(handle.open if value == 0.0 else handle.close)
@@ -360,6 +376,43 @@ class IsaacGripper(Gripper, EasyResource):
         )
         self._active_grip = value == 1.0
         await self._wait_stopped()
+
+    async def get_current_inputs(self, **kwargs) -> list[float]:
+        """A hand with a kinematic model: its drive joint's position as the
+        model takes it (radians, or mm for a sliding jaw), held to the joint's
+        limits. Any other gripper: its closure, 0 open to 1 closed."""
+        if self._model is None:
+            return [await self._closure()]
+        (drive,) = driven_joints(self._model)
+        lower, upper = input_limits(drive)
+        position = await asyncio.to_thread(self._h().get_jaw) * self._input_scale
+        return [min(max(position, lower), upper)]
+
+    async def go_to_inputs(self, values: list[float], **kwargs) -> None:
+        if len(values) != 1:
+            raise ViamGRPCError(
+                f"gripper {self.name}: expected one input, got {len(values)}",
+                Status.INVALID_ARGUMENT,
+            )
+        value = float(values[0])
+        if self._model is None:
+            return await self._go_to_closure(value)
+        (drive,) = driven_joints(self._model)
+        lower, upper = input_limits(drive)
+        tolerance = 1e-6 * max(1.0, upper - lower)
+        if not math.isfinite(value) or not lower - tolerance <= value <= upper + tolerance:
+            raise ViamGRPCError(
+                f"gripper {self.name}: input must be {drive.id}'s position in "
+                f"[{lower:.6g}, {upper:.6g}], got {value}",
+                Status.INVALID_ARGUMENT,
+            )
+        open_position, closed_position = await asyncio.to_thread(self._h().jaw_limits)
+        span = (closed_position - open_position) * self._input_scale
+        # the model's limits can reach past the jaw's open and closed positions
+        closure = min(max((value - open_position * self._input_scale) / span, 0.0), 1.0)
+        if abs(closure - round(closure)) < 1e-6:
+            closure = float(round(closure))  # an end, whatever the rounding
+        await self._go_to_closure(closure)
 
     def _percent_open_supported(self) -> bool:
         return self.policy_metadata()["gripper_mode"] == "position"
@@ -375,8 +428,8 @@ class IsaacGripper(Gripper, EasyResource):
             )
         if self._move is not None:
             self._move.cancel()  # a new target replaces the one in flight
-        # inputs run 0 = open to 1 = closed; percent_open is the reverse
-        self._move = move = asyncio.ensure_future(self.go_to_inputs([1.0 - value]))
+        # closure runs 0 = open to 1 = closed; percent_open is the reverse
+        self._move = move = asyncio.ensure_future(self._go_to_closure(1.0 - value))
         try:
             await move
         except asyncio.CancelledError:
@@ -390,13 +443,16 @@ class IsaacGripper(Gripper, EasyResource):
     async def get_percent_open(self, **kwargs) -> float:
         if not self._percent_open_supported():
             return await super().get_percent_open(**kwargs)
-        (closure,) = await self.get_current_inputs()
-        return 1.0 - closure
+        return 1.0 - await self._closure()
 
     async def get_properties(self, **kwargs) -> Gripper.Properties:
         return Gripper.Properties(percent_open_supported=self._percent_open_supported())
 
     async def get_geometries(self, **kwargs) -> list[Geometry]:
+        if self._model is not None:
+            # viam-server then poses the model's collision meshes at the current
+            # inputs, labelled <name>:<link> as a viewer matches 3D models to them
+            raise MethodNotImplementedError("get_geometries")
         if self._stage_frame is not None:
             pieces = await asyncio.to_thread(
                 self._h().collision_pieces, *self._stage_frame

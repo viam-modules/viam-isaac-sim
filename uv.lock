@@ -1,14 +1,14 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'darwin'",
     "python_full_version >= '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'",
-    "python_full_version >= '3.12' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))",
+    "(python_full_version >= '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux') or (python_full_version >= '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')",
     "python_full_version >= '3.12' and sys_platform == 'win32'",
     "python_full_version < '3.12' and sys_platform == 'darwin'",
     "python_full_version < '3.12' and platform_machine == 'aarch64' and sys_platform == 'linux'",
-    "python_full_version < '3.12' and ((platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32'))",
+    "(python_full_version < '3.12' and platform_machine != 'aarch64' and sys_platform == 'linux') or (python_full_version < '3.12' and sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')",
     "python_full_version < '3.12' and sys_platform == 'win32'",
 ]
 
@@ -1574,7 +1574,7 @@ name = "nvidia-cudnn-cu12"
 version = "9.5.1.17"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas-cu12" },
+    { name = "nvidia-cublas-cu12", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/78/4535c9c7f859a64781e43c969a3a7e84c54634e319a996d43ef32ce46f83/nvidia_cudnn_cu12-9.5.1.17-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:30ac3869f6db17d170e0e556dd6cc5eee02647abc31ca856634d5a40f82c15b2", size = 570988386, upload-time = "2024-10-25T19:54:26.39Z" },
@@ -1585,7 +1585,7 @@ name = "nvidia-cufft-cu12"
 version = "11.3.0.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink-cu12" },
+    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/8f/16/73727675941ab8e6ffd86ca3a4b7b47065edcca7a997920b831f8147c99d/nvidia_cufft_cu12-11.3.0.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:ccba62eb9cef5559abd5e0d54ceed2d9934030f51163df018532142a8ec533e5", size = 200221632, upload-time = "2024-11-20T17:41:32.357Z" },
@@ -1614,9 +1614,9 @@ name = "nvidia-cusolver-cu12"
 version = "11.7.1.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas-cu12" },
-    { name = "nvidia-cusparse-cu12" },
-    { name = "nvidia-nvjitlink-cu12" },
+    { name = "nvidia-cublas-cu12", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "nvidia-cusparse-cu12", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
+    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f0/6e/c2cf12c9ff8b872e92b4a5740701e51ff17689c4d726fca91875b07f655d/nvidia_cusolver_cu12-11.7.1.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:e9e49843a7707e42022babb9bcfa33c29857a93b88020c4e4434656a655b698c", size = 158229790, upload-time = "2024-11-20T17:43:43.211Z" },
@@ -1628,7 +1628,7 @@ name = "nvidia-cusparse-cu12"
 version = "12.5.4.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-nvjitlink-cu12" },
+    { name = "nvidia-nvjitlink-cu12", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/06/1e/b8b7c2f4099a37b96af5c9bb158632ea9e5d9d27d7391d7eb8fc45236674/nvidia_cusparse_cu12-12.5.4.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:7556d9eca156e18184b94947ade0fba5bb47d69cec46bf8660fd2c71a4b48b73", size = 216561367, upload-time = "2024-11-20T17:44:54.824Z" },
@@ -2761,7 +2761,7 @@ version = "0.34.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "attrs" },
-    { name = "cffi", marker = "implementation_name != 'pypy' and os_name == 'nt'" },
+    { name = "cffi", marker = "(implementation_name != 'pypy' and os_name == 'nt' and platform_machine != 'aarch64' and sys_platform == 'linux') or (implementation_name != 'pypy' and os_name == 'nt' and sys_platform != 'darwin' and sys_platform != 'linux')" },
     { name = "idna" },
     { name = "outcome" },
     { name = "sniffio" },
@@ -2791,7 +2791,7 @@ name = "triton"
 version = "3.3.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "setuptools" },
+    { name = "setuptools", marker = "(platform_machine != 'aarch64' and sys_platform == 'linux') or (sys_platform != 'darwin' and sys_platform != 'linux' and sys_platform != 'win32')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3c/c5/4874a81131cc9e934d88377fbc9d24319ae1fb540f3333b4e9c696ebc607/triton-3.3.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:3161a2bf073d6b22c4e2f33f951f3e5e3001462b2570e6df9cd57565bdec2984", size = 156528461, upload-time = "2025-04-09T20:27:32.599Z" },
@@ -2910,7 +2910,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=17.0.0,<26" },
     { name = "toppra", specifier = ">=0.6.10" },
     { name = "tqdm", specifier = ">=4.70.1" },
-    { name = "viam-sdk", specifier = ">=0.86.0" },
+    { name = "viam-sdk", specifier = ">=0.86.1" },
 ]
 provides-extras = ["full"]
 
@@ -2924,7 +2924,7 @@ test = [
 
 [[package]]
 name = "viam-sdk"
-version = "0.86.0"
+version = "0.86.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "googleapis-common-protos" },
@@ -2934,17 +2934,17 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/f2/75025cf9ab615823e13e80a1040cbd51ebdc8e9af9eeb02221e1ef3a47e0/viam_sdk-0.86.0-py3-none-linux_armv6l.whl", hash = "sha256:9aae2dbcfeafd229c9704a80512e357f1c4d57fdef05050f08b5838474e3360c", size = 7749804, upload-time = "2026-12-07T18:59:55.975Z" },
-    { url = "https://files.pythonhosted.org/packages/94/20/d87278edbf457a53290d82fd53e99d42a0d9fb4b5cf7666de56a0251a16e/viam_sdk-0.86.0-py3-none-linux_armv7l.whl", hash = "sha256:f849bbff612257f0d1993d7f62b559d6cbaa7de6b8f94197f3c92da79faf61a8", size = 7750079, upload-time = "2026-12-07T18:59:57.644Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/a0/829ae40205bed95af7a18e76b69015994fb92a6cdd277c9b96f50ee94bb2/viam_sdk-0.86.0-py3-none-macosx_10_16_x86_64.whl", hash = "sha256:71a71acb4ffede1adf3988508a4c2a7bf316b2bf209479d49642d6b12e86fdc0", size = 7088957, upload-time = "2026-12-07T18:59:59.433Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/1d/ecaf3a94f9f5241a6e5be57d93b6054449e963517f75f7d78b1fcd9104aa/viam_sdk-0.86.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:c57de3781b1c2d018bb3b8c122d720ad88531c9d98f3bc2241adfaafaf4c0af8", size = 6930194, upload-time = "2026-12-07T19:00:00.862Z" },
-    { url = "https://files.pythonhosted.org/packages/57/fa/46faecd6f9b909573c14ca054d0e031b5f688bbcce752a09562f1dc8bb51/viam_sdk-0.86.0-py3-none-manylinux2014_aarch64.whl", hash = "sha256:1e101b12eede3e12259eb7e777748c95f7ab4d46450bf16f906374607bf91358", size = 7917217, upload-time = "2026-12-07T19:00:02.432Z" },
-    { url = "https://files.pythonhosted.org/packages/03/25/fb9cd1d4500f6f85e2ed42f2060c584bd6f9e0d76dc73aedef6969a9c80a/viam_sdk-0.86.0-py3-none-manylinux2014_x86_64.whl", hash = "sha256:0fda45c9eec80522d870d109b90cfec3a63bddd0015069936c3d771fc39ddc0d", size = 7712915, upload-time = "2026-12-07T19:00:03.931Z" },
-    { url = "https://files.pythonhosted.org/packages/63/f0/45c30c86a60334eb7277c167a3fda962860a706b32081e7eff1ce37a355a/viam_sdk-0.86.0-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:50e7f2442ade3282a32da0171af5354fcf5ce87f6c9e8279c56be67122bc394f", size = 7910917, upload-time = "2026-12-07T19:00:05.668Z" },
-    { url = "https://files.pythonhosted.org/packages/5c/3e/0d01e687262e2d092519ee2195aea35234e973a358f23deb730be6e2dd7b/viam_sdk-0.86.0-py3-none-musllinux_1_2_armv7l.whl", hash = "sha256:2e66f2cfee75248f348ca1b299c8915787d4ba014538caae914e1fb67640dfc6", size = 7614121, upload-time = "2026-12-07T19:00:07.122Z" },
-    { url = "https://files.pythonhosted.org/packages/8c/67/d34a1cab5c86ed04a03efab25c21c32c20ae9a5c9fee156f39e9c9066615/viam_sdk-0.86.0-py3-none-musllinux_1_2_i686.whl", hash = "sha256:0f8118383f9f412ac25b6d3f58b00fd12db70fde565e778de972b7fd2786a319", size = 7928391, upload-time = "2026-12-07T19:00:08.989Z" },
-    { url = "https://files.pythonhosted.org/packages/20/b9/64f09ef28f879ba7b8682ea4bc999b03236b1ba83c1ab3301aa84185f059/viam_sdk-0.86.0-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:e975211b3c022948f6564af05121f46578538c4279484c36dc02deac944d71eb", size = 7924496, upload-time = "2026-12-07T19:00:10.487Z" },
-    { url = "https://files.pythonhosted.org/packages/c5/03/05eec5a55b36aaedae732a8e7589f38578d01b6151611aced4d699cc67d5/viam_sdk-0.86.0-py3-none-win_amd64.whl", hash = "sha256:fbd4aed63c373a3f2fe7001c1fd68dd546764dc8edbdb9a4ea749e8b5698650f", size = 6762714, upload-time = "2026-12-07T19:00:12.262Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/f5/ce2e49b13a5f1e862742c841fc5653c3df22efe7d687e87f62d7c277fc2c/viam_sdk-0.86.1-py3-none-linux_armv6l.whl", hash = "sha256:bfbc3eec8f763448fc619686c40b1b746b5ede817676c34ebb6ba5a79bacfb1f", size = 7781685, upload-time = "2026-12-11T17:39:49.495Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/e9/c1758ebb50659edf702561faf8f0e08216841506d766112412f166557838/viam_sdk-0.86.1-py3-none-linux_armv7l.whl", hash = "sha256:6d3a9d6b79204f30b079db5e3aa08162507b907693bbb2bb35ff273d27ca2223", size = 7781962, upload-time = "2026-12-11T17:39:51.035Z" },
+    { url = "https://files.pythonhosted.org/packages/52/7c/8a01fdcd0ba07ca3f64fbaf736ce53ba9b69edc4002776c1bc7dbffd70ff/viam_sdk-0.86.1-py3-none-macosx_10_16_x86_64.whl", hash = "sha256:1db3cd86d7987e15c0c76f2defe3efad4b2ef8203e8bc10abc6169f8b4d57e4a", size = 7120838, upload-time = "2026-12-11T17:39:52.434Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/29/6da17b0b1eff9d05883d1acd43d68a18e38a19e74ed1032bfb970af2d560/viam_sdk-0.86.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:569edebd04e41fa9f675ad60a04b824ed9731b5f88d87774d1991ebb50b3b38a", size = 6962075, upload-time = "2026-12-11T17:39:53.892Z" },
+    { url = "https://files.pythonhosted.org/packages/59/9d/b5f390a7d1121f3ab894e07a65b9ebe15d0d716c951ba4f0cdb9c9922887/viam_sdk-0.86.1-py3-none-manylinux2014_aarch64.whl", hash = "sha256:2712424bf9ce7e54fc26e837f5a4f4a174b00ee6b13adba31fcd54a2c29b4814", size = 7949099, upload-time = "2026-12-11T17:39:55.444Z" },
+    { url = "https://files.pythonhosted.org/packages/17/5a/f08e642dd1e95ba5ac13dc2ce7e0d32a6b7f81dadb89c101c08686b20c9a/viam_sdk-0.86.1-py3-none-manylinux2014_x86_64.whl", hash = "sha256:b5fab53126f185922c02fa0f8f99e133d3355556fb995d8c3ed736d6dc9c34ee", size = 7744796, upload-time = "2026-12-11T17:39:56.893Z" },
+    { url = "https://files.pythonhosted.org/packages/1a/38/93dcc3ba97b820564f141f3a12f861d2925b07298485aa926ac8ca48ae00/viam_sdk-0.86.1-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:f062925f7bd85eb43f8beae383e34dd720fb3802538978a82bafc7219c380ffc", size = 7942798, upload-time = "2026-12-11T17:39:58.554Z" },
+    { url = "https://files.pythonhosted.org/packages/da/a2/e162b740aeb9b5945b07ea0b84926482bdb1f5bcc203772101b855b48bf5/viam_sdk-0.86.1-py3-none-musllinux_1_2_armv7l.whl", hash = "sha256:b98a85ca5e59fbc6e2d2f4f4c7bad2c4e2ce92673b03a59fbc2da7a57849763b", size = 7646002, upload-time = "2026-12-11T17:40:00.048Z" },
+    { url = "https://files.pythonhosted.org/packages/04/b9/ab5f782fc416c2b34962af54139c1a5270203df5f0293ad6af06f38effa1/viam_sdk-0.86.1-py3-none-musllinux_1_2_i686.whl", hash = "sha256:8b3a8f4d5ba207d32779aa7adc387c675f1374fbb14933607b76b46410c664a8", size = 7960272, upload-time = "2026-12-11T17:40:02.106Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/b4/207ca80fc0e22ee3d8a11bfb13a5707bd6abcb7fbd115856316b57988e01/viam_sdk-0.86.1-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:973042a7bc759511394bbac83d72608c1e931c478711528b8187493798345d5c", size = 7956377, upload-time = "2026-12-11T17:40:03.83Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/f6/197e459cda30e88cdad66e6d557f69d3b17f01b54adf51d63d9dc7549791/viam_sdk-0.86.1-py3-none-win_amd64.whl", hash = "sha256:6681f807da15d25fe0cfa9a517468a8bd2551a219836e9054c81686b4e33504c", size = 6794595, upload-time = "2026-12-11T17:40:05.631Z" },
 ]
 
 [[package]]
