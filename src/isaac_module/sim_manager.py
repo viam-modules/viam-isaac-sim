@@ -1858,7 +1858,7 @@ class SimManager:
             name = _prim_name(str(raw_prop["name"]))
             if name in specs:
                 raise ValueError(f"duplicate prop name {name!r}")
-            prop = dict(raw_prop)
+            prop = normalised_prop(raw_prop)
             prop["name"] = name
             check_prop_spec(prop, name)
             if prop.get("visual_material") is not None:
@@ -6981,6 +6981,13 @@ def fan_triangles(
 
 
 CCD_MODES = ("speculative", "swept")
+
+
+def normalised_prop(raw: dict[str, Any]) -> dict[str, Any]:
+    """The prop as every reader sees it: a key whose value is null is absent
+    (so it means its default), whatever the key. Done once, where props are
+    parsed, so no reader needs its own null handling."""
+    return {key: value for key, value in raw.items() if value is not None}
 
 
 def _prop_number(prop: dict[str, Any], key: str, name: str) -> float | None:

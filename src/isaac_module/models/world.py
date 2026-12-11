@@ -162,6 +162,7 @@ from ..sim_manager import (
     RENDER_QUALITY_PRESETS,
     SimConfig,
     SimManager,
+    normalised_prop,
     validate_kit_settings,
     validate_rendering_dt,
 )
@@ -182,7 +183,7 @@ def _props_with_nulls(config: ComponentConfig, attrs: dict[str, Any]) -> list[di
     field = config.attributes.fields.get("props")
     if field is None or field.WhichOneof("kind") != "list_value":
         return [dict(p) for p in attrs.get("props", [])]
-    return [dict(p) for p in json_format.MessageToDict(field)]
+    return [normalised_prop(p) for p in json_format.MessageToDict(field)]
 
 
 @dataclass(frozen=True)

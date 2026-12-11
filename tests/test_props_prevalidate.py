@@ -11,6 +11,7 @@ import pytest
 from isaac_module.sim_manager import (
     SimConfig,
     SimManager,
+    normalised_prop,
     _visual_material_properties,
     check_prop_spec,
 )
@@ -562,5 +563,80 @@ def test_a_json_null_in_a_prop_reaches_the_module_as_none(monkeypatch):
     world._sync_world_state = lambda *args: None
     world.reconfigure(config, {})
     (prop,) = seen[0].props
-    assert prop == {"name": "n", "size": None, "mass": 0.03, "color": [1.0, 0.0, 0.0], "ccd": None}
+    # nulls survive the decode only to be dropped as absent
+    assert prop == {"name": "n", "mass": 0.03, "color": [1.0, 0.0, 0.0]}
     check_prop_spec(prop, "n")
+
+
+# --- a null key is an absent key ---
+
+NULLABLE_KEYS = [
+    "size", "mass", "static_friction", "dynamic_friction", "orientation_wxyz",
+    "scale", "color", "ccd", "visual_material", "position", "collider",
+    "world_state", "fixed", "type",
+]  # fmt: skip
+
+
+def _has_none(spec):
+    return any(v is None for v in spec.values())
+
+
+def test_normalised_prop_drops_every_null_key_and_keeps_the_rest():
+    prop = {"name": "n", "size": None, "mass": 0.5, "scale": [1, None, 1], "fixed": False}
+    assert normalised_prop(prop) == {"name": "n", "mass": 0.5, "scale": [1, None, 1], "fixed": False}
+    assert prop["size"] is None  # the caller's dict is untouched
+
+
+@pytest.mark.parametrize("key", NULLABLE_KEYS)
+def test_a_null_key_means_absent_at_boot(sim, key):
+    sim.ensure_booted(SimConfig(mock=True, props=[{"name": "n", key: None}, {"name": "other"}]))
+    assert not _has_none(sim._prop_specs["n"])
+    assert not _has_none(sim._prop_specs["other"])
+    assert sim._prop_specs["n"] == sim._prop_specs["other"] | {"name": "n"}
+
+
+def test_a_size_null_cube_is_in_the_world_state_store(sim):
+    sim.ensure_booted(SimConfig(mock=True, props=[{"name": "n", "size": None}]))
+    (obstacle,) = [o for o in sim.world_state_obstacles() if o.name == "n"]
+    assert obstacle.collider.dims_m == (0.05, 0.05, 0.05)
+
+
+def test_a_size_null_cube_added_by_a_live_save_is_in_the_world_state_store(sim):
+    base = [TRAY, PEG]
+    sim.update_props(base + [{"name": "n", "size": None, "scale": None, "mass": None}])
+    assert not _has_none(sim._prop_specs["n"])
+    assert "n" in [o.name for o in sim.world_state_obstacles()]
+
+
+def test_a_mass_null_cube_spawns_in_the_mock(sim):
+    sim.update_props([TRAY, PEG, {"name": "n", "mass": None, "static_friction": None}])
+    assert sim._bodies["n"]._mass == 1.0
+
+
+def test_an_unchanged_save_with_a_null_key_is_not_a_change(sim, monkeypatch):
+    props = [TRAY, PEG, {"name": "n", "size": None, "mass": None}]
+    sim.ensure_booted(SimConfig(mock=True, props=props))
+    calls = _spies(sim, monkeypatch)
+    sim.update_props(props)
+    sim.update_props([dict(p) for p in props])
+    assert calls == {"remove": [], "spawn": [], "body": [], "reset": []}
+
+
+def test_a_null_key_added_to_a_prop_is_not_a_change(sim, monkeypatch):
+    sim.update_props([TRAY, PEG, {"name": "n"}])
+    calls = _spies(sim, monkeypatch)
+    sim.update_props([TRAY, PEG, {"name": "n", "size": None, "ccd": None}])
+    assert calls == {"remove": [], "spawn": [], "body": [], "reset": []}
+
+
+def test_no_stored_prop_holds_a_null_after_boot_or_an_update(sim):
+    nulls = {"size": None, "mass": None, "color": None, "world_state": None, "type": None}
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, {"name": "a", **nulls}]))
+    assert not any(_has_none(s) for s in sim._prop_specs.values())
+    sim.update_props([TRAY, {"name": "a", **nulls}, {"name": "b", **nulls}])
+    assert not any(_has_none(s) for s in sim._prop_specs.values())
+
+
+def test_a_null_in_a_vector_is_still_refused(sim):
+    with pytest.raises((ValueError, TypeError)):
+        sim.update_props([TRAY, {"name": "n", "position": [None, 0, 0]}])
