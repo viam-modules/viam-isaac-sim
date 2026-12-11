@@ -1909,20 +1909,23 @@ class SimManager:
             )
 
         def apply() -> None:
-            # a spawn that fails part way is rolled back below; the props it
-            # had already removed stay gone, so the next update re-applies
-            for name in removed | changed:
-                self._remove_prop(name)
-                self._prop_specs.pop(name, None)
-                self._mock_prop_poses.pop(name, None)
-            for name in added | changed:
-                self._prop_specs[name], self._mock_prop_poses[name] = specs[name], poses[name]
+            # anything that fails part way (a removal, a spawn, the reset) is
+            # rolled back below; the props it had already removed stay gone,
+            # so the next update re-applies
             try:
+                for name in removed | changed:
+                    self._remove_prop(name)
+                    self._prop_specs.pop(name, None)
+                    self._mock_prop_poses.pop(name, None)
+                for name in added | changed:
+                    self._prop_specs[name], self._mock_prop_poses[name] = specs[name], poses[name]
                 for name in sorted(added | changed):
                     if self.mock:
                         self._mock_body_for_prop(specs[name])
                     else:
                         self._spawn_prop(specs[name])
+                if not self.mock:
+                    self._reset_world()
             except BaseException:
                 self._props_dirty = True
                 # cfg keeps the old props, so leave no spec behind for a name
@@ -1936,12 +1939,14 @@ class SimManager:
                     self._prop_specs.pop(name, None)
                     self._mock_prop_poses.pop(name, None)
                 raise
-            if not self.mock:
-                self._reset_world()
 
         start = time.perf_counter()
         self.run(apply, timeout=120.0)
         self._props_dirty = False
+        # cfg follows the stage: a later step of the save that raises must not
+        # leave it on the old list, or a retry sees these props as "already in use"
+        if self.cfg is not None:
+            self.cfg = dataclasses.replace(self.cfg, props=list(raw_props))
         LOGGER.info(
             "props updated in %.1fs: added %s, removed %s, respawned %s",
             time.perf_counter() - start,
@@ -4136,6 +4141,9 @@ class SimManager:
             "path_tolerance_delta_deg",
             "path_max_step_deg",
             "robot_control_freq_hz",
+            # manifest labels, read only by the arm and gripper models
+            "arm_model",
+            "gripper_model",
         }
     )
 

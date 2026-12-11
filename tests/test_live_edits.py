@@ -159,6 +159,35 @@ def test_arm_speed_limit_removed_live(sim):
     assert _handle_limit(arm) is None
 
 
+def test_arm_model_label_edit_applies_live(sim):
+    arm = _make(IsaacArm, "arm", {**ARM, "arm_model": "a"})
+    handle = arm._handle
+    arm.reconfigure(_cfg("arm", {**ARM, "arm_model": "b"}), {})
+    assert arm._handle is handle
+    assert arm._attrs["arm_model"] == "b"
+
+
+def test_arm_gain_null_is_accepted(sim, caplog):
+    arm = _make(IsaacArm, "arm", ARM)
+    arm.reconfigure(_cfg("arm", {**ARM, "drive_stiffness": 500}), {})
+    # a JSON null is unset (README), not the 0 that struct_to_dict turns it into
+    arm.reconfigure(_cfg("arm", {**ARM, "drive_stiffness": None}), {})
+    assert arm._attrs["drive_stiffness"] is None
+    assert "drive_stiffness changed to null" in caplog.text
+
+
+def test_a_rejected_save_leaves_the_path_step_alone(sim):
+    arm = _make(IsaacArm, "arm", ARM)
+    step = arm._max_step_rad
+    with pytest.raises(ValueError, match="drive_stiffness"):
+        arm.reconfigure(
+            _cfg("arm", {**ARM, "max_joint_deg_s": 1, "drive_stiffness": -1}), {}
+        )
+    assert arm._max_step_rad == step
+    arm.reconfigure(_cfg("arm", {**ARM, "max_joint_deg_s": 1}), {})
+    assert arm._max_step_rad < step
+
+
 # --- gripper ---
 
 
@@ -168,6 +197,15 @@ def test_gripper_grab_timeout_applies_live(sim):
     handle = gripper._handle
     gripper.reconfigure(_cfg("g", {"arm": "arm", "grab_timeout_sec": 9.0}), {})
     assert gripper._timeout == 9.0
+    assert gripper._handle is handle
+
+
+def test_gripper_model_label_edit_applies_live(sim):
+    _make(IsaacArm, "arm", ARM)
+    config = {"asset": "robotiq_2f_85", "arm": "arm", "gripper_model": "a"}
+    gripper = _make(IsaacGripper, "g", config)
+    handle = gripper._handle
+    gripper.reconfigure(_cfg("g", {**config, "gripper_model": "b"}), {})
     assert gripper._handle is handle
 
 
@@ -351,6 +389,57 @@ def test_reverting_after_a_failed_update_restores_a_removed_prop(sim, monkeypatc
     monkeypatch.setattr(sim, "_mock_body_for_prop", real)
     sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG]))
     assert "peg" in sim._bodies and "peg" in sim._prop_specs
+
+
+def test_a_failed_removal_leaves_the_update_retryable(sim, monkeypatch):
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))
+    real = sim._remove_prop
+    calls = []
+
+    def boom(name):
+        calls.append(name)
+        if len(calls) == 2:
+            raise RuntimeError("stage busy")
+        return real(name)
+
+    monkeypatch.setattr(sim, "_remove_prop", boom)
+    with pytest.raises(RuntimeError, match="stage busy"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY]))
+    assert sim._props_dirty
+    monkeypatch.setattr(sim, "_remove_prop", real)
+    sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT]))  # revert
+    assert {"peg", "nut"} <= set(sim._bodies)
+
+
+def test_a_failed_world_reset_after_the_spawns_can_be_retried(sim, monkeypatch):
+    real = sim._mock_body_for_prop
+
+    def body(spec):
+        result = real(spec)
+        sim.mock = False  # the isaac path resets the world after the spawns
+        return result
+
+    def reset():
+        sim.mock = True
+        raise RuntimeError("physics init failed")
+
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_reset_world", reset)
+    config = SimConfig(mock=True, props=[TRAY, PEG, NUT])
+    with pytest.raises(RuntimeError, match="physics init"):
+        sim.ensure_booted(config)
+    assert "nut" not in sim._prop_specs and sim._props_dirty
+    monkeypatch.setattr(sim, "_mock_body_for_prop", real)
+    sim.ensure_booted(config)
+    assert "nut" in sim._bodies
+
+
+def test_props_applied_before_a_later_step_fails_can_be_retried(sim):
+    new = SimConfig(mock=True, props=[TRAY, PEG, NUT])
+    # what _reconfigure_world does before _apply_world_settings raises
+    sim.update_props(new.props)
+    sim.ensure_booted(new)
+    assert "nut" in sim._prop_specs
 
 
 # --- obstacles ---
