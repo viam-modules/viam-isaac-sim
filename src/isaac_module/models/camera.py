@@ -46,6 +46,7 @@ without a config write; the next reconfigure applies the config's view again.
 
 import asyncio
 import threading
+import time
 from io import BytesIO
 from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -53,6 +54,7 @@ from typing_extensions import Self
 from viam.components.camera import Camera
 from viam.media.video import CameraMimeType, NamedImage, ViamImage
 from viam.proto.app.robot import ComponentConfig
+from google.protobuf.timestamp_pb2 import Timestamp
 from viam.proto.common import ResponseMetadata, ResourceName
 from viam.proto.component.camera import GetPropertiesResponse, IntrinsicParameters
 from viam.resource.base import ResourceBase
@@ -359,7 +361,9 @@ class IsaacCamera(Camera, EasyResource):
             lambda: self._encode_rgb(self._h().get_rgb(), mime_type)
         )
 
-    def _named_images(self, names: Optional[Sequence[str]] = None) -> List[NamedImage]:
+    def _named_images(
+        self, names: Optional[Sequence[str]] = None
+    ) -> Tuple[List[NamedImage], float]:
         # depth on: "color"/"depth" (RealSense convention, what
         # detections-to-segments expects); off: the component name.
         color_name = "color" if self._depth else self.name
@@ -368,6 +372,7 @@ class IsaacCamera(Camera, EasyResource):
         want_depth = self._depth and "depth" in want
         h = self._h()
         rgb, depth = h.get_rgbd() if want_depth else (h.get_rgb(), None)
+        read_at = time.time()
         out = []
         if want_color:
             color = self._encode_rgb(rgb)
@@ -381,13 +386,15 @@ class IsaacCamera(Camera, EasyResource):
                     CameraMimeType.VIAM_RAW_DEPTH,
                 ),
             )
-        return out
+        return out, read_at
 
     async def get_images(
         self, *, filter_source_names: Optional[Sequence[str]] = None, **kwargs
     ) -> Tuple[List[NamedImage], ResponseMetadata]:
-        images = await asyncio.to_thread(self._named_images, filter_source_names)
-        return images, ResponseMetadata()
+        images, read_at = await asyncio.to_thread(self._named_images, filter_source_names)
+        captured_at = Timestamp()
+        captured_at.FromNanoseconds(int(read_at * 1e9))
+        return images, ResponseMetadata(captured_at=captured_at)
 
     def _point_cloud(self) -> bytes:
         handle = self._h()

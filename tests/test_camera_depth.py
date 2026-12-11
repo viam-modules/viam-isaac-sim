@@ -1,4 +1,5 @@
 import asyncio
+import time
 import struct
 import threading
 
@@ -216,3 +217,13 @@ def test_depth_first_orders_depth_before_color(manager):
         IsaacCamera.validate_config(
             _config("c", {"world": "sim-world", "depth_first": True})
         )
+
+
+def test_get_images_stamps_the_capture_time(manager):
+    """Consumers reject a frame older than a limit, so a capture carries the
+    time the module read it, not the Unix epoch."""
+    cam = _depth_cam(manager)
+    before = time.time()
+    _, meta = asyncio.run(cam.get_images())
+    after = time.time()
+    assert before - 0.001 <= meta.captured_at.ToSeconds() + meta.captured_at.nanos / 1e9 <= after + 0.001
