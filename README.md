@@ -346,6 +346,84 @@ A prop held by a gripper is still published, touching the gripper. If something
 that plans around the store's contents can't plan with a held object, set
 `"world_state": false` on that prop.
 
+#### The store is for the 3D scene, not the planner
+
+The world state store feeds the 3D scene viewer. It does **not** feed the
+motion planner: `motion.move` never reads the store (the planner's own source
+notes, in `motionplan/armplanning/api.go`, that using the store is future
+work). The planner avoids only what the frame system holds (arms, and
+`obstacle` components) and the `world_state` argument of that one call. A
+prop that moves, or that you only configured as a prop, is invisible to the
+planner unless you pass it there.
+
+The builtin store model is not in older viam-server releases (it is absent
+from RDK v1.15.0 and present in v1.19.0; the exact first release was not
+checked), so use a recent viam-server.
+
+To plan around props, read their poses with `get_prop_pose` and build a
+`WorldState` for each move. Leave out the prop the gripper holds (it moves
+with the gripper, so in the world it would pin the plan to its start pose) and
+the prop you are about to pick (it would block the approach). The store's own
+geometries are not a substitute: a `usd` prop's mesh is published as binary
+PLY, which RDK's reader rejects, so only primitive geometries (box, sphere,
+capsule) can be passed to the planner as they are. Poses are meters and a
+`wxyz` quaternion; the planner wants millimeters and an orientation vector.
+The helper below needs only `isaac_module/spatial.py`, which has no
+dependencies outside the standard library; copy it next to your script.
+
+<!-- planner-example -->
+```python
+from viam.proto.common import (
+    Geometry,
+    GeometriesInFrame,
+    Pose,
+    RectangularPrism,
+    Vector3,
+    WorldState,
+)
+
+from isaac_module.spatial import quat_to_ov
+
+
+async def world_state_from_props(world, sizes_mm, exclude=()):
+    """A WorldState with one box per prop, at the prop's pose right now.
+
+    world: the isaac-sim world component. sizes_mm: {prop name: (x, y, z) in
+    mm}, taken from your own config. exclude: props to leave out, such as the
+    one held and the one about to be picked."""
+    geometries = []
+    for name, (dx, dy, dz) in sizes_mm.items():
+        if name in exclude:
+            continue
+        reply = await world.do_command({"command": "get_prop_pose", "prop": name})
+        x, y, z = (1000.0 * v for v in reply["pose"]["position"])
+        ox, oy, oz, theta = quat_to_ov(tuple(reply["pose"]["orientation_wxyz"]))
+        geometries.append(
+            Geometry(
+                label=name,  # labels must be unique within a WorldState
+                center=Pose(
+                    x=x, y=y, z=z, o_x=ox, o_y=oy, o_z=oz, theta=theta * 180 / 3.141592653589793
+                ),
+                box=RectangularPrism(dims_mm=Vector3(x=dx, y=dy, z=dz)),
+            )
+        )
+    return WorldState(obstacles=[GeometriesInFrame(reference_frame="world", geometries=geometries)])
+
+
+# world_state = await world_state_from_props(
+#     world, {"pick_block": (100, 50, 25), "pad": (80, 80, 10)}, exclude={"pick_block"}
+# )
+# await motion.move(component_name=arm_name, destination=goal, world_state=world_state)
+```
+
+A pose is read once, when you build the `WorldState`, so build a new one for
+each move. If you merge in your own obstacles, keep every label unique. To
+keep a prop as an obstacle for the rest of the arm but let the gripper touch
+it, pass a collision specification that allows the pair (gripper frame, prop
+label) instead of excluding it. A prop resting against an arm link when a move
+starts has that pair left unchecked for the whole move; RDK ignores pairs
+already in collision at the start.
+
 
 ### obstacle attributes
 
