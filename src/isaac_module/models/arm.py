@@ -388,9 +388,14 @@ class IsaacArm(Arm, EasyResource):
             str(attrs.get("asset", "")), {}
         ).get("joint_names")
         for key in ("drive_stiffness", "drive_damping"):
+            field = config.attributes.fields.get(key)
+            if field is not None and field.WhichOneof("kind") == "null_value":
+                value = None  # struct_to_dict turns a JSON null into 0; null means unset
+            else:
+                value = attrs.get(key)
             try:
                 parse_drive_gain(
-                    attrs.get(key), key, len(names) if names else None,
+                    value, key, len(names) if names else None,
                     allow_zero=key == "drive_damping",
                 )
             except ValueError as exc:

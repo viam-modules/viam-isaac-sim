@@ -9,6 +9,7 @@ import pytest
 from viam.proto.app.robot import ComponentConfig
 from viam.utils import dict_to_struct
 
+from isaac_module.models import arm as arm_module
 from isaac_module.models.arm import IsaacArm
 from isaac_module.models.base import IsaacBase
 from isaac_module.models.camera import IsaacCamera
@@ -19,6 +20,7 @@ from isaac_module.sim_manager import SimConfig, SimManager
 TRAY = {"name": "tray", "fixed": True, "position": [0.3, 0.0, 0.0]}
 PEG = {"name": "peg", "mass": 0.03, "position": [0.1, 0.2, 0.02]}
 NUT = {"name": "nut", "mass": 0.03, "position": [0.2, 0.2, 0.02]}
+ZZZ = {"name": "zzz", "mass": 0.03, "position": [0.3, 0.2, 0.02]}
 
 
 @pytest.fixture
@@ -174,6 +176,28 @@ def test_arm_gain_null_is_accepted(sim, caplog):
     arm.reconfigure(_cfg("arm", {**ARM, "drive_stiffness": None}), {})
     assert arm._attrs["drive_stiffness"] is None
     assert "drive_stiffness changed to null" in caplog.text
+
+
+@pytest.mark.parametrize("key", ["drive_stiffness", "drive_damping"])
+def test_validate_config_treats_a_null_gain_as_unset(key, monkeypatch):
+    # a real proto Struct: struct_to_dict would turn the null into 0
+    config = _cfg("arm", {**ARM, "world": "sim-world", key: None})
+    assert config.attributes.fields[key].WhichOneof("kind") == "null_value"
+    seen = {}
+    real = arm_module.parse_drive_gain
+
+    def spy(raw, name, *args, **kwargs):
+        seen[name] = raw
+        return real(raw, name, *args, **kwargs)
+
+    monkeypatch.setattr(arm_module, "parse_drive_gain", spy)
+    IsaacArm.validate_config(config)
+    assert seen[key] is None  # unset, not the 0 struct_to_dict makes
+
+
+def test_validate_config_still_rejects_a_zero_stiffness():
+    with pytest.raises(ValueError, match="drive_stiffness must be finite and positive"):
+        IsaacArm.validate_config(_cfg("arm", {**ARM, "world": "sim-world", "drive_stiffness": 0}))
 
 
 def test_a_rejected_save_leaves_the_path_step_alone(sim):
@@ -432,6 +456,139 @@ def test_a_failed_world_reset_after_the_spawns_can_be_retried(sim, monkeypatch):
     monkeypatch.setattr(sim, "_mock_body_for_prop", real)
     sim.ensure_booted(config)
     assert "nut" in sim._bodies
+
+
+def _isaac_path_with_mock_removal(sim, monkeypatch):
+    """Make the isaac path (not mock) run in the mock: the real _remove_prop
+    still has to take the mock branch, as there is no stage to edit."""
+    real_remove = sim._remove_prop
+
+    def remove(name):
+        sim.mock = True
+        try:
+            real_remove(name)
+        finally:
+            sim.mock = False
+
+    monkeypatch.setattr(sim, "_remove_prop", remove)
+
+
+def test_a_failed_props_update_resets_the_world_after_rolling_back(sim, monkeypatch):
+    # a valid companion spawns, then a later prop fails: its rigid body was
+    # already parsed into PhysX, so the rollback must rebuild the physics views
+    real = sim._mock_body_for_prop
+    events = []
+
+    def body(spec):
+        if spec["name"] == "zzz":
+            raise ValueError("prop zzz: usd not found")
+        result = real(spec)
+        sim.mock = False  # the isaac path resets the world
+        return result
+
+    def reset():
+        sim.mock = True
+        events.append(("reset", "nut" in sim._prop_specs, "nut" in sim._bodies))
+
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_spawn_prop", body)  # the isaac path after the flip
+    monkeypatch.setattr(sim, "_reset_world", reset)
+    _isaac_path_with_mock_removal(sim, monkeypatch)
+    config = SimConfig(mock=True, props=[TRAY, PEG, NUT, ZZZ])
+    with pytest.raises(ValueError, match="usd not found"):
+        sim.ensure_booted(config)
+    sim.mock = True
+    # one reset, after the spawned prop is gone (not before)
+    assert events == [("reset", False, False)]
+    assert sim._props_dirty
+
+
+def test_a_lone_bad_prop_rolls_back_without_a_reset(sim, monkeypatch):
+    real = sim._mock_body_for_prop
+
+    def body(spec):
+        if spec["name"] == "zzz":
+            raise ValueError("prop zzz: usd not found")
+        return real(spec)
+
+    resets = []
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_spawn_prop", body)
+    monkeypatch.setattr(sim, "_reset_world", lambda: resets.append(1))
+    _isaac_path_with_mock_removal(sim, monkeypatch)
+    sim.mock = False  # nothing spawns before zzz fails
+    try:
+        with pytest.raises(ValueError, match="usd not found"):
+            sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, ZZZ]))
+    finally:
+        sim.mock = True
+    assert resets == []
+    assert sim._props_dirty
+
+
+def test_mock_rollback_never_resets_the_world(sim, monkeypatch):
+    real = sim._mock_body_for_prop
+
+    def body(spec):
+        if spec["name"] == "zzz":
+            raise ValueError("prop zzz: usd not found")
+        return real(spec)
+
+    resets = []
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_reset_world", lambda: resets.append(1))
+    with pytest.raises(ValueError, match="usd not found"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT, ZZZ]))
+    assert "nut" not in sim._prop_specs  # the rollback ran
+    assert resets == []
+
+
+def test_a_skipped_rollback_reset_is_logged(sim, monkeypatch, caplog):
+    real = sim._mock_body_for_prop
+
+    def body(spec):
+        if spec["name"] == "zzz":
+            raise ValueError("prop zzz: usd not found")
+        result = real(spec)
+        sim.mock = False
+        return result
+
+    def reset():
+        sim.mock = True
+        return False
+
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_spawn_prop", body)
+    monkeypatch.setattr(sim, "_reset_world", reset)
+    _isaac_path_with_mock_removal(sim, monkeypatch)
+    with pytest.raises(ValueError, match="usd not found"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT, ZZZ]))
+    sim.mock = True
+    assert "world reset was skipped" in caplog.text
+
+
+def test_a_failing_rollback_reset_does_not_mask_the_error(sim, monkeypatch):
+    real = sim._mock_body_for_prop
+
+    def body(spec):
+        if spec["name"] == "zzz":
+            raise ValueError("prop zzz: usd not found")
+        result = real(spec)
+        sim.mock = False
+        return result
+
+    def reset():
+        sim.mock = True
+        raise RuntimeError("physics init failed")
+
+    monkeypatch.setattr(sim, "_mock_body_for_prop", body)
+    monkeypatch.setattr(sim, "_spawn_prop", body)  # the isaac path after the flip
+    monkeypatch.setattr(sim, "_reset_world", reset)
+    _isaac_path_with_mock_removal(sim, monkeypatch)
+    with pytest.raises(ValueError, match="usd not found"):
+        sim.ensure_booted(SimConfig(mock=True, props=[TRAY, PEG, NUT, ZZZ]))
+    sim.mock = True
+    assert "nut" not in sim._prop_specs
 
 
 def test_props_applied_before_a_later_step_fails_can_be_retried(sim):
