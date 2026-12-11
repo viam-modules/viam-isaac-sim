@@ -222,7 +222,9 @@ python examples/bench_sweep.py <machine-address> runs/perf/my-run
 
 `examples/batch_picks.py --perf` adds the same whole-run block to a scripted-pick batch.
 
-Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back.
+Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back. Settings a spawn would refuse (an unknown `type`, a `usd` prop without `usd_path`, a `usd_path` that does not exist, a non-numeric `size`, `scale`, `color` or friction on a cube prop, a negative friction, a bad `ccd`) are refused before anything is spawned or removed, so such a save makes `sim-world` report the error without touching the stage or resetting the world, however often viam-server retries it. A prop whose spawn fails for a reason that cannot be seen in advance (for example `mass` on a `usd` whose root is not a rigid body) still rolls back and resets, as above. Mock mode applies the same checks to the settings (an unknown `type` or a `usd` prop without `usd_path` is now an error there too).
+
+Falling props and mesh obstacles: a prop can carry `ccd` (default off; `true` or `"speculative"` widens the body's contact distance with its speed, `"swept"` sweeps it between steps). Set it on props that fall onto a [mesh obstacle](#mesh-obstacles), which has no thickness. It is applied to the prop's dynamic rigid bodies only; `fixed` and `kinematic` props never get it. The boot log line `physics: ... ccd_enabled=...` shows the scene's CCD flag.
 
 The world supports low-level `DoCommand` operations for pre-created props. Use
 `set_prop_pose` to place a prop at a specific world pose:
@@ -465,6 +467,7 @@ and cameras meet it too. Configure the shape once:
 | `mesh` | string | No | | Absolute path to a `.stl`, `.obj` or `.ply` file, instead of `frame.geometry`. See [mesh obstacles](#mesh-obstacles). |
 | `scale` | float | No | `1.0` | Positive. Multiplies the mesh's vertices; `0.001` for a file in mm. Only with `mesh`. |
 | `max_triangles` | int | No | `5000` | 4 to 50000. A bigger mesh is decimated to fit. Only with `mesh`. |
+| `contact_offset_m` | float | No | `0.02` | 0.001 to 0.1. How far from the surface PhysX starts to see a body, for a mesh (box, sphere and capsule keep 0.001). A mesh has no thickness, so raise it for faster falls; the resting height does not change. `0.001` is the value before 0.0.8-rc2. Only with `mesh`. |
 
 The frame's `parent` must be `world`. A geometry is a `box` (`x`, `y`, `z` in
 mm), a `sphere` (`r`) or a `capsule` (`r`, and `l` tip to tip along the
@@ -554,6 +557,19 @@ a new package version changes the path, and so does reconfigure.
 A mesh is a surface. The planner does not flag a link that sits wholly inside
 a closed mesh, and RDK ignores any pair already touching when a move starts.
 Winding and normals do not matter to the planner.
+
+In the simulation a mesh collider has no thickness either, so a body that moves
+more than about its half size plus `contact_offset_m` in one physics step
+(`speed * physics_dt`) can pass through it; a 0.04 m cube dropped 0.3 m onto a
+mesh sphere reaches 2.4 m/s, 40 mm per step at the default 1/60 s. The default
+`contact_offset_m` of 0.02 only just covers that, and not faster falls. For props that fall onto a
+mesh set `ccd: true` (or `"swept"`) on the prop, spawn props at rest, use a
+box, sphere or capsule for a surface things land on, or lower `physics_dt`.
+
+If a move onto a mesh is planned and then fails with `error moving component`,
+the arm's start pose already touches the mesh (RDK ignores pairs that touch at
+the start while the physics pushes the arm out); move the arm to a pose clear of
+the mesh first.
 
 If a mesh obstacle builds but the planner ignores it, RDK failed to read the
 geometry and logs that at debug level only. Check that
@@ -958,6 +974,11 @@ Position-capable grippers also implement `SetPercentOpen` / `GetPercentOpen`
 waits for the jaw like `GoToInputs`, and `IsMoving` is true meanwhile; a newer
 `SetPercentOpen` or `Stop` ends the one in flight. `GetProperties` reports
 `percent_open_supported: false` for the binary `lite6_gripper` and `suction`.
+`SetPercentOpen`, `GetPercentOpen` and `GetProperties` need viam-server 1.19.0 or
+later; earlier servers (cloud simulations run 1.18.x today) answer
+`UNIMPLEMENTED` for every gripper. `SetPercentOpen` toward a target the fingers
+cannot reach because an object is in the way waits for the jaw and times out;
+use `Grab` to close on an object.
 
 A hand whose fingers are already joints of the arm's USD (e.g. the Franka hand
 on RidgebackFranka) needs no preset: replace `asset` with `joint_names`

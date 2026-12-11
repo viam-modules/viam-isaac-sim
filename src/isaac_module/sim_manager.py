@@ -1716,7 +1716,11 @@ class SimManager:
         if self._episode_id is not None:
             raise RuntimeError("the stage cannot be rebuilt during episode capture")
         start = time.perf_counter()
-        self._parse_props(new.props)  # refuse bad props before tearing down
+        new_specs = self._parse_props(new.props)[0]  # refuse bad props before tearing down
+        self.run(
+            lambda: self._prevalidate_props(new_specs, sorted(new_specs)),
+            timeout=60.0,
+        )
         models = []
         for model_ref, config, dependencies in self._attached.values():
             model = model_ref()
@@ -1856,6 +1860,7 @@ class SimManager:
                 raise ValueError(f"duplicate prop name {name!r}")
             prop = dict(raw_prop)
             prop["name"] = name
+            check_prop_spec(prop, name)
             if prop.get("visual_material") is not None:
                 _visual_material_properties(prop["visual_material"])
             if prop.get("mass") is not None and float(prop["mass"]) <= 0.0:
@@ -1909,6 +1914,12 @@ class SimManager:
             )
 
         def apply() -> None:
+            # refuse what spawn would refuse before the first removal, outside
+            # the try below: a bad save then leaves the stage alone (no spawn,
+            # no rollback, no world reset) and does not touch _props_dirty,
+            # since the stage still matches cfg. Inside the try, the cleanup
+            # would delete a live changed prop.
+            self._prevalidate_props(specs, sorted(added | changed))
             # anything that fails part way (a removal, a spawn, the reset) is
             # rolled back below; the props it had already removed stay gone,
             # so the next update re-applies
@@ -1970,6 +1981,19 @@ class SimManager:
             sorted(removed),
             sorted(changed),
         )
+
+    def _check_usd_file(self, name: str, usd_path: str) -> None:
+        if self._usd_exists(usd_path) is False:
+            raise ValueError(f"prop {name}: usd not found: {usd_path}")
+
+    def _prevalidate_props(self, specs: dict[str, dict[str, Any]], names: Sequence[str]) -> None:
+        """Sim thread, before anything is removed or spawned: the checks a
+        spawn would fail on that need no stage. `_usd_exists` answers None when
+        it cannot tell (and in mock), which passes, as it does at spawn."""
+        for name in names:
+            prop = specs[name]
+            if str(prop.get("type", "cube")) == "usd" and prop.get("usd_path"):
+                self._check_usd_file(name, prop["usd_path"])
 
     def _prop_body_in_use(self, name: str) -> bool:
         """Whether removing a prop would strand a rigid body something drives.
@@ -3149,9 +3173,10 @@ class SimManager:
             carb_settings = carb.settings.get_settings()
             physics = self.world.get_physics_context()
             LOGGER.info(
-                "physics: device=%s gpu_dynamics=%s fabricEnabled=%s updateToUsd=%s",
+                "physics: device=%s gpu_dynamics=%s ccd_enabled=%s fabricEnabled=%s updateToUsd=%s",
                 getattr(self.world, "device", "unknown"),
                 physics.is_gpu_dynamics_enabled(),
+                physics.is_ccd_enabled(),
                 carb_settings.get("/physics/fabricEnabled"),
                 carb_settings.get("/physics/updateToUsd"),
             )
@@ -3236,8 +3261,7 @@ class SimManager:
             usd_path = prop.get("usd_path")
             if not usd_path:
                 raise ValueError(f"prop {name}: type 'usd' needs usd_path")
-            if self._usd_exists(usd_path) is False:
-                raise ValueError(f"prop {name}: usd not found: {usd_path}")
+            self._check_usd_file(name, usd_path)
             self._isaac.add_reference_to_stage(usd_path=usd_path, prim_path=prim_path)
             pose = {"position": position}
             if prop.get("orientation_wxyz") is not None:
@@ -3249,6 +3273,7 @@ class SimManager:
                 # the buoyancy model computes lift from this mass, so PhysX
                 # has to agree with it
                 self._apply_rigid_body_mass(prim_path, float(prop["mass"]), name)
+            self._apply_prop_ccd(prop, prim_path, name)
             if prop.get("buoyancy"):
                 self._isaac_body_for_prop(prop, prim_path)
             return
@@ -3289,10 +3314,38 @@ class SimManager:
         spawned.set_rest_offset(GRASP_REST_OFFSET_M)
         spawned.set_contact_offset(GRASP_CONTACT_OFFSET_M)
         self.world.scene.add(spawned)
+        self._apply_prop_ccd(prop, prim_path, name)
         if prop.get("visual_material") is not None:
             self._apply_visual_material(prim_path, str(prop["visual_material"]))
         if prop.get("buoyancy"):
             self._isaac_body_for_prop(prop, prim_path)
+
+    def _apply_prop_ccd(self, prop: dict[str, Any], prim_path: str, name: str) -> None:
+        """Sim thread. Opt-in continuous collision detection for a falling prop
+        (`ccd`): a mesh obstacle has no thickness, so a body that covers more
+        than its half size plus the contact offset in one physics step passes
+        through it. "speculative" (`ccd: true`) widens the body's contact
+        distance with its speed; "swept" sweeps the body (and needs the scene's
+        CCD flag, which Isaac sets on CPU dynamics). Fixed and kinematic props,
+        and a usd prop's non-body prims, never get it."""
+        mode = prop_ccd_mode(prop, name)
+        if mode is None or prop.get("fixed") or prop.get("kinematic"):
+            return
+        from pxr import PhysxSchema
+
+        stage = self.world.stage
+        bodies = self._rigid_bodies_under(prim_path)
+        for path in bodies:
+            api = PhysxSchema.PhysxRigidBodyAPI.Apply(stage.GetPrimAtPath(path))
+            if mode == "swept":
+                api.CreateEnableCCDAttr(True)
+            else:
+                api.CreateEnableSpeculativeCCDAttr(True)
+        if mode == "swept" and bodies:
+            context = self.world.get_physics_context()
+            if not context.is_ccd_enabled():
+                context.enable_ccd(True)
+        LOGGER.info("prop %r: %s ccd on %d rigid body(ies)", name, mode, len(bodies))
 
     def _apply_rigid_body_mass(self, prim_path: str, mass_kg: float, name: str) -> None:
         """Set a referenced USD prop's mass. The prim has to be a rigid body
@@ -3848,10 +3901,14 @@ class SimManager:
         if spec.kind == "mesh":
             # a static triangle mesh (no rigid body): concave shapes stay concave
             UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("none")
-        # the same offsets as props, so a prop rests flush on a table obstacle
+        # the same offsets as props, so a prop rests flush on a table obstacle;
+        # a mesh has no thickness, so it sees a body from further away (the
+        # rest offset, which sets the resting height, stays the same)
         physx = PhysxSchema.PhysxCollisionAPI.Apply(prim)
         physx.CreateRestOffsetAttr(GRASP_REST_OFFSET_M)
-        physx.CreateContactOffsetAttr(GRASP_CONTACT_OFFSET_M)
+        physx.CreateContactOffsetAttr(
+            spec.contact_offset_m if spec.kind == "mesh" else GRASP_CONTACT_OFFSET_M
+        )
 
         material_path = f"{prim_path}_physics_material"
         material = UsdShade.Material.Define(stage, Sdf.Path(material_path))
@@ -6903,6 +6960,65 @@ def fan_triangles(
         start += count
         triangles += [(face[0], face[i], face[i + 1]) for i in range(1, len(face) - 1)]
     return triangles
+
+
+CCD_MODES = ("speculative", "swept")
+
+
+def _prop_number(prop: dict[str, Any], key: str, name: str) -> float | None:
+    """prop[key] as spawn reads it (float(v); None is absent), or a clear error."""
+    value = prop.get(key)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"prop {name}: {key} must be a number, got {value!r}") from None
+
+
+def _prop_numbers(prop: dict[str, Any], key: str, name: str) -> None:
+    value = prop.get(key)
+    if value is None:
+        return
+    try:
+        [float(v) for v in value]
+    except (TypeError, ValueError):
+        raise ValueError(f"prop {name}: {key} must be a list of numbers, got {value!r}") from None
+
+
+def prop_ccd_mode(prop: dict[str, Any], name: str) -> str | None:
+    """The prop's `ccd` setting as a mode: None (off, the default), or
+    "speculative" (`true`) or "swept"."""
+    value = prop.get("ccd")
+    if value is None or value is False:
+        return None
+    if value is True:
+        return "speculative"
+    if isinstance(value, str) and value in CCD_MODES:
+        return value
+    raise ValueError(f"prop {name}: ccd must be true, false or one of {list(CCD_MODES)}")
+
+
+def check_prop_spec(prop: dict[str, Any], name: str) -> None:
+    """What _spawn_prop would refuse for the prop's own settings, without a
+    stage or a file. Mirrors spawn's coercion (float(v), None is absent) and
+    only checks what spawn reads: a usd prop never reads size, scale, color or
+    friction, so junk there still loads and must keep loading."""
+    kind = str(prop.get("type", "cube"))
+    if kind == "usd":
+        if not prop.get("usd_path"):
+            raise ValueError(f"prop {name}: type 'usd' needs usd_path")
+    elif kind == "cube":
+        _prop_number(prop, "size", name)
+        _prop_numbers(prop, "scale", name)
+        _prop_numbers(prop, "color", name)
+        for key in ("static_friction", "dynamic_friction"):
+            value = _prop_number(prop, key, name)
+            if value is not None and value < 0.0:
+                raise ValueError(f"prop {name}: friction must be non-negative")
+    else:
+        raise ValueError(f"prop {name}: unknown type {kind!r} (cube or usd)")
+    prop_ccd_mode(prop, name)
 
 
 def _prim_name(name: str) -> str:
