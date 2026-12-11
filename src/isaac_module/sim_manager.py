@@ -7024,11 +7024,15 @@ def _default(value: float | None, default: float) -> float:
 def _prop_scale(prop: dict[str, Any], name: str) -> list[float]:
     """A cube's scale as spawn reads it. Isaac builds the scale as a Vec3d,
     which takes one number or three: any other length fails inside the spawn
-    (ArgumentError) and rolls the whole save back, so it is refused here."""
+    (ArgumentError) and rolls the whole save back, so it is refused here. So
+    is a zero, negative or NaN element (a non-positive determinant or a failed
+    SVD in the spawn: measured live, a retry every 5 s)."""
     _prop_numbers(prop, "scale", name)
     scale = [float(v) for v in prop["scale"]]
     if len(scale) not in (1, 3):
         raise ValueError(f"prop {name}: scale needs 1 or 3 numbers, got {len(scale)}")
+    if not all(math.isfinite(v) and v > 0.0 for v in scale):
+        raise ValueError(f"prop {name}: scale must be finite and positive, got {scale}")
     return scale
 
 
