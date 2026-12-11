@@ -1,7 +1,7 @@
 """viam-labs:isaac-sim:obstacle - a fixed object the motion planner also sees.
 
 Place it with the standard frame (parent "world") and give the frame a
-geometry: a box, sphere or capsule. RDK puts that geometry in the frame
+geometry: a box, sphere or capsule, or set the mesh attribute to a mesh file. RDK puts that geometry in the frame
 system, so Viam's motion planner avoids it, and the module adds the same shape
 to the Isaac stage as a fixed collider, so the arm, props and cameras meet it
 too. Configure the shape once, in the frame.
@@ -12,6 +12,10 @@ Attributes:
   visual_material (string)  - "wood" or "brushed_metal" instead of color
   static_friction (float)   - >= 0 (default 1)
   dynamic_friction (float)  - >= 0 (default 1)
+  mesh (string)             - absolute path to a .stl, .obj or .ply file, instead
+                              of frame.geometry. Read as meters, in the frame's axes
+  scale (float)             - > 0, multiplies the mesh's vertices (0.001 for a mm file)
+  max_triangles (int)       - 4 to 50000 (default 5000); a bigger mesh is decimated
 
 The geometry's translation and orientation place the shape within the frame.
 Obstacles never move; world reset leaves them where they are. Removing or
@@ -19,24 +23,35 @@ editing the component removes or rebuilds its prim, with no module restart.
 """
 
 import asyncio
+import logging
 import math
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, Mapping, Optional, Sequence, Tuple
 
 from typing_extensions import Self
 from viam.components.generic import Generic
 from viam.proto.app.robot import ComponentConfig
-from viam.proto.common import Geometry, Pose, ResourceName
+from viam.proto.common import Geometry, Mesh, Pose, ResourceName
 from viam.resource.base import ResourceBase
 from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
 
 from .. import FAMILY, NAMESPACE
+from ..obstacle_mesh import (
+    DEFAULT_MAX_TRIANGLES,
+    MeshData,
+    check_max_triangles,
+    check_mesh_source,
+    check_scale,
+    load_mesh,
+)
 from ..sim_manager import SimManager, _visual_material_properties
 from ..spatial import Quat, Vec3, ov_to_quat, quat_mul, quat_rotate
 from .utils import frame_pose, get_attrs, validate_sim_component
 
 DEFAULT_COLOR = (0.7, 0.7, 0.7)
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -45,7 +60,8 @@ class ObstacleSpec:
 
     kind is "box" (size: full x, y, z lengths), "sphere" (size: (radius,)) or
     "capsule" (size: (radius, length tip to tip), along the shape's Z, as in
-    Viam). position and orientation_wxyz are the shape's centre in the world:
+    Viam) or "mesh" (size: (); the triangles are in mesh, loaded by
+    reconfigure, in the frame's axes). position and orientation_wxyz are the shape's centre in the world:
     the frame's pose composed with the geometry's own offset."""
 
     name: str
@@ -57,6 +73,12 @@ class ObstacleSpec:
     visual_material: Optional[str]
     static_friction: float
     dynamic_friction: float
+    mesh_path: Optional[str] = None
+    mesh_scale: float = 1.0
+    max_triangles: int = DEFAULT_MAX_TRIANGLES
+    # what was loaded: compared, so a changed file is a changed spec
+    mesh_digest: Optional[str] = None
+    mesh: Optional[MeshData] = field(default=None, compare=False, repr=False)
 
 
 def _positive(values: Sequence[float], what: str) -> None:
@@ -84,7 +106,10 @@ def geometry_shape(geometry: Geometry) -> Tuple[str, Tuple[float, ...]]:
             return "sphere", (radius / 1000.0,)
         return "capsule", (radius / 1000.0, length / 1000.0)
     if which == "mesh":
-        raise ValueError("mesh geometries aren't supported yet; use a box, sphere or capsule")
+        raise ValueError(
+            "mesh geometries aren't supported in frame.geometry; use a box, "
+            "sphere or capsule, or set the mesh attribute"
+        )
     raise ValueError("set frame.geometry to a box, sphere or capsule")
 
 
@@ -136,13 +161,36 @@ def parse_obstacle(config: ComponentConfig) -> ObstacleSpec:
             f"not {config.frame.parent!r}"
         )
     validate_sim_component(config, needs_source=False)
-    if not config.frame.HasField("geometry"):
-        raise ValueError(f"{name}: set frame.geometry to a box, sphere or capsule")
-    try:
-        kind, size = geometry_shape(config.frame.geometry)
-    except ValueError as error:
-        raise ValueError(f"{name}: {error}") from None
     attrs = get_attrs(config)
+    has_mesh = "mesh" in attrs
+    if not has_mesh and ("scale" in attrs or "max_triangles" in attrs):
+        raise ValueError(f"{name}: scale and max_triangles go with the mesh attribute")
+    mesh_fields: dict = {}
+    if has_mesh:
+        if config.frame.HasField("geometry"):
+            raise ValueError(
+                f"{name}: set either the mesh attribute or frame.geometry, not both"
+            )
+        if "visual_material" in attrs:
+            raise ValueError(
+                f"{name}: visual_material needs UV coordinates a mesh obstacle does "
+                "not have; use color"
+            )
+        mesh_fields = dict(
+            mesh_path=check_mesh_source(name, attrs["mesh"]),
+            mesh_scale=check_scale(name, attrs.get("scale", 1.0)),
+            max_triangles=check_max_triangles(
+                name, attrs.get("max_triangles", DEFAULT_MAX_TRIANGLES)
+            ),
+        )
+        kind, size = "mesh", ()
+    else:
+        if not config.frame.HasField("geometry"):
+            raise ValueError(f"{name}: set frame.geometry to a box, sphere or capsule")
+        try:
+            kind, size = geometry_shape(config.frame.geometry)
+        except ValueError as error:
+            raise ValueError(f"{name}: {error}") from None
     visual_material = attrs.get("visual_material")
     if visual_material is not None:
         try:
@@ -152,8 +200,17 @@ def parse_obstacle(config: ComponentConfig) -> ObstacleSpec:
     frame_position, frame_quat = frame_pose(config)
     frame_position = frame_position or (0.0, 0.0, 0.0)
     frame_quat = frame_quat or (1.0, 0.0, 0.0, 0.0)
-    center = config.frame.geometry.center
-    offset = quat_rotate(frame_quat, (center.x / 1000.0, center.y / 1000.0, center.z / 1000.0))
+    if has_mesh:
+        # vertices are in the frame's own axes, as RDK treats a Geometries mesh
+        # (its centre is the identity), so the frame pose is the mesh pose
+        center_quat = (1.0, 0.0, 0.0, 0.0)
+        offset = (0.0, 0.0, 0.0)
+    else:
+        center = config.frame.geometry.center
+        center_quat = _center_quat(center)
+        offset = quat_rotate(
+            frame_quat, (center.x / 1000.0, center.y / 1000.0, center.z / 1000.0)
+        )
     return ObstacleSpec(
         name=name,
         kind=kind,
@@ -163,12 +220,35 @@ def parse_obstacle(config: ComponentConfig) -> ObstacleSpec:
             frame_position[1] + offset[1],
             frame_position[2] + offset[2],
         ),
-        orientation_wxyz=quat_mul(frame_quat, _center_quat(center)),
+        orientation_wxyz=quat_mul(frame_quat, center_quat),
         color=_color(name, attrs),
         visual_material=visual_material,
         static_friction=_friction(name, attrs, "static_friction"),
         dynamic_friction=_friction(name, attrs, "dynamic_friction"),
+        **mesh_fields,
     )
+
+
+def load_obstacle_mesh(spec: ObstacleSpec) -> ObstacleSpec:
+    """spec with its mesh file read (ValueError if unreadable or unusable).
+    Reads the file, so reconfigure calls it; validate_config does not."""
+    if spec.kind != "mesh":
+        return spec
+    started = time.monotonic()
+    try:
+        mesh = load_mesh(spec.mesh_path, spec.mesh_scale, spec.max_triangles)
+    except ValueError as error:
+        raise ValueError(f"{spec.name}: {error}") from None
+    LOGGER.info(
+        "%s: %d -> %d triangles (grid cell %.1f mm), %d vertices, in %.2f s",
+        spec.name,
+        mesh.source_triangles,
+        mesh.triangle_count,
+        mesh.cell_m * 1000,
+        len(mesh.vertices),
+        time.monotonic() - started,
+    )
+    return replace(spec, mesh=mesh, mesh_digest=mesh.digest)
 
 
 class IsaacObstacle(Generic, EasyResource):
@@ -199,11 +279,20 @@ class IsaacObstacle(Generic, EasyResource):
     def reconfigure(
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
-        spec = parse_obstacle(config)
+        # the file is read before anything touches the stage
+        spec = load_obstacle_mesh(parse_obstacle(config))
         self._token = SimManager.get().add_obstacle(spec)
         SimManager.get().attached(self, config, dependencies)
-        geometry = Geometry()
-        geometry.CopyFrom(config.frame.geometry)
+        if spec.mesh is not None:
+            # the same decimated triangles the stage collides with, as ASCII PLY
+            # in meters (RDK reads PLY as meters and converts to mm)
+            geometry = Geometry(
+                center=Pose(o_z=1),
+                mesh=Mesh(content_type="ply", mesh=spec.mesh.ply),
+            )
+        else:
+            geometry = Geometry()
+            geometry.CopyFrom(config.frame.geometry)
         geometry.label = self.name
         # RDK plans against the frame config's geometry; this is for direct callers
         self._geometries = [geometry]
