@@ -8,8 +8,13 @@ published, and the README's planner example, run as written.
 """
 
 import asyncio
+import json
 import math
+import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -140,9 +145,10 @@ def test_props_that_stop_being_published_leave_the_store(sim):
     asyncio.run(scenario())
 
 
-def test_filter_that_decides_what_a_held_prop_is_published_as(sim):
-    """Pins current behaviour and does not endorse it. The mock cannot hold a
-    prop (no gripper, no weld), so this pins the only switch there is: the
+def test_set_prop_pose_stands_in_for_a_held_prop_and_pins_the_world_state_flag(sim):
+    """A STAND-IN, not a held-prop test. Pins current behaviour and does not
+    endorse it. The mock cannot hold a prop (no gripper, no weld), so a
+    set_prop_pose "lift" plays the held prop and this pins the only switch there is: the
     world_state flag. A prop with the default flag keeps being published
     wherever it moves, which is what a held prop does; one flagged false is
     never published, even when moved; from_toggler props default to false."""
@@ -175,7 +181,12 @@ def _readme_example() -> str:
     return match.group(1)
 
 
-def test_readme_example_builds_a_planner_world_state(sim):
+def test_readme_example_builds_a_planner_world_state(sim, monkeypatch):
+    # the README tells the reader to copy spatial.py next to their script: the
+    # example imports it as a top-level `spatial`, with no isaac_module
+    from isaac_module import spatial
+
+    monkeypatch.setitem(sys.modules, "spatial", spatial)
     namespace: dict = {}
     exec(compile(_readme_example(), "README.md", "exec"), namespace)  # noqa: S102
     build = namespace["world_state_from_props"]
@@ -202,3 +213,41 @@ def test_readme_example_builds_a_planner_world_state(sim):
         await world.close()
 
     asyncio.run(scenario())
+
+
+def test_readme_example_runs_with_only_the_copied_spatial_file(tmp_path):
+    """Exactly what the README says: spatial.py copied next to the script and
+    nothing from this repository importable."""
+    from isaac_module import spatial
+
+    shutil.copy(spatial.__file__, tmp_path / "spatial.py")
+    script = tmp_path / "example.py"
+    script.write_text(
+        _readme_example()
+        + """
+import asyncio, json
+
+
+class World:
+    async def do_command(self, command):
+        return {"pose": {"position": [0.4, 0.1, 0.05],
+                         "orientation_wxyz": [0.7071067811865476, 0, 0, 0.7071067811865476]}}
+
+
+state = asyncio.run(world_state_from_props(World(), {"block": (100, 50, 25)}))
+center = state.obstacles[0].geometries[0].center
+print(json.dumps([center.x, center.y, center.z, center.o_z, center.theta]))
+"""
+    )
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    result = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    x, y, z, o_z, theta = json.loads(result.stdout.strip().splitlines()[-1])
+    assert (x, y, z, o_z, theta) == pytest.approx((400, 100, 50, 1, 90), abs=1e-6)
+    # and the isolation is real: the repository's package is not importable there
+    probe = subprocess.run(
+        [sys.executable, "-c", "import isaac_module"], cwd=tmp_path, env=env, capture_output=True, check=False
+    )
+    assert probe.returncode != 0

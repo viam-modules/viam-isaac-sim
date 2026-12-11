@@ -362,14 +362,16 @@ checked), so use a recent viam-server.
 
 To plan around props, read their poses with `get_prop_pose` and build a
 `WorldState` for each move. Leave out the prop the gripper holds (it moves
-with the gripper, so in the world it would pin the plan to its start pose) and
+with the gripper, so a box at its start pose would be an obstacle where the
+gripper has already carried it) and
 the prop you are about to pick (it would block the approach). The store's own
 geometries are not a substitute: a `usd` prop's mesh is published as binary
 PLY, which RDK's reader rejects, so only primitive geometries (box, sphere,
 capsule) can be passed to the planner as they are. Poses are meters and a
 `wxyz` quaternion; the planner wants millimeters and an orientation vector.
-The helper below needs only `isaac_module/spatial.py`, which has no
-dependencies outside the standard library; copy it next to your script.
+The helper below needs only `src/isaac_module/spatial.py` from this
+repository, which has no dependencies outside the standard library. Copy that
+one file next to your script as `spatial.py`.
 
 <!-- planner-example -->
 ```python
@@ -382,7 +384,7 @@ from viam.proto.common import (
     WorldState,
 )
 
-from isaac_module.spatial import quat_to_ov
+from spatial import quat_to_ov
 
 
 async def world_state_from_props(world, sizes_mm, exclude=()):
@@ -416,6 +418,9 @@ async def world_state_from_props(world, sizes_mm, exclude=()):
 # await motion.move(component_name=arm_name, destination=goal, world_state=world_state)
 ```
 
+The helper places each box with the prop's origin at the box's centre, which
+holds for `cube` props. A `usd` prop whose `collider` has a `center` offset
+needs that offset added (rotated by the prop's orientation) to the position.
 A pose is read once, when you build the `WorldState`, so build a new one for
 each move. If you merge in your own obstacles, keep every label unique. To
 keep a prop as an obstacle for the rest of the arm but let the gripper touch
