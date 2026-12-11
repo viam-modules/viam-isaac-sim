@@ -521,3 +521,24 @@ def test_a_null_size_and_friction_spawn_with_the_defaults(ccd_manager):
     assert seen["size"] == 0.05
     assert seen["material"]["static_friction"] == 1.0
     assert seen["material"]["dynamic_friction"] == 1.0
+
+
+def test_a_json_null_in_a_prop_reaches_the_module_as_none():
+    # struct_to_dict turns a null into 0, which made `"size": null` a zero-size
+    # cube with no collision shape (it fell forever on a live machine)
+    from google.protobuf import json_format
+    from viam.proto.app.robot import ComponentConfig
+    from viam.utils import struct_to_dict
+
+    from isaac_module.models.world import _props_with_nulls
+
+    config = ComponentConfig(name="w")
+    json_format.ParseDict(
+        {"props": [{"name": "n", "size": None, "mass": 0.03, "color": [1, 0, 0], "ccd": None}]},
+        config.attributes,
+    )
+    assert struct_to_dict(config.attributes)["props"][0]["size"] == 0
+    (prop,) = _props_with_nulls(config, struct_to_dict(config.attributes))
+    assert prop == {"name": "n", "size": None, "mass": 0.03, "color": [1.0, 0.0, 0.0], "ccd": None}
+    check_prop_spec(prop, "n")
+    assert _props_with_nulls(ComponentConfig(name="w"), {}) == []
