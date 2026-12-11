@@ -244,6 +244,27 @@ def test_a_missing_usd_with_a_rebuild_key_does_not_tear_down_the_stage(sim, monk
     assert sim._attached == attached
 
 
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"name": "bad", "type": "cube", "size": "big"},
+        {"name": "bad", "type": "cube", "color": [1, 0]},
+        {"name": "bad", "type": "cube", "static_friction": "nan"},
+    ],
+)
+def test_a_structurally_bad_prop_with_a_rebuild_key_does_not_tear_down_the_stage(sim, monkeypatch, bad):
+    replaced = []
+    monkeypatch.setattr(sim, "_replace_stage", lambda cfg: replaced.append(cfg))
+    attached = {"x": object()}
+    sim._attached = dict(attached)
+    config = SimConfig(mock=True, props=[TRAY, PEG, bad], isaac_default_environment=False)
+    with pytest.raises(ValueError, match="prop bad"):
+        sim.ensure_booted(config)
+    assert replaced == []
+    assert not sim._rebuild_failed
+    assert sim._attached == attached
+
 # --- ccd on the spawn path ---
 
 
