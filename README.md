@@ -33,7 +33,7 @@ What it is/does
 | `viam-labs:isaac-sim:force_torque` | `sensor` | A six-axis wrist force-torque sensor on an arm, like `viam-labs:mujoco-sim:force_torque`. |
 | `viam-labs:isaac-sim:range_sensor` | `sensor` | An ultrasonic / time-of-flight style range sensor: a cone of PhysX raycasts read as one `distance`. |
 | `viam-labs:isaac-sim:photo_eye` | `sensor` | A through-beam photo-eye: one PhysX ray sampled every physics step, counting each time the beam becomes blocked. |
-| `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere or capsule, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
+| `viam-labs:isaac-sim:obstacle` | `generic` | A fixed box, sphere, capsule or mesh, such as a table or wall, that both Isaac Sim and Viam's motion planner see. |
 
 Known robot assets (usable via the `asset` attribute): `lite6`, `ur3e`, `ur5e`,
 `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`, and `jetbot`. Known grippers
@@ -462,13 +462,16 @@ and cameras meet it too. Configure the shape once:
 | `visual_material` | string | No | | `wood` or `brushed_metal`, as for props; replaces `color` in camera images. |
 | `static_friction` | float | No | `1.0` | Non-negative. |
 | `dynamic_friction` | float | No | `1.0` | Non-negative. |
+| `mesh` | string | No | | Absolute path to a `.stl`, `.obj` or `.ply` file, instead of `frame.geometry`. See [mesh obstacles](#mesh-obstacles). |
+| `scale` | float | No | `1.0` | Positive. Multiplies the mesh's vertices; `0.001` for a file in mm. Only with `mesh`. |
+| `max_triangles` | int | No | `5000` | 4 to 50000. A bigger mesh is decimated to fit. Only with `mesh`. |
 
 The frame's `parent` must be `world`. A geometry is a `box` (`x`, `y`, `z` in
 mm), a `sphere` (`r`) or a `capsule` (`r`, and `l` tip to tip along the
 geometry's Z; `l` must be at least `2r`). The geometry's `translation` and
 `orientation` place the shape within the frame, and the frame's orientation
-turns both. Mesh geometries aren't supported yet. Viam's geometry API has no
-cylinder, so use a capsule or box for a round post.
+turns both. A mesh goes in the `mesh` attribute, not in `frame.geometry`.
+Viam's geometry API has no cylinder, so use a capsule or box for a round post.
 
 Obstacles never move, and `reset` leaves them where they are. Unlike arms and
 cameras, editing or removing an obstacle takes effect without restarting the
@@ -476,6 +479,86 @@ module: its prim is rebuilt or removed. The prim is at
 `/World/Obstacles/<name>`. It is a static collider with no rigid body, so
 props rest on it. It isn't published to the world state store, because the
 frame system already has it.
+
+#### mesh obstacles
+
+For a part that is not a box, sphere or capsule (a bin, a fixture with legs),
+set `mesh` instead of `frame.geometry`; setting both is an error. The file is
+a binary or ASCII STL, an OBJ or a PLY (ASCII or binary), read as **meters** in
+the frame's own axes, so the frame's `translation` and `orientation` place it.
+The frame origin is the file's origin, not the mesh's centre: an STL whose
+vertices run 0 to 0.2 m has its corner at the frame, and its top face at
+the frame's z plus 200 mm.
+Use `scale` for a file in other units (`0.001` for mm). Quads and larger
+polygons are split into triangles by fanning, which is wrong for a concave
+polygon. A PLY needs the vertex element first, then one face element with a
+single list property. USD files and URLs are not supported.
+
+viam-server replaces `${packages.<type>.<name>}` in attributes before the
+module sees them, so a mesh shipped in a package of type `archive` is:
+
+```json
+{
+  "name": "bin",
+  "api": "rdk:component:generic",
+  "model": "viam-labs:isaac-sim:obstacle",
+  "frame": { "parent": "world", "translation": { "x": 400, "y": 0, "z": 0 } },
+  "attributes": {
+    "world": "sim-world",
+    "mesh": "${packages.archive.cell-meshes}/part.stl",
+    "scale": 0.001,
+    "max_triangles": 5000
+  }
+}
+```
+
+The path must be absolute once substituted. If a package is missing or
+misspelled, viam-server only logs the failure and hands the module the literal
+`${...}` text; the module rejects it with a message that names the
+placeholder.
+
+The module reads the file when the component is built or reconfigured, not
+when the config is validated, so a missing or unusable file fails that one
+component with the reason in its log. The same triangles go to both places:
+the stage gets a static triangle-mesh collider (no rigid body), and Viam's
+planner gets them as one ASCII PLY geometry in meters, which RDK converts to
+mm. Keep `max_triangles` modest: the PLY is re-sent to viam-server on every
+config round, and the planner builds a collision tree from it.
+
+A mesh with more than `max_triangles` triangles is decimated by merging
+vertices on a grid. The cell size is chosen to meet the cap and is logged at
+load (`<name>: N -> M triangles (grid cell X mm), ... bounds A to B m`); it
+depends on the mesh's surface area, so no fixed thickness can be promised (15
+to 53 mm on 1 m meshes at the default cap). Edges and corners are rounded by up
+to a cell, and the mesh is a little smaller than the file. A mesh a little over
+the cap loses far more than the excess (10200 to 3532 triangles at a cap of
+5000), because the grid steps in whole cells. A closed shape cannot be reduced
+below about a dozen triangles.
+
+A part thinner than a cell is not guaranteed to survive. When decimation would
+remove a whole part, leaving material more than two cells from what is left (a
+10 mm rod standing beside a block), the load fails and names the cell size;
+raise `max_triangles` or simplify the file. A thin part that is only
+flattened rather than removed (a 10 mm rod tilted 20 degrees becomes a
+zero-thickness ribbon) loads without an error, so compare the logged bounds
+and `max_triangles` with your part. Check the bounds in the log line for a
+wrong `scale`: a mm file loaded without `scale` is 1000 times too big and
+loads cleanly.
+
+Files are refused before they are parsed if they are over 200 MB or hold more
+than 500,000 triangles; decimate them first. A mesh is read when the component
+is built or reconfigured, so replacing the file at the same path does nothing
+until the component is reconfigured (edit its config) or the module restarts;
+a new package version changes the path, and so does reconfigure.
+
+A mesh is a surface. The planner does not flag a link that sits wholly inside
+a closed mesh, and RDK ignores any pair already touching when a move starts.
+Winding and normals do not matter to the planner.
+
+If a mesh obstacle builds but the planner ignores it, RDK failed to read the
+geometry and logs that at debug level only. Check that
+`robot.get_frame_system_config()` shows the obstacle's frame with a non-empty
+mesh.
 
 ### arm attributes
 

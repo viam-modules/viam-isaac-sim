@@ -3821,6 +3821,16 @@ class SimManager:
             gprim.GetRadiusAttr().Set(radius)
             gprim.GetHeightAttr().Set(length - 2 * radius)  # the straight part
             gprim.GetAxisAttr().Set(UsdGeom.Tokens.z)
+        elif spec.kind == "mesh":
+            vertices, faces = spec.mesh.vertices, spec.mesh.faces
+            gprim = UsdGeom.Mesh.Define(stage, Sdf.Path(prim_path))
+            gprim.CreatePointsAttr([Gf.Vec3f(*v) for v in vertices.tolist()])
+            gprim.CreateFaceVertexCountsAttr([3] * len(faces))
+            gprim.CreateFaceVertexIndicesAttr(faces.reshape(-1).tolist())
+            gprim.CreateSubdivisionSchemeAttr(UsdGeom.Tokens.none)
+            gprim.CreateDoubleSidedAttr(True)  # an inside-out file still renders
+            low, high = vertices.min(axis=0).tolist(), vertices.max(axis=0).tolist()
+            gprim.CreateExtentAttr([Gf.Vec3f(*low), Gf.Vec3f(*high)])
         else:
             raise ValueError(f"obstacle {spec.name}: unknown shape {spec.kind!r}")
         xform = UsdGeom.Xformable(gprim.GetPrim())
@@ -3835,6 +3845,9 @@ class SimManager:
 
         prim = gprim.GetPrim()
         UsdPhysics.CollisionAPI.Apply(prim)
+        if spec.kind == "mesh":
+            # a static triangle mesh (no rigid body): concave shapes stay concave
+            UsdPhysics.MeshCollisionAPI.Apply(prim).CreateApproximationAttr("none")
         # the same offsets as props, so a prop rests flush on a table obstacle
         physx = PhysxSchema.PhysxCollisionAPI.Apply(prim)
         physx.CreateRestOffsetAttr(GRASP_REST_OFFSET_M)
