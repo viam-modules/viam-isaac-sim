@@ -1912,8 +1912,10 @@ class SimManager:
             # anything that fails part way (a removal, a spawn, the reset) is
             # rolled back below; the props it had already removed stay gone,
             # so the next update re-applies
+            stage_touched = False  # a removal or a completed spawn to undo
             try:
                 for name in removed | changed:
+                    stage_touched = True
                     self._remove_prop(name)
                     self._prop_specs.pop(name, None)
                     self._mock_prop_poses.pop(name, None)
@@ -1924,6 +1926,7 @@ class SimManager:
                         self._mock_body_for_prop(specs[name])
                     else:
                         self._spawn_prop(specs[name])
+                    stage_touched = True
                 if not self.mock:
                     self._reset_world()
             except BaseException:
@@ -1938,13 +1941,17 @@ class SimManager:
                         LOGGER.exception("could not clean up prop %r", name)
                     self._prop_specs.pop(name, None)
                     self._mock_prop_poses.pop(name, None)
-                if not self.mock:
+                if stage_touched and not self.mock:
                     # a spawned rigid body was already parsed into PhysX;
                     # deleting its prim leaves the tensor views (built at the
                     # last reset) out of step with the scene, and every later
                     # velocity read fails. Rebuild them as the success path does.
                     try:
-                        self._reset_world()
+                        if not self._reset_world():
+                            LOGGER.warning(
+                                "props rollback: the world reset was skipped (nested in "
+                                "another reset); physics views may still be stale"
+                            )
                     except Exception:
                         LOGGER.exception("world reset after props rollback failed")
                 raise

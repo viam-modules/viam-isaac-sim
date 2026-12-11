@@ -222,6 +222,8 @@ python examples/bench_sweep.py <machine-address> runs/perf/my-run
 
 `examples/batch_picks.py --perf` adds the same whole-run block to a scripted-pick batch.
 
+Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back.
+
 The world supports low-level `DoCommand` operations for pre-created props. Use
 `set_prop_pose` to place a prop at a specific world pose:
 
