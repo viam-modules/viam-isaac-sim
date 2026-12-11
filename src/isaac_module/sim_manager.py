@@ -1938,6 +1938,15 @@ class SimManager:
                         LOGGER.exception("could not clean up prop %r", name)
                     self._prop_specs.pop(name, None)
                     self._mock_prop_poses.pop(name, None)
+                if not self.mock:
+                    # a spawned rigid body was already parsed into PhysX;
+                    # deleting its prim leaves the tensor views (built at the
+                    # last reset) out of step with the scene, and every later
+                    # velocity read fails. Rebuild them as the success path does.
+                    try:
+                        self._reset_world()
+                    except Exception:
+                        LOGGER.exception("world reset after props rollback failed")
                 raise
 
         start = time.perf_counter()
