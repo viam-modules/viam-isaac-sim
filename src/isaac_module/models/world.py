@@ -61,6 +61,9 @@ Attributes:
                                        "visual_material": "wood"|"brushed_metal",
                                        "usd_path" (for type usd),
                                        "mass" (kg, dynamic props),
+                                       "ccd": true|"speculative"|"swept" (off by
+                                       default; for props that fall onto a
+                                       mesh obstacle),
                                        "buoyancy": true | {...} (the prop floats
                                        on the world's water; see
                                        bodies.BuoyancySpec for the block),
@@ -137,8 +140,9 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, Self
+from typing import Any, ClassVar, Self
 
+from google.protobuf import json_format
 from viam.components.generic import Generic
 from viam.logging import getLogger
 from viam.proto.app.robot import ComponentConfig
@@ -158,6 +162,7 @@ from ..sim_manager import (
     RENDER_QUALITY_PRESETS,
     SimConfig,
     SimManager,
+    normalised_prop,
     validate_kit_settings,
     validate_rendering_dt,
 )
@@ -169,6 +174,16 @@ from ..world_state import (
 )
 
 LOGGER = getLogger("viam-isaac-sim.world")
+
+
+def _props_with_nulls(config: ComponentConfig, attrs: dict[str, Any]) -> list[dict[str, Any]]:
+    """The props list with JSON nulls kept as None: struct_to_dict turns a null
+    into 0, which would make `"size": null` a zero-size cube instead of the
+    default, and `"mass": null` or `"ccd": null` a refusal."""
+    field = config.attributes.fields.get("props")
+    if field is None or field.WhichOneof("kind") != "list_value":
+        return [dict(p) for p in attrs.get("props", [])]
+    return [normalised_prop(p) for p in json_format.MessageToDict(field)]
 
 
 @dataclass(frozen=True)
@@ -291,7 +306,7 @@ class IsaacWorld(Generic, EasyResource):
             livestream_public_ip=str(attrs.get("livestream_public_ip", "")),
             livestream_width=int(attrs.get("livestream_width", 1280)),
             livestream_height=int(attrs.get("livestream_height", 720)),
-            props=[dict(p) for p in attrs.get("props", [])],
+            props=_props_with_nulls(config, attrs),
             isaac_default_environment=bool(attrs.get("isaac_default_environment", True)),
             water=dict(attrs["water"]) if attrs.get("water") is not None else None,
         )
