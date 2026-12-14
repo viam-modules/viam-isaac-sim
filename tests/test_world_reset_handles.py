@@ -15,6 +15,8 @@ wiring in `create_spawner` is caught by test_spawner.py, not here.
 """
 
 import asyncio
+import importlib
+import pkgutil
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -24,17 +26,26 @@ import pytest
 from viam.proto.app.robot import ComponentConfig
 from viam.utils import dict_to_struct
 
+import isaac_module
 from isaac_module.force_torque import ForceTorqueHandle, ForceTorqueSpec
 from isaac_module.models.arm import IsaacArm
 from isaac_module.models.force_torque import IsaacForceTorque
 from isaac_module.models.gripper import IsaacGripper
+from isaac_module.photo_eye import (
+    IsaacPhotoEyeHandle,
+    MockPhotoEyeHandle,
+    PhotoEyeHandle,
+)
 from isaac_module.range_sensor import IsaacRangeSensorHandle
+from isaac_module.scale import MockScaleHandle, ScaleHandle
 from isaac_module.sim_manager import (
     IsaacArmHandle,
     IsaacBaseHandle,
     IsaacNativeSuctionGripperHandle,
     IsaacSuctionGripperHandle,
+    MockSuctionGripperHandle,
     SimManager,
+    SuctionGripperHandle,
     SwerveBaseHandle,
 )
 from isaac_module.spawner import Spawner, SpawnerHandle, parse_config
@@ -350,11 +361,63 @@ def add_suctions(r, monkeypatch):
 # 1. Reset dispatch
 # ---------------------------------------------------------------------------
 
-# which phases each handle type defines: the dispatcher must call exactly those
-BEFORE_AND_AFTER = ("force_torque", "scale", "spawner", "photo_eye", "wheeled", "swerve")
-AFTER_ONLY: tuple = ()
-BEFORE_ONLY = ("suction_weld", "suction_native")
-NO_HOOKS = ("range_sensor", "arm")
+# The reset contract: every class that defines a world-reset hook, mapped to
+# (before_world_reset, on_world_reset). test_every_class_with_a_reset_hook_is_classified
+# finds the classes by walking the package, so a new one fails until it is listed here.
+HOOKS = {
+    ForceTorqueHandle: (True, True),
+    ScaleHandle: (True, True),
+    MockScaleHandle: (True, True),
+    IsaacPhotoEyeHandle: (True, True),
+    IsaacBaseHandle: (True, True),
+    SwerveBaseHandle: (True, True),
+    SpawnerHandle: (True, True),
+    Spawner: (True, True),
+    PhotoEyeHandle: (False, True),
+    MockPhotoEyeHandle: (False, True),
+    SuctionGripperHandle: (True, False),
+    MockSuctionGripperHandle: (True, False),
+    IsaacSuctionGripperHandle: (True, False),
+    IsaacNativeSuctionGripperHandle: (True, False),
+}
+
+# Classes in HOOKS that the Isaac-mode rig does not hold, and why.
+NOT_IN_RIG = {
+    Spawner: "the core SpawnerHandle delegates to",
+    PhotoEyeHandle: "base class of the photo_eye handles",
+    SuctionGripperHandle: "base class of the suction handles",
+    MockPhotoEyeHandle: "mock mode",
+    MockScaleHandle: "mock mode",
+    MockSuctionGripperHandle: "mock mode",
+}
+
+# Handle types the rig holds on purpose that have no reset hook: the dispatcher
+# must not call anything on them (the arm's gains are re-applied by the dispatcher).
+NO_HOOK_TYPES = (IsaacArmHandle, IsaacRangeSensorHandle)
+
+
+def phases(handle):
+    """(before, after) hook flags the contract gives this handle's class."""
+    return HOOKS.get(type(handle), (False, False))
+
+
+def classes_with_reset_hooks():
+    """{class: (before, after)} for every class under isaac_module that has a
+    world-reset hook, own or inherited. A module that fails to import fails the
+    caller, so an Isaac-only module cannot hide its classes."""
+    def fail(name):
+        raise ImportError(f"cannot import {name}")
+
+    found = {}
+    walked = pkgutil.walk_packages(isaac_module.__path__, "isaac_module.", onerror=fail)
+    for info in walked:
+        module = importlib.import_module(info.name)
+        for cls in vars(module).values():
+            if isinstance(cls, type) and cls.__module__ == module.__name__:
+                before, after = hasattr(cls, "before_world_reset"), hasattr(cls, "on_world_reset")
+                if before or after:
+                    found[cls] = (before, after)
+    return found
 
 
 def build_everything(r, monkeypatch):
@@ -390,37 +453,36 @@ def build_everything(r, monkeypatch):
     )
 
 
-def test_each_handle_type_defines_the_hooks_the_dispatch_relies_on(rig, monkeypatch):
+def test_every_class_with_a_reset_hook_is_classified():
+    found = classes_with_reset_hooks()
+    unclassified = sorted(c.__qualname__ for c in found.keys() - HOOKS.keys())
+    stale = sorted(c.__qualname__ for c in HOOKS.keys() - found.keys())
+    changed = sorted(c.__qualname__ for c in found.keys() & HOOKS.keys() if found[c] != HOOKS[c])
+    assert not unclassified, f"classes with a reset hook that are not in HOOKS: {unclassified}"
+    assert not stale, f"classes in HOOKS with no reset hook: {stale}"
+    assert not changed, f"classes whose hooks differ from HOOKS: {changed}"
+
+
+def test_the_rig_holds_every_hook_class_the_contract_lists(rig, monkeypatch):
     s = build_everything(rig, monkeypatch)
-    for label in BEFORE_AND_AFTER:
-        h = s.handles[label]
-        assert hasattr(h, "before_world_reset") and hasattr(h, "on_world_reset"), label
-    for label in AFTER_ONLY:
-        h = s.handles[label]
-        assert hasattr(h, "on_world_reset") and not hasattr(h, "before_world_reset"), label
-    for label in BEFORE_ONLY:
-        h = s.handles[label]
-        assert hasattr(h, "before_world_reset") and not hasattr(h, "on_world_reset"), label
-    for label in NO_HOOKS:
-        h = s.handles[label]
-        assert not hasattr(h, "before_world_reset") and not hasattr(h, "on_world_reset"), label
+    expected = (HOOKS.keys() - NOT_IN_RIG.keys()) | set(NO_HOOK_TYPES)
+    held = {type(h) for h in s.handles.values()}
+    assert held == expected, (
+        f"not held: {sorted(c.__qualname__ for c in expected - held)}; "
+        f"held but unlisted: {sorted(c.__qualname__ for c in held - expected)}"
+    )
 
 
 @pytest.mark.parametrize("user", [False, True])
 def test_reset_world_calls_every_hook_once_with_the_right_user(rig, monkeypatch, user):
-    build_everything(rig, monkeypatch)
+    s = build_everything(rig, monkeypatch)
     epoch = rig.m._reset_epoch
     rig.m._reset_world(user=user)
 
-    for label in BEFORE_AND_AFTER:
-        assert rig.log.calls(label, "before") == [user], label
-        assert rig.log.calls(label, "after") == [user], label
-    for label in AFTER_ONLY:
-        assert rig.log.calls(label, "before") == [] and rig.log.calls(label, "after") == [user], label
-    for label in BEFORE_ONLY:
-        assert rig.log.calls(label, "before") == [user] and rig.log.calls(label, "after") == [], label
-    for label in NO_HOOKS:
-        assert rig.log.calls(label, "before") == [] and rig.log.calls(label, "after") == [], label
+    for label, handle in s.handles.items():
+        before, after = phases(handle)
+        assert rig.log.calls(label, "before") == ([user] if before else []), label
+        assert rig.log.calls(label, "after") == ([user] if after else []), label
 
     # before-hooks, then world.reset() exactly once, then after-hooks
     events = rig.log.events
@@ -428,8 +490,10 @@ def test_reset_world_calls_every_hook_once_with_the_right_user(rig, monkeypatch,
     assert events.count(("world", "reset", None)) == 1
     assert all(e[0] == "before" for e in events[:reset_at] if e[0] in ("before", "after"))
     assert all(e[0] != "before" for e in events[reset_at + 1:])
-    assert {e[1] for e in events[:reset_at] if e[0] == "before"} == set(BEFORE_AND_AFTER + BEFORE_ONLY)
-    assert {e[1] for e in events[reset_at + 1:] if e[0] == "after"} == set(BEFORE_AND_AFTER + AFTER_ONLY)
+    with_before = {label for label, h in s.handles.items() if phases(h)[0]}
+    with_after = {label for label, h in s.handles.items() if phases(h)[1]}
+    assert {e[1] for e in events[:reset_at] if e[0] == "before"} == with_before
+    assert {e[1] for e in events[reset_at + 1:] if e[0] == "after"} == with_after
 
     # the arm's gains: each arm re-looks-up its DOFs, then (a separate pass) re-applies gains
     arm_events = [e[1] for e in events if e[0] == "arm"]
