@@ -27,7 +27,8 @@ commit given, expands its xacro, and converts it with `viam kinematics convert`.
   link down through its fingers.
 - A link's visual meshes are merged into one GLB in the frame of the link's
   collision geometry, in meters, with the description's material color on a
-  mesh that has none, and decimated to at most 10,000 triangles.
+  mesh that has none, and decimated toward 10,000 triangles. Only its dense
+  parts are decimated, so a link can stay somewhat above that.
 - Collision meshes are rewritten as binary STL with the description's origin
   and scale applied, and decimated to at most 2,000 triangles.
 - `ur5e` and `ur20` have a base link turned half a turn about z ahead of the

@@ -255,8 +255,16 @@ def _capped(scene, cap: int):
     total = _faces(scene)
     if total <= cap:
         return scene
+    # Share the cap out smallest part first, so a part that is already coarse
+    # (a tube of a few dozen long triangles) keeps every face and the dense
+    # parts take the whole reduction: decimating a coarse part tears it open.
+    targets, budget = {}, cap
+    parts = sorted(scene.geometry.items(), key=lambda item: len(item[1].faces))
+    for left, (key, geometry) in zip(range(len(parts), 0, -1), parts):
+        targets[key] = min(len(geometry.faces), budget // left)
+        budget -= targets[key]
     for key, geometry in list(scene.geometry.items()):
-        target = max(int(len(geometry.faces) * cap / total), 4)
+        target = max(targets[key], 4)
         if target < len(geometry.faces):
             # A DAE splits its vertices along normal and texture seams, and
             # decimating split vertices tears holes: weld them by position first.
