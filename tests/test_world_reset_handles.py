@@ -1,22 +1,22 @@
-"""Cross-feature tests for the RC6 stack: behaviour no single feature PR could
-hold because it spans several of them (the shared world-reset dispatch, the
-model registry, mounted sensors, a suction cup beside a force_torque sensor).
+"""World reset across the real handles: each handle type defines the reset hooks
+the dispatcher relies on, `_reset_world` calls every hook once around one
+`world.reset()` with the right `user`, a failed reset recovers, an obstacle
+edit does not reset the world, and a suction cup beside a force_torque sensor
+survives a reset.
+
+Complements test_world_reset_hook.py, which tests the dispatcher's semantics
+against a minimal fake `_Hook`; this file uses the real handle classes.
 
 Everything runs offline: the mock manager, or the Isaac handles over fakes of
 the world, the physics views and the PhysX scene query, as the per-feature
-tests do. Each handle here is the real class; only Isaac is faked.
+tests do. Each handle here is the real class; only Isaac is faked. The
+spawner's `in_reset` wiring is rebuilt by hand in `add_spawner`, so a broken
+wiring in `create_spawner` is caught by test_spawner.py, not here.
 """
 
-import ast
 import asyncio
-import importlib
-import json
-import math
-import re
 import threading
-from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -24,15 +24,11 @@ import pytest
 from viam.proto.app.robot import ComponentConfig
 from viam.utils import dict_to_struct
 
-from isaac_module import sim_manager
 from isaac_module.force_torque import ForceTorqueHandle, ForceTorqueSpec
 from isaac_module.models.arm import IsaacArm
 from isaac_module.models.force_torque import IsaacForceTorque
 from isaac_module.models.gripper import IsaacGripper
-from isaac_module.models.photo_eye import IsaacPhotoEye
-from isaac_module.models.range_sensor import IsaacRangeSensor
 from isaac_module.range_sensor import IsaacRangeSensorHandle
-from isaac_module.scale import MAX_MISSED_STEPS
 from isaac_module.sim_manager import (
     IsaacArmHandle,
     IsaacBaseHandle,
@@ -41,12 +37,10 @@ from isaac_module.sim_manager import (
     SimManager,
     SwerveBaseHandle,
 )
-from isaac_module.spatial import quat_rotate
 from isaac_module.spawner import Spawner, SpawnerHandle, parse_config
 from isaac_module.swerve import SwerveDrive, SwerveModule
 from isaac_module.wheeled import DiffGoal
 
-ROOT = Path(__file__).resolve().parent.parent
 DT = 1.0 / 60.0
 G = 9.81
 UR = ["shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
@@ -692,77 +686,6 @@ def test_an_obstacle_edit_marks_the_scale_stale_and_does_not_reset_the_world(rig
     assert s.arm._target == [0.1] * 6
 
 
-# ---------------------------------------------------------------------------
-# 4. Model registry consistency: models/__init__.py, meta.json, README
-# ---------------------------------------------------------------------------
-
-
-def registered_models():
-    """{model triple: api} for every model the package registers, read from the
-    import list in models/__init__.py (another test importing a submodule
-    directly does not make it a registered model)."""
-    tree = ast.parse((ROOT / "src/isaac_module/models/__init__.py").read_text())
-    names = [a.name for node in tree.body if isinstance(node, ast.ImportFrom) and node.level == 1
-             for a in node.names]
-    out = {}
-    for name in names:
-        module = importlib.import_module(f"isaac_module.models.{name}")
-        for obj in vars(module).values():
-            if isinstance(obj, type) and obj.__module__ == module.__name__ and hasattr(obj, "MODEL"):
-                out[str(obj.MODEL)] = str(obj.API)
-    return out
-
-
-def meta_models():
-    meta = json.loads((ROOT / "meta.json").read_text())
-    return meta["models"]
-
-
-def readme_models():
-    """{model: api} from the `## Models` table (other README tables name MuJoCo models)."""
-    text = (ROOT / "README.md").read_text()
-    section = text.split("\n## Models", 1)[1].split("\n## ", 1)[0]
-    rows = re.findall(r"^\| `(viam-labs:isaac-sim:[^`]+)` \| `([^`]+)` \|", section, re.MULTILINE)
-    assert len({model for model, _ in rows}) == len(rows), "a model is listed twice in the README table"
-    return dict(rows)
-
-
-def test_registered_models_are_found():
-    registered = registered_models()
-    assert len(registered) >= 14
-    assert "viam-labs:isaac-sim:photo_eye" in registered
-    assert registered["viam-labs:isaac-sim:photo_eye"] == "rdk:component:sensor"
-
-
-def test_every_registered_model_is_in_meta_json_and_vice_versa():
-    registered = registered_models()
-    meta = {m["model"]: m for m in meta_models()}
-    assert len(meta) == len(meta_models()), "a model is listed twice in meta.json"
-    assert set(meta) == set(registered), (
-        f"only registered: {sorted(set(registered) - set(meta))}; only in meta.json: {sorted(set(meta) - set(registered))}"
-    )
-    for model, entry in meta.items():
-        assert entry["api"] == registered[model], model
-        description = entry.get("short_description", "")
-        assert description.strip(), f"{model} has no short_description"
-        assert len(description) <= 100, f"{model}: short_description is {len(description)} characters (limit 100)"
-
-
-def test_every_registered_model_is_in_the_readme_table_and_vice_versa():
-    registered = registered_models()
-    table = readme_models()
-    assert set(table) == set(registered), (
-        f"only registered: {sorted(set(registered) - set(table))}; only in README: {sorted(set(table) - set(registered))}"
-    )
-    for model, api in table.items():
-        assert api == registered[model].split(":")[-1], model  # the README names the API's subtype
-
-
-# ---------------------------------------------------------------------------
-# 5. Sensors mounted on a wheeled base
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
 def mock_manager(monkeypatch):
     m = SimManager()
@@ -772,70 +695,6 @@ def mock_manager(monkeypatch):
     m.run = lambda fn, timeout=30.0: fn()
     monkeypatch.setattr(SimManager, "_instance", m)
     return m
-
-
-def frame_config(name, parent, translation=(60, 0, 20), yaw_deg=None, **attrs):
-    cfg = ComponentConfig(name=name, attributes=dict_to_struct({"world": "w", **attrs}))
-    cfg.frame.parent = parent
-    cfg.frame.translation.x, cfg.frame.translation.y, cfg.frame.translation.z = translation
-    if yaw_deg is not None:
-        half = math.radians(yaw_deg) / 2
-        q = cfg.frame.orientation.quaternion
-        q.w, q.x, q.y, q.z = math.cos(half), 0.0, 0.0, math.sin(half)
-    return cfg
-
-
-def axis_of(quat):
-    return quat_rotate(quat, (1.0, 0.0, 0.0))
-
-
-@pytest.mark.parametrize(
-    "base_attrs, link",
-    [
-        ({"asset": "jetbot"}, "chassis"),
-        ({"asset": "jackal"}, "base_link"),
-        ({"prim_path": "/World/tank", "chassis_link": "body"}, "body"),
-    ],
-)
-def test_range_sensor_and_photo_eye_on_a_wheeled_base_mount_on_the_chassis_link(mock_manager, base_attrs, link):
-    mock_manager.create_base("rover", base_attrs)
-    root = base_attrs.get("prim_path", "/World/rover")
-    chassis = f"{root}/{link}"
-    assert mock_manager.base_mount_prim("rover") == chassis
-
-    ranger = IsaacRangeSensor.new(frame_config("front-range", "rover", cone_deg=0), {})
-    assert ranger._handle.spec.parent_prim == chassis
-    assert ranger._handle.spec.local_position == pytest.approx((0.06, 0.0, 0.02))
-    assert axis_of(ranger._handle.spec.local_orientation_wxyz) == pytest.approx((1.0, 0.0, 0.0))  # +X forward
-
-    eye = IsaacPhotoEye.new(frame_config("side-eye", "rover", translation=(0, 100, 30), range_m=0.4), {})
-    beam = eye._handle.spec.beam
-    assert beam.parent_prim == chassis
-    assert eye._handle.spec.exclude_mount is True  # the eye never sees its own base
-    assert beam.local_position == pytest.approx((0.0, 0.1, 0.03))
-    assert axis_of(beam.local_orientation_wxyz) == pytest.approx((1.0, 0.0, 0.0))
-
-
-def test_a_yawed_frame_turns_both_sensors_in_the_chassis_axes(mock_manager):
-    mock_manager.create_base("rover", {"asset": "jetbot"})
-    ranger = IsaacRangeSensor.new(frame_config("left-range", "rover", yaw_deg=90, cone_deg=0), {})
-    eye = IsaacPhotoEye.new(frame_config("left-eye", "rover", yaw_deg=90), {})
-    for quat in (ranger._handle.spec.local_orientation_wxyz, eye._handle.spec.beam.local_orientation_wxyz):
-        assert axis_of(quat) == pytest.approx((0.0, 1.0, 0.0), abs=1e-6)  # +Y is the chassis' left
-
-
-def test_both_sensors_depend_on_the_base_and_the_world():
-    for model, name in ((IsaacRangeSensor, "r"), (IsaacPhotoEye, "e")):
-        required, _ = model.validate_config(frame_config(name, "rover"))
-        assert list(required) == ["w", "rover"]
-
-
-def test_a_base_with_no_moving_body_is_an_error_for_both_sensors(mock_manager):
-    mock_manager.create_base("bare", {"prim_path": "/World/bare"})
-    with pytest.raises(ValueError, match="chassis_link"):
-        IsaacRangeSensor.new(frame_config("r", "bare"), {})
-    with pytest.raises(ValueError, match="chassis_link"):
-        IsaacPhotoEye.new(frame_config("e", "bare"), {})
 
 
 # ---------------------------------------------------------------------------
