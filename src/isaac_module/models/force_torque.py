@@ -122,6 +122,7 @@ class IsaacForceTorque(Sensor, EasyResource):
         self._handle = SimManager.get().create_force_torque(
             self.name, _attrs(config)
         )
+        SimManager.get().attached(self, config, dependencies)
 
     def _h(self) -> ForceTorqueHandle:
         if self._handle is None:

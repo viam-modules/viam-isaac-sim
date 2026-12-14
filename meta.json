@@ -72,7 +72,7 @@
     {
       "model": "viam-labs:isaac-sim:obstacle",
       "api": "rdk:component:generic",
-      "short_description": "A fixed box, sphere or capsule that both Isaac Sim and Viam's motion planner see"
+      "short_description": "A fixed box, sphere, capsule or mesh that both Isaac Sim and Viam's motion planner see"
     }
   ],
   "entrypoint": "run.sh",

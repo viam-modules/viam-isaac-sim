@@ -8,6 +8,7 @@ def test_empty_window_reports_zeros():
         "real_time_factor": 0.0,
         "step_ms": 0.0,
         "loop_ms": 0.0,
+        "tasks_ms": 0.0,
         "render_hz": 0.0,
     }
 

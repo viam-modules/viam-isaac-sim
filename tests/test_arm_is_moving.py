@@ -529,4 +529,6 @@ def test_stream_step_never_outruns_velocity_limit(world):
         {},
     )
     assert arm._max_step_rad == pytest.approx(math.radians(10.0) / 50.0)
+    # the cached handle takes the new limit instead of keeping the old one
+    assert arm._handle._max_joint_rad_s == pytest.approx(math.radians(10.0))
     assert _arm(world)._max_step_rad == pytest.approx(math.radians(2.0))

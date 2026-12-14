@@ -90,6 +90,7 @@ class IsaacScale(Sensor, EasyResource):
                 json.dumps(spec.geometry_mm()),
             )
         self._handle = SimManager.get().create_scale(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     async def close(self) -> None:
         handle, self._handle = self._handle, None

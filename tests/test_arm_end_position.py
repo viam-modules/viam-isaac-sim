@@ -56,6 +56,8 @@ def test_spawn_gives_the_handle_the_frame_pose_without_the_usd_yaw_offset(
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
+    manager._attached = {}
     manager._shared_bases = []
     manager._resolve_usd = lambda a: ("/fake/arm.usd", KNOWN_ASSETS[a["asset"]])
     manager._require_prim = lambda path: None
@@ -156,6 +158,8 @@ def test_create_arm_wires_link_base_for_urdf_and_shared_arms(monkeypatch):
     manager = object.__new__(SimManager)
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
+    manager._attached = {}
     manager._shared_bases = []
     manager._require_prim = lambda path: None
     manager._isaac = SimpleNamespace(

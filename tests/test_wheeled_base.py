@@ -197,7 +197,7 @@ class RecordingHandle:
 def _base(monkeypatch, attrs, handle=None):
     handle = handle or RecordingHandle()
     monkeypatch.setattr(
-        SimManager, "get", classmethod(lambda cls: SimpleNamespace(create_base=lambda n, a: handle))
+        SimManager, "get", classmethod(lambda cls: SimpleNamespace(create_base=lambda n, a: handle, attached=lambda *a: None))
     )
     base = IsaacBase("b")
     base.reconfigure(

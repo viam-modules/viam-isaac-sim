@@ -95,6 +95,7 @@ class IsaacMotor(Motor, EasyResource):
         attrs = get_attrs(config)
         self._attrs = attrs
         self._handle = SimManager.get().create_motor(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     def _h(self) -> MotorHandle:
         if self._handle is None:

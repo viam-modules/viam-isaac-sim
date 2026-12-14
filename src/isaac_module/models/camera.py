@@ -36,8 +36,8 @@ Attributes:
   standard frame                  - preferred placement; conflicting legacy
                                     pose attributes are rejected
 
-Frame-derived pose, target, fov_deg, and near_clip_m changes apply live between
-episodes. prim_path, parent_prim, width, and height changes require a module
+Frame-derived pose, target, fov_deg, near_clip_m, width, and height changes
+apply live between episodes. prim_path and parent_prim changes require a module
 restart.
 """
 
@@ -45,6 +45,7 @@ import asyncio
 from io import BytesIO
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from google.protobuf.timestamp_pb2 import Timestamp
 from typing_extensions import Self
 from viam.components.camera import Camera
 from viam.media.video import CameraMimeType, NamedImage, ViamImage
@@ -144,6 +145,7 @@ class IsaacCamera(Camera, EasyResource):
         depth_first = bool(attrs.pop("depth_first", False))
         # create_camera may raise (restart required); only commit state after it
         self._handle = SimManager.get().create_camera(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
         self._max_depth_m = float(max_depth) if max_depth is not None else None
         self._depth = bool(attrs.get("depth", False))
         self._depth_first = depth_first
@@ -199,7 +201,11 @@ class IsaacCamera(Camera, EasyResource):
         self, *, filter_source_names: Optional[Sequence[str]] = None, **kwargs
     ) -> Tuple[List[NamedImage], ResponseMetadata]:
         images = await asyncio.to_thread(self._named_images, filter_source_names)
-        return images, ResponseMetadata()
+        # rdk's collector stores captured_at as time_received, so an unset value lands as the
+        # epoch; stamped after the read because the render precedes the request.
+        captured_at = Timestamp()
+        captured_at.GetCurrentTime()
+        return images, ResponseMetadata(captured_at=captured_at)
 
     def _point_cloud(self) -> bytes:
         handle = self._h()

@@ -81,6 +81,7 @@ class IsaacMovementSensor(MovementSensor, EasyResource):
         attrs = get_attrs(config)
         self._attrs = attrs
         self._handle = SimManager.get().create_movement_sensor(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     def _h(self) -> MovementSensorHandle:
         if self._handle is None:

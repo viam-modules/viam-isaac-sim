@@ -166,6 +166,7 @@ class IsaacBase(Base, EasyResource):
         if wheeled is not None and configure is not None:
             # the handle is cached across reconfigures: hand it what may have changed
             configure(wheeled["closed_loop"], self._turning_radius)
+        SimManager.get().attached(self, config, dependencies)
 
     async def close(self) -> None:
         """End any running move and stop the base."""

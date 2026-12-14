@@ -75,6 +75,7 @@ class IsaacSpawner(Sensor, EasyResource):
         attrs = get_attrs(config)
         # create_spawner rebuilds the spawner: its parcels return to the pool
         self._handle = SimManager.get().create_spawner(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
 
     def _h(self) -> SpawnerHandle:
         if self._handle is None:

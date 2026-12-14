@@ -59,6 +59,8 @@ def _spawn(monkeypatch, attrs, nested=False):
     manager._in_reset = nested
     manager._arm_articulations = {}
     manager._arm_usd_owners = {}
+    manager._arm_usd_spawns = {}
+    manager._attached = {}
     manager._shared_bases = []
     manager._resolve_usd = lambda a: (
         "/fake/arm.usd",

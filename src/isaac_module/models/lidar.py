@@ -96,6 +96,7 @@ class IsaacLidar(Camera, EasyResource):
         max_r = attrs.pop("max_range_m", None)
         # create_lidar may raise (restart required); only commit state after it
         self._handle = SimManager.get().create_lidar(self.name, attrs)
+        SimManager.get().attached(self, config, dependencies)
         self._min_range_m = min_r
         self._max_range_m = float(max_r) if max_r is not None else None
 
