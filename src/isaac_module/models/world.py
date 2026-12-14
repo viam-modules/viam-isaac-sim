@@ -61,9 +61,11 @@ Attributes:
                                        "visual_material": "wood"|"brushed_metal",
                                        "usd_path" (for type usd),
                                        "mass" (kg, dynamic props),
-                                       "ccd": true|"speculative"|"swept" (off by
-                                       default; for props that fall onto a
-                                       mesh obstacle),
+                                       "ccd": true|false|"speculative"|"swept"
+                                       (continuous collision detection, off by
+                                       default; set it on props that fall onto
+                                       a mesh obstacle, which has no
+                                       thickness; see the README),
                                        "buoyancy": true | {...} (the prop floats
                                        on the world's water; see
                                        bodies.BuoyancySpec for the block),
