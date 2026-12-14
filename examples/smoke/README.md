@@ -82,7 +82,9 @@ uv run python examples/smoke/smoke.py <address> --label 0.0.8-rc2
 ```
 
 The key and key id are read from the environment (or `--api-key-id` and
-`--api-key`) and are never printed. Prefer the environment, because argv shows
+`--api-key`). The script never prints them: the key id must be a UUID and is
+checked before any SDK call, so swapped variables are rejected with a fixed
+message that does not echo either value. Prefer the environment, because argv shows
 in process listings. `--label` is printed in the first line of the run, so a log
 says what it tested. `--only id,id` runs a subset, `--list` lists the ids,
 `--disable-webrtc` dials directly (for a viam-server on localhost) and
@@ -90,7 +92,10 @@ says what it tested. `--only id,id` runs a subset, `--list` lists the ids,
 first Isaac boot is slow).
 
 Exit code: 0 if no check failed (SKIP does not fail), 1 if a check failed, 2 if
-the run could not start.
+the run could not start (bad arguments, no connection, the world did not boot,
+the run was interrupted). A setup failure prints only the exception type, since
+its message can carry the machine address. Before committing a run log, still
+read it for the address: the SDK can log it.
 
 ### Pinning the module version
 
@@ -131,17 +136,44 @@ cloud config. It needs the part id and a key with write access to the part:
 uv run python examples/smoke/smoke.py <address> --with-config-edits --part-id <part id>
 ```
 
-It reads the part's current config from the cloud (not `smoke.json`, so the
-version pin survives), adds one small cube prop (`smoke-probe`) to `sim-world`,
-and waits up to 90 s for the prop to appear, every component to answer, and the
-world's `perf_totals.loops` counter to be higher than before (it is never reset
-while Kit lives, so a fall means Kit restarted). It then pushes the config it
-read back, in a `finally`, waits for the prop to go and resets the world. If the
-run is killed between the two pushes, the prop stays in the cloud config; the
-next run refuses to start and tells you.
+It reads the part's current config text from the cloud (not `smoke.json`, so
+the version pin survives), adds one small cube prop (`smoke-probe`) to
+`sim-world`, and waits up to 90 s for the prop to appear, every component the
+script reads (the world, arm, cup, wrist-ft, scale, eye, range, feed, odo,
+jetbot and camera) to answer, and the world's `perf_totals.loops` counter to
+rise. The counter is sampled on every poll; it is never reset while Kit lives,
+so any fall means Kit restarted.
+
+It then puts the config back, in a `finally`:
+
+- The first push is inside the `try`, so a push that timed out after
+  the server applied it is still undone.
+- The original text read at the start is pushed back, overwriting any edit made
+  to the part while the check ran. A failed push is retried a few times with a
+  growing pause.
+- The config is read back and compared with the original. Only a matching
+  read-back is reported as restored. If it never matches, the check FAILs with a
+  line saying the part's cloud config may still contain `smoke-probe`; fix it by
+  hand by deleting that prop from `sim-world` in the part's config.
+- SIGTERM (`timeout`, `kill`) cancels the run the way Ctrl-C does, so the
+  restore still runs. SIGKILL cannot be handled.
+- If the part's `robot_config_json` is empty, the check SKIPs and pushes nothing,
+  since an approximation of the config is not restored exactly.
+
+After the config is restored the check waits for the prop to go and resets the
+world.
+
+A run killed between the two pushes (SIGKILL, power loss) leaves the prop in the
+cloud config. A normal run does not notice it. Only a run with
+`--with-config-edits` does, as a FAIL of `live-reconfigure` after every other
+check has run. To recover, delete the `smoke-probe` prop from `sim-world`'s
+`props` in the part's config.
 
 ## What this cell does not cover
 
+- `world-reset` in a full run does not test the cube's return to the scale: the
+  previous check has already left the cube on it, so only the arm's return and
+  the photo-eye count are exercised. Known; inherited from the rc6 harness.
 - The weld suction backend (covered offline), the swerve base (covered offline)
   and the default Isaac environment only.
 - Props with `"size": null`, and mesh obstacles with `ccd`, which are waiting
