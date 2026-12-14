@@ -9,7 +9,9 @@ import importlib.util
 import inspect
 import json
 import math
+import os
 import re
+import signal
 import sys
 import threading
 from pathlib import Path
@@ -274,10 +276,13 @@ def test_only_rejects_unknown_ids_and_a_run_needs_credentials(capsys, monkeypatc
     monkeypatch.delenv("VIAM_API_KEY", raising=False)
     monkeypatch.delenv("VIAM_API_KEY_ID", raising=False)
     assert script.main(["somewhere"]) == 2  # no credentials: nothing is dialled
-    assert script.main(["somewhere", "--api-key-id", "i", "--api-key", "k", "--with-config-edits"]) == 2  # no --part-id
+    assert script.main(["somewhere", "--api-key-id", KEY_ID, "--api-key", "k", "--with-config-edits"]) == 2  # no --part-id
 
 
 # ---- the live-reconfigure check's pure parts ------------------------------------
+
+
+KEY_ID = "123e4567-e89b-12d3-a456-426614174000"
 
 
 class FakeAppClient:
@@ -331,8 +336,8 @@ def test_with_edited_config_pushes_the_edit_then_the_original_text_verbatim():
         seen.append(json.loads(app.part.robot_config_json))
         return "done"
 
-    assert asyncio.run(script.with_edited_config(app, "part-1", script.add_probe_prop, body)) == "done"
-    assert [p["part_id"] for p in app.pushes] == ["part-1", "part-1"]
+    assert asyncio.run(script.with_edited_config(app, "part-1", script.add_probe_prop, body, backoff_s=0)) == "done"
+    assert [p["part_id"] for p in app.pushes] == ["part-1", "part-1"]  # the edit, then the restore
     assert app.pushes[0]["last_known_update"] == "t0"
     assert seen[0]["components"][0]["attributes"]["props"][0]["name"] == script.PROBE
     assert app.pushes[1]["robot_config_json"] == original and "last_known_update" not in app.pushes[1]
@@ -348,7 +353,7 @@ def test_with_edited_config_restores_when_the_body_fails():
         raise script.CheckFailed("boom")
 
     with pytest.raises(script.CheckFailed):
-        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, body))
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, body, backoff_s=0))
     assert app.part.robot_config_json == original and len(app.pushes) == 2
 
 
@@ -360,7 +365,7 @@ def test_with_edited_config_pushes_nothing_when_the_edit_is_refused():
         raise AssertionError("must not run")
 
     with pytest.raises(ValueError):
-        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, body))
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, body, backoff_s=0))
     assert app.pushes == []
 
 
@@ -450,3 +455,269 @@ def test_odo_reads_the_chassis_link_the_range_sensor_rides():
     assert COMPONENTS["jetbot"]["attributes"]["asset"] == "jetbot"
     # a base without prim_path spawns at /World/<name>; the jetbot asset's chassis link is "chassis"
     assert odo["attributes"]["prim_path"] == "/World/jetbot/chassis"
+
+
+# ---- config restore: failures on the way, and what is reported -------------------
+
+
+class FlakyAppClient(FakeAppClient):
+    """Fails pushes on cue. `raise_after_apply` makes a push store the config and
+    then raise, like a timeout after the server accepted it."""
+
+    def __init__(self, config_text, fail_pushes=(), raise_after_apply=(), ignore_pushes=()):
+        super().__init__(config_text)
+        self.fail_pushes, self.raise_after_apply, self.ignore_pushes = set(fail_pushes), set(raise_after_apply), set(ignore_pushes)
+
+    async def update_robot_part(self, part_id, name, **kwargs):
+        n = len(self.pushes)  # index of this push
+        self.pushes.append({"part_id": part_id, "name": name, **kwargs})
+        if n in self.fail_pushes:
+            raise ConnectionError("push failed")
+        if n not in self.ignore_pushes:
+            self.part.robot_config_json = kwargs["robot_config_json"]
+        if n in self.raise_after_apply:
+            raise TimeoutError("timed out after the server applied it")
+
+
+ORIGINAL = json.dumps({"components": [{"name": "sim-world", "attributes": {"props": []}}]}, indent=1)
+
+
+async def _noop():
+    return None
+
+
+def test_a_push_that_raises_after_it_applied_is_still_restored():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, raise_after_apply={0})
+    with pytest.raises(TimeoutError):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, backoff_s=0))
+    assert app.part.robot_config_json == ORIGINAL
+    assert len(app.pushes) == 2
+
+
+def test_a_failed_restore_push_is_retried_until_it_lands():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, fail_pushes={1, 2})
+    asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=4, backoff_s=0))
+    assert app.part.robot_config_json == ORIGINAL
+    assert len(app.pushes) == 4
+
+
+def test_a_restore_that_never_lands_raises_restore_error():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, fail_pushes={1, 2, 3})
+    with pytest.raises(script.RestoreError):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=3, backoff_s=0))
+    assert json.loads(app.part.robot_config_json)["components"][0]["attributes"]["props"], "the probe is still in the config"
+
+
+def test_a_read_back_that_differs_is_a_restore_error_even_if_the_push_returned():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, ignore_pushes={1, 2, 3})  # the restore pushes return normally and change nothing
+    with pytest.raises(script.RestoreError, match="differs"):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=3, backoff_s=0))
+
+
+@pytest.mark.parametrize("empty", ["", None])
+def test_an_empty_config_text_is_refused_before_any_push(empty):
+    script = smoke_script()
+    app = FakeAppClient(empty)
+    app.part.robot_config = {"components": []}  # the old fallback would have used this
+    with pytest.raises(script.ConfigUnavailable):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop))
+    assert app.pushes == []
+
+
+def _reconfigure_rig(script, app, monkeypatch, prop_exists=False):
+    async def fake_prop_exists(rig, name):
+        return prop_exists
+
+    async def fake_open(options):
+        return SimpleNamespace(app_client=app, close=lambda: None)
+
+    monkeypatch.setattr(script, "prop_exists", fake_prop_exists)
+    monkeypatch.setattr(script, "open_app_client", fake_open)
+    return SimpleNamespace(reconfigure=script.ReconfigureOptions("p", KEY_ID, "k"))
+
+
+def test_the_check_skips_when_the_config_text_is_unavailable(monkeypatch):
+    script = smoke_script()
+    rig = _reconfigure_rig(script, FakeAppClient(""), monkeypatch)
+    with pytest.raises(script.Skipped, match="robot_config_json"):
+        asyncio.run(script.check_live_reconfigure(rig))
+
+
+def test_the_check_fails_loudly_when_the_restore_is_not_confirmed(monkeypatch, capsys):
+    script = smoke_script()
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+
+    async def loops(rig):
+        return 1.0
+
+    async def nothing_dead(rig):
+        return []
+
+    monkeypatch.setattr(script, "world_loops", loops)
+    monkeypatch.setattr(script, "unanswered", nothing_dead)
+    app = FlakyAppClient(ORIGINAL, fail_pushes={1, 2, 3, 4})  # the edit lands; no restore push does
+    rig = _reconfigure_rig(script, app, monkeypatch)
+    seen = []
+
+    async def prop_exists(rig_, name):  # absent for the pre-check, present once the edit is pushed
+        seen.append(name)
+        return len(seen) > 1
+
+    monkeypatch.setattr(script, "prop_exists", prop_exists)
+    with pytest.raises(script.CheckFailed, match="may still contain"):
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert "fix it by hand" in capsys.readouterr().err
+    assert "was pushed back" not in capsys.readouterr().err
+
+
+def test_prop_exists_tells_not_found_from_other_errors():
+    script = smoke_script()
+
+    class World:
+        def __init__(self, exc):
+            self.exc = exc
+
+        async def do_command(self, command):
+            if self.exc:
+                raise self.exc
+            return {}
+
+    assert asyncio.run(script.prop_exists(SimpleNamespace(world=World(None)), "x")) is True
+    assert asyncio.run(script.prop_exists(SimpleNamespace(world=World(ValueError("unknown prop 'x'; have []"))), "x")) is False
+    with pytest.raises(ConnectionError):
+        asyncio.run(script.prop_exists(SimpleNamespace(world=World(ConnectionError("reset by peer"))), "x"))
+
+
+def test_unanswered_probes_the_gripper_too():
+    script = smoke_script()
+
+    async def ok(*a, **k):
+        return {}
+
+    async def dead(*a, **k):
+        raise RuntimeError("down")
+
+    def comp(read=ok):
+        return SimpleNamespace(
+            do_command=ok, get_joint_positions=read, get_readings=read, is_moving=read, get_images=read, is_holding_something=read
+        )
+
+    rig = SimpleNamespace(**{n: comp() for n in ("world", "arm", "ft", "scale", "eye", "ranger", "feed", "odo", "base", "camera")})
+    rig.cup = comp(dead)
+    assert asyncio.run(script.unanswered(rig)) == [script.CUP]
+
+
+def test_sigterm_cancels_the_task_so_finally_blocks_run():
+    script = smoke_script()
+    ran = []
+
+    async def main():
+        script.cancel_on_sigterm()
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.sleep(5)
+        finally:
+            ran.append("finally")
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(main())
+    assert ran == ["finally"]
+
+
+# ---- exit codes and credentials ---------------------------------------------------
+
+
+def test_a_setup_failure_exits_2_and_prints_nothing_from_the_exception(monkeypatch, capsys):
+    script = smoke_script()
+    secret = "SECRET-KEY-VALUE"
+
+    async def boom(*a, **k):
+        raise ConnectionRefusedError(f"cannot reach somewhere.example:8080 with {secret}")
+
+    monkeypatch.setattr(script, "main_async", boom)
+    assert script.main(["somewhere.example:8080", "--api-key-id", KEY_ID, "--api-key", secret]) == 2
+    out = capsys.readouterr()
+    assert "ConnectionRefusedError" in out.out
+    for text in (out.out, out.err):
+        assert secret not in text and "somewhere.example" not in text
+
+
+def test_a_swapped_key_and_key_id_is_never_printed(monkeypatch, capsys):
+    script = smoke_script()
+    secret = "SWAPPED-SECRET-VALUE"
+
+    async def must_not_run(*a, **k):
+        raise AssertionError("the SDK must not be reached")
+
+    monkeypatch.setattr(script, "main_async", must_not_run)
+    assert script.main(["somewhere", "--api-key-id", secret, "--api-key", KEY_ID]) == 2
+    out = capsys.readouterr()
+    assert secret not in out.out + out.err
+    assert "swapped" in out.err
+
+
+def test_the_sdk_raising_with_the_key_in_its_message_prints_nothing_of_it(monkeypatch, capsys):
+    script = smoke_script()
+    secret = "SECRET-KEY-VALUE"
+
+    async def sdk_raises(args, selected, reconfigure):
+        raise ValueError(f"{args.api_key} is not a valid UUID")
+
+    monkeypatch.setattr(script, "main_async", sdk_raises)
+    assert script.main(["somewhere", "--api-key-id", KEY_ID, "--api-key", secret]) == 2
+    out = capsys.readouterr()
+    assert secret not in out.out + out.err
+
+
+def test_the_drop_check_builds_on_a_check_that_exists_and_runs_first():
+    script = smoke_script()
+    ids = [cid for cid, _ in script.CHECKS]
+    assert script.PICK_CHECK in ids
+    assert ids.index(script.PICK_CHECK) < ids.index("photo-eye-counts-drop")
+
+
+def _happy_rig(script, monkeypatch, loop_values):
+    app = FlakyAppClient(ORIGINAL)
+    rig = _reconfigure_rig(script, app, monkeypatch)
+    resets = []
+
+    async def do_command(command):
+        resets.append(command)
+
+    rig.world = SimpleNamespace(do_command=do_command)
+    values = iter(loop_values)
+    exists = iter([False, True, False])  # pre-check, after the edit, after the restore
+
+    async def loops(rig_):
+        return next(values)
+
+    async def prop_exists(rig_, name):
+        return next(exists)
+
+    async def nothing_dead(rig_):
+        return []
+
+    monkeypatch.setattr(script, "world_loops", loops)
+    monkeypatch.setattr(script, "prop_exists", prop_exists)
+    monkeypatch.setattr(script, "unanswered", nothing_dead)
+    return rig, app, resets
+
+
+def test_the_check_passes_when_the_counter_rises_and_the_config_is_restored(monkeypatch):
+    script = smoke_script()
+    rig, app, resets = _happy_rig(script, monkeypatch, [10, 14])
+    detail = asyncio.run(script.check_live_reconfigure(rig))
+    assert "10 -> 14" in detail and app.part.robot_config_json == ORIGINAL
+    assert resets == [{"command": "reset"}]
+
+
+def test_the_check_fails_when_the_counter_falls_but_still_restores(monkeypatch):
+    script = smoke_script()
+    rig, app, _ = _happy_rig(script, monkeypatch, [10, 3])
+    with pytest.raises(script.CheckFailed, match="Kit restarted"):
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert app.part.robot_config_json == ORIGINAL

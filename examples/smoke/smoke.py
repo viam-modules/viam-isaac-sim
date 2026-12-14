@@ -12,7 +12,8 @@ say so. Exit code: 0 if no check failed, 1 if one did, 2 if the run could not
 start (bad arguments, no connection, the world did not boot).
 
 The API key and key id come from the environment (VIAM_API_KEY_ID and
-VIAM_API_KEY) or --api-key-id and --api-key. They are never printed.
+VIAM_API_KEY) or --api-key-id and --api-key. The script never prints them: a
+key id that is not a UUID is rejected before any SDK call, with a fixed message.
 
 The geometry the checks compare against (the wall, the scale, the cube, the
 initial pose) is read from smoke.json, so the two cannot drift apart.
@@ -23,13 +24,16 @@ from __future__ import annotations
 import argparse
 import asyncio
 import copy
+import itertools
 import json
 import math
 import os
 import re
+import signal
 import sys
 import time
 import traceback
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -58,6 +62,9 @@ PROBE = "smoke-probe"  # the prop the live-reconfigure check adds, then removes
 COMPONENTS_USED = frozenset({WORLD, ARM, CUP, FT, SCALE, EYE, BASE, RANGE, FEED, CAMERA, ODO})
 LATEST = ("latest", "latest-with-prerelease")
 SEMVER = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
+PICK_CHECK = "suction-picks-cube"  # the check photo-eye-counts-drop builds on
+RESTORE_ATTEMPTS = 4
+RESTORE_BACKOFF_S = 2.0
 RECONFIGURE_TIMEOUT_S = 90.0  # a config push takes about 25 s to land
 
 JOINT_TOLERANCE_DEG = 1.0
@@ -294,9 +301,9 @@ async def check_suction_picks_the_cube(rig: Rig) -> str:
     await move_tip(rig, x, y, carry_z)  # over the scale, clear of the cube
     await move_tip(rig, x, y, rig.cell.cube_top_m + PICK_ABOVE_M)
     grabbed = await rig.cup.grab()
-    status = await rig.cup.is_holding_something()
-    held = status.meta.get("held_prop", "")
     require(grabbed, "grab() returned False: nothing within reach of the cup")
+    status = await rig.cup.is_holding_something()
+    held = (status.meta or {}).get("held_prop", "")
     require(status.is_holding_something, "is_holding_something is False after a successful grab")
     require(held == PAYLOAD, f"holding {held!r}, expected {PAYLOAD!r}")
     rig.holding = True
@@ -316,9 +323,9 @@ async def check_suction_picks_the_cube(rig: Rig) -> str:
 
 async def check_dropped_cube_trips_the_photo_eye(rig: Rig) -> str:
     """Releasing the cube over the scale raises the photo_eye count and the cube settles on the scale. A broken build would leave the count unchanged."""
-    if "suction-picks-cube" not in rig.attempted:
-        raise Skipped("needs suction-picks-cube to run first")
-    require(rig.holding, "no cube on the cup (suction-picks-cube did not pick it)")
+    if PICK_CHECK not in rig.attempted:
+        raise Skipped(f"needs {PICK_CHECK} to run first")
+    require(rig.holding, f"no cube on the cup ({PICK_CHECK} did not pick it)")
     before = (await rig.eye.get_readings())["count"]
     x, y = rig.cell.scale_xy_m
     await move_tip(rig, x, y, rig.cell.scale_top_m + DROP_CLEARANCE_M + rig.cell.cube_size_m)
@@ -331,6 +338,8 @@ async def check_dropped_cube_trips_the_photo_eye(rig: Rig) -> str:
 
     count = await wait_until(counted, "the photo_eye count to rise", 15.0)
     weight = await settled_weight(rig)
+    mass = rig.cell.cube_mass_kg
+    require(abs(weight - mass) <= WEIGHT_TOLERANCE * mass, f"after the drop the scale weighs {weight:.4f} kg, expected {mass} kg: the cube did not settle on it")
     return f"count {before} -> {count}; the cube settles on the scale at {weight:.4f} kg"
 
 
@@ -351,7 +360,7 @@ async def check_spawner(rig: Rig) -> str:
     cleared = (await rig.feed.do_command({"command": "clear"}))["cleared"]
     last = await rig.feed.get_readings()
     require(cleared >= 1 and last["active"] == 0, f"clear removed {cleared}; readings {dict(last)}")
-    return f"spawned {reply['spawned']}; readings spawned 0 -> {after['spawned']}, active 0 -> {after['active']}; cleared {int(cleared)}"
+    return f"spawned {reply['spawned']}; readings spawned {before['spawned']} -> {after['spawned']}, active {before['active']} -> {after['active']}; cleared {int(cleared)}"
 
 
 async def check_world_reset(rig: Rig) -> str:
@@ -424,19 +433,61 @@ def add_probe_prop(config: dict[str, Any], name: str = PROBE) -> dict[str, Any]:
     return out
 
 
-async def with_edited_config(app: Any, part_id: str, edit: Callable[[dict[str, Any]], dict[str, Any]], body: Callable[[], Awaitable[Any]]) -> Any:
+class ConfigUnavailable(Exception):
+    """The part's config text could not be read, so it cannot be edited and restored."""
+
+
+class RestoreError(Exception):
+    """The part's cloud config could not be confirmed back to what it was."""
+
+
+async def restore_config(app: Any, part_id: str, name: str, original: str, attempts: int, backoff_s: float) -> None:
+    """Push `original` (the exact text that was read) back, with no
+    last_known_update since our own push moved it, then read the config back and
+    compare. Retries a failed push or a mismatch with a growing pause. Raises
+    RestoreError unless the read-back equals the original."""
+    problem = "no attempt made"
+    for attempt in range(attempts):
+        if attempt:
+            await asyncio.sleep(backoff_s * attempt)
+        try:
+            await app.update_robot_part(part_id, name, robot_config_json=original)
+            readback = (await app.get_robot_part(part_id)).robot_config_json
+            if readback and json.loads(readback) == json.loads(original):
+                return
+            problem = "the config read back differs from the original"
+        except Exception as exc:
+            problem = f"push or read-back failed ({type(exc).__name__})"
+    raise RestoreError(problem)
+
+
+async def with_edited_config(
+    app: Any,
+    part_id: str,
+    edit: Callable[[dict[str, Any]], dict[str, Any]],
+    body: Callable[[], Awaitable[Any]],
+    attempts: int | None = None,
+    backoff_s: float | None = None,
+) -> Any:
     """Read the part's config from the cloud, push `edit(config)`, await `body()`,
-    and push the config as it was read, whatever `body` does. `app` is a
-    viam AppClient (or a fake with get_robot_part and update_robot_part)."""
+    and put the config back as it was read, whatever happens, including a push
+    that raised after the server applied it. Raises ConfigUnavailable (nothing
+    pushed) if the config text is not available, and RestoreError if the
+    original is not confirmed back by a read-back. `app` is a viam AppClient
+    (or a fake with get_robot_part and update_robot_part)."""
     part = await app.get_robot_part(part_id)
-    original = part.robot_config_json or json.dumps(dict(part.robot_config))
+    original = part.robot_config_json
+    if not original:
+        raise ConfigUnavailable("the part's robot_config_json is empty, so the original config text cannot be restored exactly")
     edited = edit(json.loads(original))
-    await app.update_robot_part(part_id, part.name, robot_config_json=json.dumps(edited), last_known_update=part.last_updated)
     try:
+        await app.update_robot_part(part_id, part.name, robot_config_json=json.dumps(edited), last_known_update=part.last_updated)
         return await body()
     finally:
-        # the exact text that was read, with no last_known_update: our own push moved it
-        await app.update_robot_part(part_id, part.name, robot_config_json=original)
+        await restore_config(
+            app, part_id, part.name, original, RESTORE_ATTEMPTS if attempts is None else attempts,
+            RESTORE_BACKOFF_S if backoff_s is None else backoff_s,
+        )
 
 
 async def world_loops(rig: Rig) -> float:
@@ -447,8 +498,10 @@ async def prop_exists(rig: Rig, name: str) -> bool:
     try:
         await rig.world.do_command({"command": "get_prop_pose", "prop": name})
         return True
-    except Exception:  # an unknown prop raises
-        return False
+    except Exception as exc:
+        if "unknown prop" in str(exc):
+            return False
+        raise  # any other error (a reconfigure in progress, no connection) is not proof the prop is gone
 
 
 async def unanswered(rig: Rig) -> list[str]:
@@ -463,6 +516,7 @@ async def unanswered(rig: Rig) -> list[str]:
         FEED: rig.feed.get_readings,
         ODO: rig.odo.get_readings,
         BASE: rig.base.is_moving,
+        CUP: rig.cup.is_moving,
         CAMERA: rig.camera.get_images,
     }
     dead = []
@@ -484,39 +538,56 @@ async def check_live_reconfigure(rig: Rig) -> str:
     """Opt-in with --with-config-edits: a cloud config edit applies without restarting Kit (#76, #91). Add a cube prop to the
     world through the part config, and the prop appears, every component still answers, and the world's loop counter keeps
     rising. A broken build would restart Kit (the counter would fall), leave the prop out, or leave a dependent dead.
-    The original config is pushed back afterwards."""
+    The original config is pushed back and read back afterwards."""
     if rig.reconfigure is None:
         raise Skipped("opt-in: pass --with-config-edits and --part-id")
-    require(not await prop_exists(rig, PROBE), f"a prop named {PROBE!r} is already in the world; restore the part's config by hand")
-    before = await world_loops(rig)
+    require(not await prop_exists(rig, PROBE), f"a prop named {PROBE!r} is already in the world; delete it from sim-world's props in the part config")
     client = await open_app_client(rig.reconfigure)
-    outcome: dict[str, float] = {}
+    loops: list[float] = []
     try:
 
+        async def sample() -> None:
+            loops.append(await world_loops(rig))
+
         async def applied() -> bool | None:
+            await sample()  # a restarted Kit shows as a fall in the counter between samples
             if not await prop_exists(rig, PROBE):
                 return None
             return not await unanswered(rig) or None
 
         async def body() -> None:
+            await sample()
             await wait_until(applied, f"the {PROBE!r} prop to appear and every component to answer", RECONFIGURE_TIMEOUT_S, 2.0)
-            outcome["after"] = await world_loops(rig)
 
+        body_error: Exception | None = None
         try:
             await with_edited_config(client.app_client, rig.reconfigure.part_id, add_probe_prop, body)
-        finally:
-            problem = await restore_world(rig)
-            if problem:
-                print(f"WARNING live-reconfigure: {problem}", file=sys.stderr, flush=True)
+        except ConfigUnavailable as exc:
+            raise Skipped(str(exc)) from None
+        except RestoreError as exc:
+            message = f"the part's cloud config may still contain {PROBE!r} ({exc}); fix it by hand: delete that prop from sim-world"
+            print(f"WARNING live-reconfigure: {message}", file=sys.stderr, flush=True)
+            raise CheckFailed(message) from None
+        except Exception as exc:
+            body_error = exc
+        # the config is confirmed back: now the world
+        problem = await restore_world(rig)
+        if problem:
+            print(f"WARNING live-reconfigure: {problem}", file=sys.stderr, flush=True)
+        if body_error is not None:
+            raise body_error
     finally:
         client.close()
     require(problem is None, str(problem))
-    require(outcome["after"] > before, f"the loop counter went {before:.0f} -> {outcome['after']:.0f}: Kit restarted")
-    return f"prop {PROBE!r} appeared and was removed; every component answered; loop counter {before:.0f} -> {outcome['after']:.0f}"
+    falls = [(a, b) for a, b in itertools.pairwise(loops) if b < a]
+    if falls:
+        raise CheckFailed(f"the loop counter fell {falls[0][0]:.0f} -> {falls[0][1]:.0f}: Kit restarted")
+    require(loops[-1] > loops[0], f"the loop counter did not rise ({loops[0]:.0f} -> {loops[-1]:.0f})")
+    return f"prop {PROBE!r} appeared and was removed and the part config read back as it was; every component answered; loop counter {loops[0]:.0f} -> {loops[-1]:.0f} over {len(loops)} samples"
 
 
 async def restore_world(rig: Rig) -> str | None:
-    """After the config is pushed back: wait for the probe prop to go, then
+    """After the config is confirmed back: wait for the probe prop to go, then
     reset the world. Returns a problem description, or None."""
 
     async def gone() -> bool | None:
@@ -526,7 +597,7 @@ async def restore_world(rig: Rig) -> str | None:
         await wait_until(gone, f"the {PROBE!r} prop to go after the restore", RECONFIGURE_TIMEOUT_S, 2.0)
         await rig.world.do_command({"command": "reset"})
     except Exception as exc:
-        return f"the original config was pushed back but the world did not settle: {exc}"
+        return f"the part config was confirmed restored but the world did not settle: {exc}"
     return None
 
 
@@ -641,7 +712,16 @@ async def connect_when_online(address: str, options: RobotClient.Options, timeou
             await asyncio.sleep(15)
 
 
+def cancel_on_sigterm() -> None:
+    """Make SIGTERM (a `timeout`, a `kill`) cancel the running task like Ctrl-C
+    does, so the live-reconfigure check's `finally` restores the cloud config."""
+    task = asyncio.current_task()
+    assert task is not None
+    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+
+
 async def main_async(args: argparse.Namespace, selected: list[str] | None, reconfigure: ReconfigureOptions | None) -> int:
+    cancel_on_sigterm()
     options = RobotClient.Options.with_api_key(api_key=args.api_key, api_key_id=args.api_key_id)
     if args.disable_webrtc:
         assert options.dial_options is not None
@@ -702,6 +782,11 @@ def main(argv: list[str] | None = None) -> int:
     if not (args.api_key and args.api_key_id):
         print("error: set VIAM_API_KEY_ID and VIAM_API_KEY (or pass --api-key-id and --api-key)", file=sys.stderr)
         return 2
+    try:
+        uuid.UUID(args.api_key_id)
+    except ValueError:  # never echo the value: the likeliest cause is the key and key id swapped
+        print("error: the API key id is not a UUID; are VIAM_API_KEY_ID and VIAM_API_KEY swapped?", file=sys.stderr)
+        return 2
     reconfigure = None
     if args.with_config_edits:
         if not args.part_id:
@@ -713,6 +798,13 @@ def main(argv: list[str] | None = None) -> int:
         failures = asyncio.run(main_async(args, selected, reconfigure))
     except CheckFailed as exc:
         print(f"FAIL setup - {exc}", flush=True)
+        return 2
+    except (asyncio.CancelledError, KeyboardInterrupt):
+        print("FAIL setup - interrupted", flush=True)
+        return 2
+    except Exception as exc:
+        # only the type: the message can carry the address or a credential
+        print(f"FAIL setup - {type(exc).__name__} (the message is withheld; it can contain the address)", flush=True)
         return 2
     return 1 if failures else 0
 
