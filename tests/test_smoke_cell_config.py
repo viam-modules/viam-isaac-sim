@@ -482,6 +482,10 @@ class FlakyAppClient(FakeAppClient):
 ORIGINAL = json.dumps({"components": [{"name": "sim-world", "attributes": {"props": []}}]}, indent=1)
 
 
+async def _async(value):
+    return value
+
+
 async def _noop():
     return None
 
@@ -721,3 +725,127 @@ def test_the_check_fails_when_the_counter_falls_but_still_restores(monkeypatch):
     with pytest.raises(script.CheckFailed, match="Kit restarted"):
         asyncio.run(script.check_live_reconfigure(rig))
     assert app.part.robot_config_json == ORIGINAL
+
+
+# ---- round 3: refused edits, normalised read-backs, safe errors, timeouts -------
+
+
+def test_a_refused_edit_surfaces_its_own_error_not_a_restore_error():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, fail_pushes=set(range(20)))  # every push is refused; nothing is ever stored
+    with pytest.raises(ConnectionError):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=3, backoff_s=0))
+    assert app.part.robot_config_json == ORIGINAL
+
+
+def test_the_check_reports_the_refused_edit_and_makes_no_hand_fix_claim(monkeypatch, capsys):
+    script = smoke_script()
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+    app = FlakyAppClient(ORIGINAL, fail_pushes=set(range(20)))
+    rig = _reconfigure_rig(script, app, monkeypatch)
+    rig.world = SimpleNamespace(do_command=lambda c: _async({}))
+    with pytest.raises(ConnectionError):
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert "fix it by hand" not in capsys.readouterr().err
+
+
+class NormalisingAppClient(FlakyAppClient):
+    """Stores a restore push with a field added, as if the app normalised it."""
+
+    async def update_robot_part(self, part_id, name, **kwargs):
+        await super().update_robot_part(part_id, name, **kwargs)
+        if len(self.pushes) > 1:
+            config = json.loads(self.part.robot_config_json)
+            config["added_by_app"] = True
+            self.part.robot_config_json = json.dumps(config)
+
+
+def test_a_normalised_read_back_without_the_probe_is_not_a_restore_error():
+    script = smoke_script()
+    app = NormalisingAppClient(ORIGINAL)
+    with pytest.raises(script.ConfigNormalised):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=2, backoff_s=0))
+
+
+def test_the_check_says_normalised_and_asks_for_no_hand_fix(monkeypatch, capsys):
+    script = smoke_script()
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+    rig, app, _ = _happy_rig(script, monkeypatch, [10, 14])
+    app = NormalisingAppClient(ORIGINAL)
+    monkeypatch.setattr(script, "open_app_client", lambda options: _async(SimpleNamespace(app_client=app, close=lambda: None)))
+    with pytest.raises(script.CheckFailed, match="normalised") as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert "nothing needs fixing by hand" in str(caught.value)
+
+
+def test_a_differing_read_back_with_the_probe_stays_a_restore_error():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, ignore_pushes={1, 2})
+    with pytest.raises(script.RestoreError):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=2, backoff_s=0))
+
+
+def test_a_hung_app_call_times_out(monkeypatch):
+    script = smoke_script()
+    monkeypatch.setattr(script, "APP_TIMEOUT_S", 0.05)
+
+    class Hung(FakeAppClient):
+        async def get_robot_part(self, part_id):
+            await asyncio.sleep(5)
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(script.with_edited_config(Hung(ORIGINAL), "p", script.add_probe_prop, _noop))
+
+
+def test_safe_error_names_the_grpc_status_and_never_the_message():
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+
+    script = smoke_script()
+    text = script.safe_error(GRPCError(Status.PERMISSION_DENIED, "host.example:443 key SECRET"))
+    assert text == "GRPCError PERMISSION_DENIED"
+    assert script.safe_error(ValueError("host.example")) == "ValueError"
+
+
+def test_setup_and_check_failures_print_the_status_not_the_message(monkeypatch, capsys):
+    from grpclib.const import Status
+    from grpclib.exceptions import GRPCError
+
+    script = smoke_script()
+    err = GRPCError(Status.UNAVAILABLE, "host.example:443 key SECRET")
+
+    async def boom(*a, **k):
+        raise err
+
+    monkeypatch.setattr(script, "main_async", boom)
+    assert script.main(["host.example", "--api-key-id", KEY_ID, "--api-key", "SECRET"]) == 2
+    out = capsys.readouterr()
+    assert "UNAVAILABLE" in out.out and "host.example" not in out.out + out.err and "SECRET" not in out.out + out.err
+
+    async def failing_check(rig):
+        raise err
+
+    async def noop(*a, **k):
+        return {}
+
+    monkeypatch.setattr(script, "CHECKS", [("x", failing_check)])
+    monkeypatch.setattr(script.asyncio, "sleep", noop)
+    rig = SimpleNamespace(world=SimpleNamespace(do_command=noop), attempted=set())
+    assert asyncio.run(script.run_checks(rig)) == 1
+    out = capsys.readouterr()
+    assert "UNAVAILABLE" in out.out and "host.example" not in out.out + out.err and "SECRET" not in out.out + out.err
+
+
+def test_a_missing_sigterm_handler_api_does_not_stop_the_run(monkeypatch):
+    script = smoke_script()
+
+    async def main():
+        loop = asyncio.get_running_loop()
+
+        def unsupported(*a, **k):
+            raise NotImplementedError
+
+        monkeypatch.setattr(loop, "add_signal_handler", unsupported)
+        script.cancel_on_sigterm()
+
+    asyncio.run(main())

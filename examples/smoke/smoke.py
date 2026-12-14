@@ -63,6 +63,7 @@ COMPONENTS_USED = frozenset({WORLD, ARM, CUP, FT, SCALE, EYE, BASE, RANGE, FEED,
 LATEST = ("latest", "latest-with-prerelease")
 SEMVER = re.compile(r"\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?")
 PICK_CHECK = "suction-picks-cube"  # the check photo-eye-counts-drop builds on
+APP_TIMEOUT_S = 30.0  # one app (cloud) call
 RESTORE_ATTEMPTS = 4
 RESTORE_BACKOFF_S = 2.0
 RECONFIGURE_TIMEOUT_S = 90.0  # a config push takes about 25 s to land
@@ -84,6 +85,16 @@ class CheckFailed(Exception):
 
 class Skipped(Exception):
     """A check did not run, and the message says why."""
+
+
+DEBUG = False  # --debug: also print tracebacks to stderr, which carry raw messages
+
+
+def safe_error(exc: BaseException) -> str:
+    """The exception's type, plus the gRPC status name when it has one. Never
+    its message, which can carry the machine address or a credential."""
+    status = getattr(getattr(exc, "status", None), "name", None)
+    return f"{type(exc).__name__} {status}" if status else type(exc).__name__
 
 
 def require(condition: bool, message: str) -> None:
@@ -190,7 +201,7 @@ async def wait_until(
         except Exception as exc:
             last = exc
         await asyncio.sleep(interval_s)
-    raise CheckFailed(f"timed out after {timeout_s:.0f} s waiting for {what}" + (f" ({last})" if last else ""))
+    raise CheckFailed(f"timed out after {timeout_s:.0f} s waiting for {what}" + (f" ({safe_error(last)})" if last else ""))
 
 
 async def settled_weight(rig: Rig, timeout_s: float = 30.0) -> float:
@@ -438,26 +449,56 @@ class ConfigUnavailable(Exception):
 
 
 class RestoreError(Exception):
-    """The part's cloud config could not be confirmed back to what it was."""
+    """The part's cloud config could not be confirmed back, and may still hold
+    the probe prop: it needs fixing by hand."""
+
+
+class ConfigNormalised(Exception):
+    """The config was restored (the probe is gone), but the stored text differs
+    from what was read, as if the app normalised it. Nothing needs fixing by hand."""
+
+
+async def app_call(coro: Awaitable[Any]) -> Any:
+    """One app (cloud) call, bounded in time so a hung call cannot hang the run."""
+    return await asyncio.wait_for(coro, APP_TIMEOUT_S)
+
+
+def has_probe(config_text: str) -> bool:
+    try:
+        world = next(c for c in json.loads(config_text).get("components", []) if c.get("name") == WORLD)
+        return any(p.get("name") == PROBE for p in world.get("attributes", {}).get("props", []))
+    except Exception:
+        return True  # unreadable text: assume the worst
 
 
 async def restore_config(app: Any, part_id: str, name: str, original: str, attempts: int, backoff_s: float) -> None:
     """Push `original` (the exact text that was read) back, with no
     last_known_update since our own push moved it, then read the config back and
-    compare. Retries a failed push or a mismatch with a growing pause. Raises
-    RestoreError unless the read-back equals the original."""
+    compare it with the original. A push that raises is still followed by the
+    read-back, since it may have applied, and an unchanged config counts as
+    restored (so an edit that was refused surfaces as its own error). Retries
+    with a growing pause. Raises RestoreError if the probe may remain, and
+    ConfigNormalised if the read-back differs but holds no probe."""
     problem = "no attempt made"
+    readback: str | None = None
     for attempt in range(attempts):
         if attempt:
             await asyncio.sleep(backoff_s * attempt)
         try:
-            await app.update_robot_part(part_id, name, robot_config_json=original)
-            readback = (await app.get_robot_part(part_id)).robot_config_json
-            if readback and json.loads(readback) == json.loads(original):
-                return
-            problem = "the config read back differs from the original"
+            await app_call(app.update_robot_part(part_id, name, robot_config_json=original))
+            problem = "the push returned"
         except Exception as exc:
-            problem = f"push or read-back failed ({type(exc).__name__})"
+            problem = f"the restore push failed ({safe_error(exc)})"
+        try:
+            readback = (await app_call(app.get_robot_part(part_id))).robot_config_json
+        except Exception as exc:
+            problem = f"{problem}; the read-back failed ({safe_error(exc)})"
+            continue
+        if readback and json.loads(readback) == json.loads(original):
+            return
+        problem = f"{problem}; the config read back differs from the original"
+    if readback and not has_probe(readback):
+        raise ConfigNormalised(problem)
     raise RestoreError(problem)
 
 
@@ -475,13 +516,15 @@ async def with_edited_config(
     pushed) if the config text is not available, and RestoreError if the
     original is not confirmed back by a read-back. `app` is a viam AppClient
     (or a fake with get_robot_part and update_robot_part)."""
-    part = await app.get_robot_part(part_id)
+    part = await app_call(app.get_robot_part(part_id))
     original = part.robot_config_json
     if not original:
         raise ConfigUnavailable("the part's robot_config_json is empty, so the original config text cannot be restored exactly")
     edited = edit(json.loads(original))
     try:
-        await app.update_robot_part(part_id, part.name, robot_config_json=json.dumps(edited), last_known_update=part.last_updated)
+        await app_call(
+            app.update_robot_part(part_id, part.name, robot_config_json=json.dumps(edited), last_known_update=part.last_updated)
+        )
         return await body()
     finally:
         await restore_config(
@@ -564,6 +607,11 @@ async def check_live_reconfigure(rig: Rig) -> str:
             await with_edited_config(client.app_client, rig.reconfigure.part_id, add_probe_prop, body)
         except ConfigUnavailable as exc:
             raise Skipped(str(exc)) from None
+        except ConfigNormalised as exc:
+            raise CheckFailed(
+                f"the part config was restored (the probe is gone) but the stored text differs from what was read, as if the app "
+                f"normalised it; nothing needs fixing by hand ({exc})"
+            ) from None
         except RestoreError as exc:
             message = f"the part's cloud config may still contain {PROBE!r} ({exc}); fix it by hand: delete that prop from sim-world"
             print(f"WARNING live-reconfigure: {message}", file=sys.stderr, flush=True)
@@ -597,7 +645,7 @@ async def restore_world(rig: Rig) -> str | None:
         await wait_until(gone, f"the {PROBE!r} prop to go after the restore", RECONFIGURE_TIMEOUT_S, 2.0)
         await rig.world.do_command({"command": "reset"})
     except Exception as exc:
-        return f"the part config was confirmed restored but the world did not settle: {exc}"
+        return f"the part config was confirmed restored but the world did not settle ({safe_error(exc)})"
     return None
 
 
@@ -644,8 +692,9 @@ async def run_checks(rig: Rig, selected: list[str] | None = None) -> int:
         except CheckFailed as exc:
             detail, verdict = str(exc), "FAIL"
         except Exception as exc:  # a gRPC error, a missing key: the check failed, the run goes on
-            detail, verdict = f"{type(exc).__name__}: {exc}", "FAIL"
-            traceback.print_exc(file=sys.stderr)
+            detail, verdict = f"{safe_error(exc)} (the message is withheld; --debug prints it)", "FAIL"
+            if DEBUG:
+                traceback.print_exc(file=sys.stderr)
         counts[verdict] += 1
         print(f"{verdict} {cid} - {detail} [{time.monotonic() - started:.1f} s]", flush=True)
     print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['SKIP']} skipped of {len(ran)} checks", flush=True)
@@ -717,7 +766,10 @@ def cancel_on_sigterm() -> None:
     does, so the live-reconfigure check's `finally` restores the cloud config."""
     task = asyncio.current_task()
     assert task is not None
-    asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    except NotImplementedError:  # Windows: Ctrl-C still cancels
+        pass
 
 
 async def main_async(args: argparse.Namespace, selected: list[str] | None, reconfigure: ReconfigureOptions | None) -> int:
@@ -747,14 +799,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", default=os.environ.get("VIAM_API_KEY"), help="default: $VIAM_API_KEY")
     parser.add_argument("--with-config-edits", action="store_true", help="also run live-reconfigure, which edits and restores the part's cloud config; needs --part-id")
     parser.add_argument("--part-id", help="the machine part's id, for --with-config-edits")
+    parser.add_argument("--debug", action="store_true", help="print tracebacks to stderr; they carry raw exception messages, which can include the machine address")
     parser.add_argument("--boot-timeout", type=float, default=600.0, help="seconds to wait for the world (default 600)")
     parser.add_argument("--disable-webrtc", action="store_true", help="dial directly, for an authenticated localhost viam-server")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    global DEBUG
     parser = build_parser()
     args = parser.parse_args(argv)
+    DEBUG = args.debug
     if args.list:
         for cid, check in CHECKS:
             print(f"{cid}: {summary_line(check)}")
@@ -804,7 +859,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except Exception as exc:
         # only the type: the message can carry the address or a credential
-        print(f"FAIL setup - {type(exc).__name__} (the message is withheld; it can contain the address)", flush=True)
+        print(f"FAIL setup - {safe_error(exc)} (the message is withheld; --debug prints it)", flush=True)
+        if DEBUG:
+            traceback.print_exc(file=sys.stderr)
         return 2
     return 1 if failures else 0
 
