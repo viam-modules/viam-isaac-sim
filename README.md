@@ -2159,6 +2159,10 @@ python3 -m venv .venv
 .venv/bin/python -m pytest tests/
 ```
 
+A live check of a release candidate on a real Isaac machine, the smoke cell,
+is described in [`examples/smoke/README.md`](examples/smoke/README.md); running
+it is a release-checklist step on every rc.
+
 ## Running policies
 
 - in `../cosmos-spike`, start `scripts/launch_ur20_policy_server.py`
