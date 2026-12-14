@@ -93,8 +93,9 @@ first Isaac boot is slow).
 
 Exit code: 0 if no check failed (SKIP does not fail), 1 if a check failed, 2 if
 the run could not start (bad arguments, no connection, the world did not boot,
-the run was interrupted). A setup failure prints only the exception type, since
-its message can carry the machine address. Before committing a run log, still
+the run was interrupted). A setup or check failure prints the exception type (and the gRPC status name,
+such as `PERMISSION_DENIED`) but not its message, which can carry the machine
+address; `--debug` prints the traceback to stderr. Before committing a run log, still
 read it for the address: the SDK can log it.
 
 ### Pinning the module version
@@ -152,11 +153,22 @@ It then puts the config back, in a `finally`:
   to the part while the check ran. A failed push is retried a few times with a
   growing pause.
 - The config is read back and compared with the original. Only a matching
-  read-back is reported as restored. If it never matches, the check FAILs with a
-  line saying the part's cloud config may still contain `smoke-probe`; fix it by
-  hand by deleting that prop from `sim-world` in the part's config.
+  read-back is reported as restored. If it never matches and still contains
+  `smoke-probe`, the check FAILs with a line saying the part's cloud config may
+  still contain it; fix it by hand by deleting that prop from `sim-world` in the
+  part's config. If it differs but the probe is gone (the app stored the text
+  differently), the check FAILs with a message saying the config was normalised
+  and nothing needs fixing by hand.
+- If the edit push is refused (for example, the key cannot write the part), the
+  config is read back, found unchanged, and the check reports the refusal
+  itself.
 - SIGTERM (`timeout`, `kill`) cancels the run the way Ctrl-C does, so the
-  restore still runs. SIGKILL cannot be handled.
+  restore still runs. SIGKILL cannot be handled. To time-box a run, put
+  `timeout` around the interpreter directly (`timeout 1800 .venv/bin/python
+  examples/smoke/smoke.py ...`), not around `uv run`, which may not forward the
+  signal. Give it a generous `-k` grace (a restore can take about a minute with
+  retries); a short one SIGKILLs the restore.
+- Every cloud call is bounded to 30 s.
 - If the part's `robot_config_json` is empty, the check SKIPs and pushes nothing,
   since an approximation of the config is not restored exactly.
 
