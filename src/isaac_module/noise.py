@@ -9,24 +9,59 @@ Depth (metres, 0 = no return), in this order:
      disparity error field N(0, subpixel) on a coarse grid, bilinearly upsampled, so
      sigma_z = z^2 * subpixel / (f_depth * baseline);
   2. flying pixels: within `flying_px` of a depth jump over `edge_jump_mm`, on the far side,
-     a value between the near and far surfaces;
+     a value between the near and far surfaces (they stop where the far surface does);
   3. the IR shadow: past a near-to-far edge, in the baseline's direction, the disparity
-     difference's worth of pixels have no return;
+     difference's worth of pixels have no return (it stops at a nearer surface);
   4. holes: `hole_p` of pixels at random, and `dark_p` of the very dark ones (RGB < `dark_level`);
   5. range: nothing nearer than `min_range_mm` or further than `max_range_mm`.
 Colour: shot + read noise (sigma^2 = shot * I + read^2) after a `blur_px` Gaussian.
 
-Pose: `pose_error(eye, target, cfg, rng)` moves a fixed camera's true eye and aim by
-N(0, `pose_mm`) and N(0, `pose_deg`) (yaw and pitch: a look-at camera has no roll), drawn once.
+Pose: `pose_error(position, orientation, cfg, name)` places a fixed camera off its configured
+pose, drawn once: an offset N(0, `pose_mm`) per axis and a small rotation whose components
+about the three world axes (roll included) are N(0, `pose_deg`), composed on the left of the
+configured orientation (a rotation, so no flip near straight down). Draws are clipped at 3 sigma.
 """
 from __future__ import annotations
 
 import math
+import numbers
 import zlib
 from dataclasses import dataclass, fields
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+
+from .spatial import quat_from_axis_angle, quat_mul
+
+
+def _number(key: str, v: Any) -> Any:
+    if isinstance(v, (bool, np.bool_)) or not isinstance(v, (numbers.Integral, numbers.Real)):
+        raise ValueError(f"noise.{key} must be a number, got {v!r}")
+    if not math.isfinite(v):
+        raise ValueError(f"noise.{key} must be finite, got {v!r}")
+    return v
+
+
+def _check_range(key: str, v: Any, lo, hi, open_lo: bool = False, open_hi: bool = False) -> None:
+    if lo is not None and (v <= lo if open_lo else v < lo):
+        raise ValueError(f"noise.{key} must be {'>' if open_lo else '>='} {lo}, got {v!r}")
+    if hi is not None and (v >= hi if open_hi else v > hi):
+        raise ValueError(f"noise.{key} must be {'<' if open_hi else '<='} {hi}, got {v!r}")
+
+
+def _whole(key: str, v: Any, lo=None, hi=None) -> int:
+    v = _number(key, v)
+    if v != int(v):
+        raise ValueError(f"noise.{key} must be a whole number, got {v!r}")
+    v = int(v)
+    _check_range(key, v, lo, hi)
+    return v
+
+
+def _real(key: str, v: Any, lo=None, hi=None, open_lo: bool = False, open_hi: bool = False) -> float:
+    v = float(_number(key, v))
+    _check_range(key, v, lo, hi, open_lo, open_hi)
+    return v
 
 
 @dataclass
@@ -55,18 +90,49 @@ class NoiseConfig:
 
     @classmethod
     def from_attrs(cls, d: Optional[Mapping[str, Any]]) -> "NoiseConfig":
-        """From a camera's `noise` attribute block; unknown keys are an error."""
-        d = dict(d or {})
+        """From a camera's `noise` attribute block; unknown keys and bad values are an error.
+        Struct numbers arrive as floats, so whole-number fields accept 2.0 (not 2.5)."""
+        if d is None:
+            d = {}
+        if not isinstance(d, Mapping):
+            raise ValueError("noise must be an object")
+        d = dict(d)
         names = {f.name for f in fields(cls)}
         unknown = sorted(set(d) - names)
         if unknown:
             raise ValueError(f"noise: unknown keys {unknown}; known: {sorted(names)}")
         cfg = cls(**d)
+        if not isinstance(cfg.enabled, (bool, np.bool_)):
+            raise ValueError("noise.enabled must be true or false")
         cfg.enabled = bool(cfg.enabled)
-        if cfg.baseline_axis not in ("x", "y"):
-            raise ValueError('noise.baseline_axis must be "x" or "y"')
+        cfg.seed = _whole("seed", cfg.seed, 0)
+        cfg.grid_px = _whole("grid_px", cfg.grid_px, 1)
+        cfg.flying_px = _whole("flying_px", cfg.flying_px, 0, 100)
+        cfg.dark_level = _whole("dark_level", cfg.dark_level, 0, 255)
+        cfg.shadow_sign = _whole("shadow_sign", cfg.shadow_sign)
         if cfg.shadow_sign not in (-1, 1):
             raise ValueError("noise.shadow_sign must be -1 or 1")
+        if cfg.baseline_axis not in ("x", "y"):
+            raise ValueError('noise.baseline_axis must be "x" or "y"')
+        cfg.baseline_mm = _real("baseline_mm", cfg.baseline_mm, 0, open_lo=True)
+        cfg.depth_hfov_deg = _real("depth_hfov_deg", cfg.depth_hfov_deg, 0, 180, open_lo=True, open_hi=True)
+        if cfg.depth_f_px is not None:
+            cfg.depth_f_px = _real("depth_f_px", cfg.depth_f_px, 0, open_lo=True)
+        cfg.subpixel = _real("subpixel", cfg.subpixel, 0)
+        cfg.edge_jump_mm = _real("edge_jump_mm", cfg.edge_jump_mm, 0)
+        cfg.hole_p = _real("hole_p", cfg.hole_p, 0, 1)
+        cfg.dark_p = _real("dark_p", cfg.dark_p, 0, 1)
+        cfg.min_range_mm = _real("min_range_mm", cfg.min_range_mm, 0)
+        cfg.max_range_mm = _real("max_range_mm", cfg.max_range_mm, 0)
+        if cfg.max_range_mm <= cfg.min_range_mm:
+            raise ValueError(
+                f"noise.max_range_mm ({cfg.max_range_mm}) must exceed min_range_mm ({cfg.min_range_mm})"
+            )
+        cfg.shot = _real("shot", cfg.shot, 0)
+        cfg.read = _real("read", cfg.read, 0)
+        cfg.blur_px = _real("blur_px", cfg.blur_px, 0, 20)
+        cfg.pose_mm = _real("pose_mm", cfg.pose_mm, 0)
+        cfg.pose_deg = _real("pose_deg", cfg.pose_deg, 0, 90)
         return cfg
 
     def rng(self, name: str, n: int) -> np.random.Generator:
@@ -145,17 +211,24 @@ def depth_noise(depth_m: np.ndarray, cfg: NoiseConfig, rng: np.random.Generator,
         near_i, far_i = (c, c + 1) if a[r, c] < a[r, c + 1] else (c + 1, c)
         zn_, zf_ = a[r, near_i], a[r, far_i]
         step = 1 if far_i > near_i else -1
-        for k in range(cfg.flying_px):                   # 2.
+        us = rng.uniform(0.0, 1.0, cfg.flying_px)
+        kf = 0
+        for k in range(cfg.flying_px):                   # 2. only onto the far surface
             j = far_i + k * step
-            if 0 <= j < a.shape[1]:
-                o[r, j] = zf_ + rng.uniform(0.0, 1.0) * (zn_ - zf_)
+            if not 0 <= j < a.shape[1] or a[r, j] <= 0:
+                break
+            if k > 0 and abs(a[r, j] - a[r, j - step]) > jump:
+                break                                     # another surface starts here
+            o[r, j] = zf_ + us[k] * (zn_ - zf_)
+            kf += 1
         if step == cfg.shadow_sign:                       # 3. far side lies the shadow's way
             n = round(fb * (1.0 / zn_ - 1.0 / zf_))
-            j0 = far_i + cfg.flying_px * step
+            j0 = far_i + kf * step
             for k in range(n):
                 j = j0 + k * step
-                if 0 <= j < a.shape[1]:
-                    o[r, j] = 0.0
+                if not 0 <= j < a.shape[1] or 0 < a[r, j] <= zn_ + jump:
+                    break                                 # a surface as near as the occluder
+                o[r, j] = 0.0
     out = np.moveaxis(o, 1, axis)
     # 4. holes
     out[rng.random((h, w)) < cfg.hole_p] = 0.0
@@ -185,23 +258,25 @@ def apply(rgb: Optional[np.ndarray], depth_m: Optional[np.ndarray], cfg: NoiseCo
     return c, d
 
 
-def pose_error(eye: Sequence[float], target: Sequence[float], cfg: NoiseConfig, name: str
-               ) -> Tuple[list, list, Dict[str, float]]:
-    """The camera's true eye and target: the configured ones moved by the pose error (drawn
-    once from the seed and the camera's name). Returns them and what was drawn."""
+def pose_error(position: Sequence[float], orientation_wxyz: Sequence[float], cfg: NoiseConfig,
+               name: str) -> Tuple[list, list, Dict[str, float]]:
+    """The camera's true pose: the configured one (position in metres, (w,x,y,z)) moved by the
+    pose error, drawn once from the seed and the camera's name. The rotation is a rotation
+    vector with independent N(0, pose_deg) components about the world axes (degrees), applied
+    on the left of the configured orientation. Returns position, orientation and what was drawn."""
     if not cfg.enabled or (cfg.pose_mm <= 0 and cfg.pose_deg <= 0):
-        return list(eye), list(target), {}
+        return [float(v) for v in position], [float(v) for v in orientation_wxyz], {}
     rng = cfg.rng(name, 2**31)                 # its own stream, apart from any frame number
-    e = np.asarray(eye, float)
-    t = np.asarray(target, float)
-    dv = t - e
-    dist = float(np.linalg.norm(dv))
-    yaw = math.atan2(dv[1], dv[0]) + math.radians(rng.normal(0.0, cfg.pose_deg))
-    pitch = math.atan2(dv[2], math.hypot(dv[0], dv[1])) + math.radians(rng.normal(0.0, cfg.pose_deg))
-    shift = rng.normal(0.0, cfg.pose_mm / 1000.0, 3)        # metres (camera attrs are metres)
-    e2 = e + shift
-    t2 = e2 + dist * np.array([math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch)])
-    drawn = {"dx_mm": shift[0] * 1000, "dy_mm": shift[1] * 1000, "dz_mm": shift[2] * 1000,
-             "dyaw_deg": math.degrees(yaw - math.atan2(dv[1], dv[0])),
-             "dpitch_deg": math.degrees(pitch - math.atan2(dv[2], math.hypot(dv[0], dv[1])))}
-    return e2.tolist(), t2.tolist(), drawn
+    sm = cfg.pose_mm / 1000.0                  # metres (camera attrs are metres)
+    shift = np.clip(rng.normal(0.0, sm, 3), -3 * sm, 3 * sm)
+    sd = cfg.pose_deg
+    rv = np.clip(rng.normal(0.0, sd, 3), -3 * sd, 3 * sd)    # degrees about world x, y, z
+    angle = float(np.linalg.norm(rv))
+    dq = quat_from_axis_angle(tuple(float(v) for v in rv), math.radians(angle))
+    q = quat_mul(dq, tuple(float(v) for v in orientation_wxyz))
+    n = math.sqrt(sum(v * v for v in q))
+    q2 = [float(v / n) for v in q]
+    p2 = [float(p + d) for p, d in zip(position, shift)]
+    drawn = {"dx_mm": float(shift[0] * 1000), "dy_mm": float(shift[1] * 1000), "dz_mm": float(shift[2] * 1000),
+             "rx_deg": float(rv[0]), "ry_deg": float(rv[1]), "rz_deg": float(rv[2]), "angle_deg": angle}
+    return p2, q2, drawn

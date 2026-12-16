@@ -1073,10 +1073,24 @@ live. Episode captures read the sim directly and stay clean.
 - **Colour:** shot and read noise after a slight blur (`shot`, `read`, `blur_px`).
 - **Reproducibility:** with the same `seed`, each camera's noise sequence repeats from
   start-up.
-- **Placement error:** `pose_mm`/`pose_deg` place a fixed camera (placed by `position`
-  or frame translation, plus `target`) off its configured pose by an error drawn once.
-  This models mounting error, so the frame system is slightly wrong, as it is on a
-  real cell. DoCommand `{"command": "noise"}` reports the error drawn.
+- **Placement error:** `pose_mm`/`pose_deg` place a fixed camera off its configured
+  pose by an error drawn once: an offset (`pose_mm` per axis) and a small rotation whose
+  components about the three world axes, roll included, are N(0, `pose_deg`); draws are
+  clipped at 3σ. The sim renders from the true pose and the frame system keeps the
+  configured one, so the frame is slightly wrong as it is on a real cell. A camera
+  oriented through the standard `frame` (Z out of the lens) is the case that matches a
+  real cell's calibration error. A `target` camera also works (the sim gets the rotated
+  look-at orientation instead of a moved target, so a straight-down camera does not
+  flip), but its clouds are returned in Isaac's world axes (see the point cloud note below). A camera needs
+  a position and an orientation (frame orientation, `orientation_wxyz`,
+  `orientation_rpy_deg` or `target`; an identity frame orientation counts as unset);
+  `parent_prim` cameras are not supported. DoCommand `{"command": "noise"}` reports
+  `dx_mm`/`dy_mm`/`dz_mm`, `rx_deg`/`ry_deg`/`rz_deg` (about the world axes) and
+  `angle_deg`.
+- **Validation:** whole-number keys (`seed`, `grid_px`, `flying_px`, `dark_level`,
+  `shadow_sign`) accept `2` or `2.0`; non-numbers, out-of-range values (probabilities
+  outside 0-1, `flying_px` > 100, `blur_px` > 20, `pose_deg` > 90, `min_range_mm` at or
+  above `max_range_mm`) are rejected when the config is validated.
 
 The defaults are a D455 at 1280×720. For a D435, set `baseline_mm` to 50 and
 `min_range_mm` to about 280. See `src/isaac_module/noise.py` for every key; an

@@ -41,9 +41,14 @@ Attributes:
                                     holes and range limits; colour: shot and read
                                     noise. "seed" makes it reproducible per camera
                                     and frame. "pose_mm"/"pose_deg" place a fixed
-                                    camera (position + target) off its configured
-                                    pose by an error drawn once, which DoCommand
-                                    {"command": "noise"} reports. Applies live.
+                                    camera (frame, or position plus an orientation
+                                    or target; not parent_prim) off its configured
+                                    pose by an error drawn once: an offset plus a
+                                    small rotation about the world axes, which the
+                                    sim gets as position + orientation_wxyz while
+                                    the frame system keeps the configured pose.
+                                    DoCommand {"command": "noise"} reports it.
+                                    Applies live.
 
 Frame-derived pose, target, fov_deg, near_clip_m, width, and height changes
 apply live between episodes. prim_path and parent_prim changes require a module
@@ -71,12 +76,31 @@ from ..noise import NoiseConfig, pose_error
 from ..noise import apply as apply_noise
 from ..pointcloud import encode_depth, optical_to_axes, to_pcd, unproject
 from ..sim_manager import CameraHandle, SimManager, camera_axes
+from ..spatial import look_at_quat, quat_from_euler_deg
 from .utils import (
     apply_camera_frame_to_attrs,
     camera_frame_orientation,
     get_attrs,
     validate_sim_component,
 )
+
+
+def _pose_source(attrs: Mapping[str, Any]) -> Optional[Tuple[list, list, str]]:
+    """(position, orientation_wxyz, kind) of a fixed camera as configured, in the order the
+    sim applies them (target, orientation_wxyz, orientation_rpy_deg), or None when the camera
+    has no position or orientation (or hangs off a prim) and pose error cannot apply."""
+    if attrs.get("parent_prim") or attrs.get("position") is None:
+        return None
+    position = [float(v) for v in attrs["position"]]
+    if attrs.get("target") is not None:
+        return position, list(look_at_quat(position, [float(v) for v in attrs["target"]])), "target"
+    if attrs.get("orientation_wxyz") is not None:
+        q = [float(v) for v in attrs["orientation_wxyz"]]
+        n = sum(v * v for v in q) ** 0.5
+        return position, [v / n for v in q], "quat"
+    if attrs.get("orientation_rpy_deg") is not None:
+        return position, list(quat_from_euler_deg(*(float(v) for v in attrs["orientation_rpy_deg"]))), "rpy"
+    return None
 
 
 class IsaacCamera(Camera, EasyResource):
@@ -154,10 +178,12 @@ class IsaacCamera(Camera, EasyResource):
             raise ValueError(f"{config.name}: {e}") from e
         if noise.enabled and (noise.pose_mm > 0 or noise.pose_deg > 0):
             placed = apply_camera_frame_to_attrs(config, dict(attrs))
-            if placed.get("parent_prim") or placed.get("position") is None or placed.get("target") is None:
+            if _pose_source(placed) is None:
                 raise ValueError(
                     f"{config.name}: noise.pose_mm/pose_deg need a fixed camera placed by "
-                    "position (or frame translation) and target"
+                    "position (or frame translation) and an orientation (frame orientation, "
+                    "orientation_wxyz, orientation_rpy_deg or target; an identity frame "
+                    "orientation counts as unset); parent_prim cameras are not supported"
                 )
         # cameras can always be created fresh, no asset/usd required
         return validate_sim_component(config, needs_source=False)
@@ -171,11 +197,17 @@ class IsaacCamera(Camera, EasyResource):
         depth_first = bool(attrs.pop("depth_first", False))
         noise = NoiseConfig.from_attrs(attrs.pop("noise", None))
         drawn: Dict[str, float] = {}
-        if noise.enabled and attrs.get("position") is not None and attrs.get("target") is not None:
-            # the camera's true pose is off its configured one by an error drawn once
-            attrs["position"], attrs["target"], drawn = pose_error(
-                attrs["position"], attrs["target"], noise, self.name
+        source = _pose_source(attrs) if noise.enabled and (noise.pose_mm > 0 or noise.pose_deg > 0) else None
+        if source is not None:
+            # the camera's true pose is off its configured one by an error drawn once: the sim
+            # gets position + orientation (a target camera keeps world axes, a frame one "ros");
+            # the frame system still has the configured pose
+            position, orientation, _ = source
+            attrs["position"], attrs["orientation_wxyz"], drawn = pose_error(
+                position, orientation, noise, self.name
             )
+            attrs.pop("target", None)
+            attrs.pop("orientation_rpy_deg", None)
         # create_camera may raise (restart required); only commit state after it
         self._handle = SimManager.get().create_camera(self.name, attrs)
         SimManager.get().attached(self, config, dependencies)
