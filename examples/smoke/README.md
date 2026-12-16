@@ -101,9 +101,10 @@ first Isaac boot is slow).
 
 Every poll is bounded (30 s) and every check has its own time limit (120 s; 240 s
 for the pick, 900 s for `live-reconfigure`). A check that does not return is a
-FAIL for that check, and the run goes on. The first connection and the boot wait
-are bounded only by `--boot-timeout`. In the worst case a run takes the boot
-timeout plus about 2300 s, so time-box it generously.
+FAIL for that check, and the run goes on. The first connect is not bounded (a connect
+that hangs never returns); once it connects, the retry loop and the boot wait
+each get a full `--boot-timeout`. Without a hung connect a run takes at most
+about twice the boot timeout plus 2700 s, so time-box it generously.
 
 Exit code: 0 if no check failed and at least one passed; 1 if a check failed or
 none passed; 2 if the run could not start (bad arguments, no connection, the
@@ -186,15 +187,15 @@ It then puts the config back, in a `finally`:
   itself.
 - SIGTERM (`timeout`, `kill`) cancels the run the way Ctrl-C does, so the
   restore still runs. SIGKILL cannot be handled. To time-box a run, put
-  `timeout` around the interpreter directly (`timeout 3600 .venv/bin/python
+  `timeout` around the interpreter directly (`timeout 4200 .venv/bin/python
   examples/smoke/smoke.py ...`), not around `uv run`, which may not forward the
-  signal. Give it a generous `-k` grace (a restore can take about a minute with
-  retries); a short one SIGKILLs the restore.
+  signal. Give it a generous `-k` grace (a restore can take about six minutes in the
+  worst case, with the re-read and retries); a short one SIGKILLs the restore.
 - Every cloud call is bounded to 30 s.
 - If the reconfigure and its restore both fail, the FAIL line carries both
   reasons.
-- If the part's `robot_config_json` is empty, the check SKIPs (a FAIL with
-  `--with-config-edits`) and pushes nothing, since an approximation of the
+- If the part's `robot_config_json` is empty, the check FAILs ("requested but
+  did not run") and pushes nothing, since an approximation of the
   config is not restored exactly.
 
 After the config is restored the check waits for the prop to go and resets the

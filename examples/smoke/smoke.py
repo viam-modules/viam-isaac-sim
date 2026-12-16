@@ -812,7 +812,10 @@ async def run_checks(rig: Rig, selected: list[str] | None = None, required: froz
         limit = check_timeout(cid)
         rig.attempted.add(cid)
         try:
-            detail = await asyncio.wait_for(check(rig), limit)
+            # asyncio.timeout, not wait_for: wait_for runs the check in its own task, and a
+            # SIGTERM that cancels the run would lose the check's hand-fix FAIL line
+            async with asyncio.timeout(limit):
+                detail = await check(rig)
             verdict = "PASS"
         except Skipped as exc:
             detail, verdict = str(exc), "SKIP"
@@ -825,7 +828,7 @@ async def run_checks(rig: Rig, selected: list[str] | None = None, required: froz
                 # only a timeout at the check's own limit is a hang; one the check raised sooner is an ordinary failure
                 detail = f"hung: no result after {limit:.0f} s (a call did not return)"
                 if cid == "live-reconfigure":
-                    detail += "; the config restore ran, the world was not reset"
+                    detail += "; the config was restored if it had been edited, and the world was not reset"
                 verdict = "FAIL"
             else:
                 detail, verdict = f"{safe_error(exc)} (the message is withheld; --debug prints it)", "FAIL"

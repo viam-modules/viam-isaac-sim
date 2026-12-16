@@ -1433,3 +1433,61 @@ def test_every_hardware_check_has_a_good_and_a_broken_case():
     hardware = {cid for cid, _ in script.CHECKS} - {"live-reconfigure"}
     assert {c[0] for c in HARDWARE_CASES if c[2] is None} == hardware
     assert {c[0] for c in HARDWARE_CASES if c[2] is not None} == hardware
+
+
+# ---- round 5: SIGTERM with a failed restore, and the required set ----------------
+
+
+def test_a_cancel_with_a_failed_restore_still_prints_the_hand_fix_line(monkeypatch, capsys):
+    script = smoke_script()
+    rig, app = _restore_rig(script, monkeypatch, itertools.count(10), fail_pushes={1, 2, 3, 4})
+
+    async def hung(rig_):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(script, "unanswered", hung)
+    monkeypatch.setattr(script, "CHECKS", [("live-reconfigure", script.check_live_reconfigure)])
+    rig.attempted = set()
+
+    async def run():
+        task = asyncio.ensure_future(script.run_checks(rig))
+        while not app.pushes:  # the edit landed, so the check is inside its body
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        task.cancel()  # what SIGTERM does
+        return await task
+
+    result = asyncio.run(run())
+    out = capsys.readouterr().out
+    assert "FAIL live-reconfigure" in out and "may still contain" in out and "the check was cut off first" in out
+    assert result.failed == 1
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--only", "ran,skips"], ["--with-config-edits", "--part-id", "p"]],
+    ids=["only", "with-config-edits"],
+)
+def test_main_exits_1_when_a_requested_check_cannot_run(monkeypatch, extra):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+
+    async def ran(rig):
+        return "ok"
+
+    async def skips(rig):
+        raise script.Skipped("not today")
+
+    monkeypatch.setattr(script, "CHECKS", [("ran", ran), ("skips" if "--only" in extra else "live-reconfigure", skips)])
+
+    class Machine:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(script, "connect_when_online", lambda *a: _async(Machine()))
+    monkeypatch.setattr(script, "wait_for_boot", lambda *a: _async(None))
+    monkeypatch.setattr(script, "Rig", lambda machine, cell: run_rig())
+    assert script.main(["host", "--api-key-id", KEY_ID, "--api-key", "k", *extra]) == 1
