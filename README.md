@@ -1059,6 +1059,33 @@ consumers that decode only the first image, such as `obstacles-depth`.
 (`width_px`, `height_px`, `focal_x_px`, `focal_y_px`, `center_x_px`,
 `center_y_px`). Without `depth`, `get_point_cloud` is not implemented.
 
+`noise` adds RealSense D4xx-like sensor noise to what the camera serves (`get_image`,
+`get_images`, `get_point_cloud`). It is off unless `"enabled": true`, and it applies
+live. Episode captures read the sim directly and stay clean.
+
+- **Depth:**
+  - axial noise in disparity, correlated over a `grid_px` window, so
+    σz = z² · `subpixel` / (f · `baseline_mm`);
+  - flying pixels at depth edges;
+  - the IR shadow beside near objects, along `baseline_axis`;
+  - random and dark-pixel holes (`hole_p`, `dark_p`, `dark_level`);
+  - `min_range_mm`/`max_range_mm`.
+- **Colour:** shot and read noise after a slight blur (`shot`, `read`, `blur_px`).
+- **Reproducibility:** with the same `seed`, each camera's noise sequence repeats from
+  start-up.
+- **Placement error:** `pose_mm`/`pose_deg` place a fixed camera (placed by `position`
+  or frame translation, plus `target`) off its configured pose by an error drawn once.
+  This models mounting error, so the frame system is slightly wrong, as it is on a
+  real cell. DoCommand `{"command": "noise"}` reports the error drawn.
+
+The defaults are a D455 at 1280×720. For a D435, set `baseline_mm` to 50 and
+`min_range_mm` to about 280. See `src/isaac_module/noise.py` for every key; an
+unknown key is rejected.
+
+```json
+"noise": {"enabled": true, "seed": 7, "baseline_axis": "y", "pose_mm": 8, "pose_deg": 0.4}
+```
+
 **Breaking change / migration:** a fixed camera oriented through the standard
 `frame` now uses Viam's camera convention, Z out of the lens (X right, Y down),
 matching real cameras and Viam's `obstacles_depth`; this is the same optical

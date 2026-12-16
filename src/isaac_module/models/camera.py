@@ -35,6 +35,15 @@ Attributes:
                                     RealSense with depth listed first
   standard frame                  - preferred placement; conflicting legacy
                                     pose attributes are rejected
+  noise (object)                  - RealSense-like sensor noise (isaac_module/noise.py),
+                                    off unless "enabled": true. Depth: correlated
+                                    disparity noise, flying pixels, the IR shadow,
+                                    holes and range limits; colour: shot and read
+                                    noise. "seed" makes it reproducible per camera
+                                    and frame. "pose_mm"/"pose_deg" place a fixed
+                                    camera (position + target) off its configured
+                                    pose by an error drawn once, which DoCommand
+                                    {"command": "noise"} reports. Applies live.
 
 Frame-derived pose, target, fov_deg, near_clip_m, width, and height changes
 apply live between episodes. prim_path and parent_prim changes require a module
@@ -42,6 +51,7 @@ restart.
 """
 
 import asyncio
+import itertools
 from io import BytesIO
 from typing import Any, ClassVar, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -57,6 +67,8 @@ from viam.resource.easy_resource import EasyResource
 from viam.resource.types import Model, ModelFamily
 
 from .. import FAMILY, NAMESPACE
+from ..noise import NoiseConfig, pose_error
+from ..noise import apply as apply_noise
 from ..pointcloud import encode_depth, optical_to_axes, to_pcd, unproject
 from ..sim_manager import CameraHandle, SimManager, camera_axes
 from .utils import (
@@ -77,6 +89,9 @@ class IsaacCamera(Camera, EasyResource):
         self._depth = False
         self._max_depth_m: Optional[float] = None
         self._depth_first = False
+        self._noise = NoiseConfig()
+        self._pose_drawn: Dict[str, float] = {}
+        self._frames = itertools.count()
 
     @classmethod
     def new(
@@ -133,6 +148,17 @@ class IsaacCamera(Camera, EasyResource):
                 raise ValueError(f"{config.name}: max_depth_m must be > 0")
         if attrs.get("depth_first") and not attrs.get("depth"):
             raise ValueError(f'{config.name}: depth_first needs "depth": true')
+        try:
+            noise = NoiseConfig.from_attrs(attrs.get("noise"))
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"{config.name}: {e}") from e
+        if noise.enabled and (noise.pose_mm > 0 or noise.pose_deg > 0):
+            placed = apply_camera_frame_to_attrs(config, dict(attrs))
+            if placed.get("parent_prim") or placed.get("position") is None or placed.get("target") is None:
+                raise ValueError(
+                    f"{config.name}: noise.pose_mm/pose_deg need a fixed camera placed by "
+                    "position (or frame translation) and target"
+                )
         # cameras can always be created fresh, no asset/usd required
         return validate_sim_component(config, needs_source=False)
 
@@ -143,12 +169,21 @@ class IsaacCamera(Camera, EasyResource):
         # viam-side only: never sent to the sim, so it changes even mid-episode
         max_depth = attrs.pop("max_depth_m", None)
         depth_first = bool(attrs.pop("depth_first", False))
+        noise = NoiseConfig.from_attrs(attrs.pop("noise", None))
+        drawn: Dict[str, float] = {}
+        if noise.enabled and attrs.get("position") is not None and attrs.get("target") is not None:
+            # the camera's true pose is off its configured one by an error drawn once
+            attrs["position"], attrs["target"], drawn = pose_error(
+                attrs["position"], attrs["target"], noise, self.name
+            )
         # create_camera may raise (restart required); only commit state after it
         self._handle = SimManager.get().create_camera(self.name, attrs)
         SimManager.get().attached(self, config, dependencies)
         self._max_depth_m = float(max_depth) if max_depth is not None else None
         self._depth = bool(attrs.get("depth", False))
         self._depth_first = depth_first
+        self._noise = noise
+        self._pose_drawn = drawn
         self._attrs = attrs
 
     def _h(self) -> CameraHandle:
@@ -168,9 +203,16 @@ class IsaacCamera(Camera, EasyResource):
         img.save(buf, format="JPEG", quality=90)
         return ViamImage(buf.getvalue(), CameraMimeType.JPEG)
 
+    def _noised(self, rgb, depth):
+        """The render with this camera's noise (unchanged when noise is off)."""
+        if not self._noise.enabled:
+            return rgb, depth
+        rng = self._noise.rng(self.name, next(self._frames))
+        return apply_noise(rgb, depth, self._noise, rng)
+
     async def get_image(self, mime_type: str = "", **kwargs) -> ViamImage:
         return await asyncio.to_thread(
-            lambda: self._encode_rgb(self._h().get_rgb(), mime_type)
+            lambda: self._encode_rgb(self._noised(self._h().get_rgb(), None)[0], mime_type)
         )
 
     def _named_images(self, names: Optional[Sequence[str]] = None) -> List[NamedImage]:
@@ -182,6 +224,7 @@ class IsaacCamera(Camera, EasyResource):
         want_depth = self._depth and "depth" in want
         h = self._h()
         rgb, depth = h.get_rgbd() if want_depth else (h.get_rgb(), None)
+        rgb, depth = self._noised(rgb, depth)
         out = []
         if want_color:
             color = self._encode_rgb(rgb)
@@ -209,7 +252,7 @@ class IsaacCamera(Camera, EasyResource):
 
     def _point_cloud(self) -> bytes:
         handle = self._h()
-        rgb, depth = handle.get_rgbd()
+        rgb, depth = self._noised(*handle.get_rgbd())
         points, colors = unproject(depth, handle.intrinsics(), rgb, self._max_depth_m)
         return to_pcd(optical_to_axes(points, camera_axes(self._attrs)), colors)
 
@@ -217,6 +260,11 @@ class IsaacCamera(Camera, EasyResource):
         if not self._depth:
             raise NotImplementedError(f'{self.name}: point clouds need "depth": true')
         return await asyncio.to_thread(self._point_cloud), CameraMimeType.PCD
+
+    async def do_command(self, command: Mapping[str, Any], **kwargs) -> Mapping[str, Any]:
+        if command.get("command") == "noise":
+            return {"enabled": self._noise.enabled, "seed": self._noise.seed, "pose_error": self._pose_drawn}
+        raise NotImplementedError(f"{self.name}: unknown command {command.get('command')!r}")
 
     async def get_geometries(self, **kwargs):
         # cameras occupy no space; needed so the motion service can build a
