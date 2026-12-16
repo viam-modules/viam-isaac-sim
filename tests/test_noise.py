@@ -15,7 +15,7 @@ from isaac_module.models.camera import IsaacCamera
 from isaac_module.models.utils import camera_frame_orientation
 from isaac_module.sim_manager import SimManager
 from isaac_module.noise import NoiseConfig, apply, depth_noise, pose_error, rgb_noise
-from isaac_module.spatial import look_at_quat, quat_rotate
+from isaac_module.spatial import look_at_quat, quat_from_axis_angle, quat_from_euler_deg, quat_rotate
 
 W, H = 480, 768
 
@@ -354,3 +354,121 @@ def test_pose_error_placement_rules(manager):
     IsaacCamera.validate_config(_cam("legacy", position=[0, 0, 1], orientation_wxyz=[0.7071068, 0.7071068, 0, 0], noise=on))
     IsaacCamera.validate_config(_cam("off", noise={"enabled": False, "pose_deg": 0.5}))
     IsaacCamera.validate_config(_frame_cam("framed", on))
+
+
+# --- follow-up: pin the pose maths, rpy cameras, placement and validation edges ---
+
+Q_CFG = look_at_quat([-1.3, 0.4, 2.2], [0.6, -0.3, 1.15])   # a non-trivial configured orientation
+VECS = [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.3, -0.5, 0.8)]
+
+
+def _assert_world_left_rotation(q_cfg, q2, d):
+    """q2 is the configured orientation turned by the reported rotation vector about the WORLD
+    axes (on the left): rotating any vector by q2 equals rotating it by q_cfg, then by the
+    reported rotation. A camera-frame composition or the opposite sign both fail this."""
+    rv = (d["rx_deg"], d["ry_deg"], d["rz_deg"])
+    dq = quat_from_axis_angle(rv, math.radians(d["angle_deg"]))
+    for v in VECS:
+        want = quat_rotate(dq, quat_rotate(tuple(q_cfg), v))
+        assert quat_rotate(tuple(q2), v) == pytest.approx(want, abs=1e-9)
+
+
+def test_pose_error_rotates_about_the_world_axes_with_the_reported_sign():
+    c = cfg(pose_deg=3.0)
+    for k in range(20):
+        _, q2, d = pose_error([0.0, 0.0, 1.0], list(Q_CFG), c, f"cam{k}")
+        assert d["angle_deg"] > 0.1
+        _assert_world_left_rotation(Q_CFG, q2, d)
+
+
+def test_cameras_get_the_reported_rotation_for_target_quat_rpy_and_frame(manager):
+    on = {"enabled": True, "seed": 5, "pose_mm": 4.0, "pose_deg": 3.0}
+    eye = [-1.3, 0.4, 2.2]
+    q_leg = tuple(look_at_quat(eye, [0.6, -0.3, 1.15]))
+    framed = _frame_cam("rot_frame", on)
+    cases = {
+        "rot_target": (_cam("rot_target", position=eye, target=[0.6, -0.3, 1.15], noise=on), q_leg),
+        "rot_quat": (_cam("rot_quat", position=eye, orientation_wxyz=list(q_leg), noise=on), q_leg),
+        "rot_rpy": (_cam("rot_rpy", position=eye, orientation_rpy_deg=[10, 20, 30], noise=on),
+                    tuple(quat_from_euler_deg(10, 20, 30))),
+        "rot_frame": (framed, tuple(camera_frame_orientation(framed))),
+    }
+    for name, (config, q_cfg) in cases.items():
+        IsaacCamera.validate_config(config)
+        cam = IsaacCamera.new(config, {})
+        d = cam._pose_drawn
+        assert d["angle_deg"] > 0.1, name
+        _assert_world_left_rotation(q_cfg, cam._attrs["orientation_wxyz"], d)
+
+
+def test_rpy_oriented_camera_supports_pose_error(manager):
+    on = {"enabled": True, "seed": 6, "pose_mm": 5.0, "pose_deg": 0.5}
+    eye = [0.5, -0.2, 1.5]
+    config = _cam("rpy", position=eye, orientation_rpy_deg=[10, 20, 30], noise=on)
+    IsaacCamera.validate_config(config)
+    cam = IsaacCamera.new(config, {})
+    q_cfg = quat_from_euler_deg(10, 20, 30)
+    assert "orientation_rpy_deg" not in cam._attrs and "target" not in cam._attrs
+    assert _angle_deg(q_cfg, cam._attrs["orientation_wxyz"]) == pytest.approx(cam._pose_drawn["angle_deg"], abs=1e-6)
+    assert cam._attrs["position"] != eye
+    # off again: the handle gets the rpy it was configured with, nothing else
+    cam.reconfigure(_cam("rpy", position=eye, orientation_rpy_deg=[10, 20, 30]), {})
+    assert cam._handle._attrs["orientation_rpy_deg"] == [10, 20, 30]
+    assert "orientation_wxyz" not in cam._handle._attrs
+
+
+def test_parent_prim_with_pose_error_is_refused_for_that_reason(manager):
+    on = {"enabled": True, "pose_deg": 0.5}
+    config = _cam("pp", position=[0, 0, 1], orientation_wxyz=[1, 0, 0, 0], parent_prim="/World/x", noise=on)
+    with pytest.raises(ValueError, match=r"pp: noise\.pose_mm/pose_deg need a fixed camera"):
+        IsaacCamera.validate_config(config)
+    IsaacCamera.validate_config(_cam("pp", position=[0, 0, 1], orientation_wxyz=[1, 0, 0, 0],
+                                     parent_prim="/World/x", noise={"enabled": True}))
+
+
+def test_rotation_draws_are_clipped_at_three_sigma():
+    sd = 1.0
+    c = cfg(pose_deg=sd)
+    biggest = 0.0
+    for k in range(5000):
+        _, _, d = pose_error([0.0, 0.0, 1.0], list(Q_CFG), c, f"cam{k}")
+        biggest = max(biggest, abs(d["rx_deg"]), abs(d["ry_deg"]), abs(d["rz_deg"]))
+    assert biggest <= 3 * sd + 1e-9
+    assert biggest == pytest.approx(3 * sd, abs=1e-9)           # the clip is reached, not just unreached
+
+
+def test_pose_deg_is_capped_so_the_reported_angle_is_the_real_one():
+    NoiseConfig.from_attrs({"enabled": True, "pose_deg": 30})
+    with pytest.raises(ValueError, match="pose_deg"):
+        NoiseConfig.from_attrs({"enabled": True, "pose_deg": 31})
+    c = cfg(pose_deg=30.0)
+    for k in range(300):
+        _, q2, d = pose_error([0.0, 0.0, 1.0], list(Q_CFG), c, f"cam{k}")
+        assert d["angle_deg"] < 180.0
+        assert _angle_deg(Q_CFG, q2) == pytest.approx(d["angle_deg"], abs=1e-6)
+
+
+def test_zero_pose_error_leaves_the_configured_attrs_alone(manager):
+    eye, tgt = [-1.3, 0.0, 2.2], [0.6, 0.0, 1.15]
+    for noise in ({"enabled": True, "seed": 4},
+                  {"enabled": True, "seed": 4, "pose_mm": 0, "pose_deg": 0}):
+        cam = IsaacCamera.new(_cam("zero", position=eye, target=tgt, noise=noise), {})
+        assert cam._handle._attrs["target"] == tgt and cam._handle._attrs["position"] == eye
+        assert "orientation_wxyz" not in cam._handle._attrs
+        assert cam._pose_drawn == {}
+
+
+@pytest.mark.parametrize("attrs", [
+    {"position": [0, 0], "target": [1, 0, 0]},
+    {"position": [0, 0, 1, 2], "target": [1, 0, 0]},
+    {"position": 5, "target": [1, 0, 0]},
+    {"position": [0, 0, 1], "target": [1, 0]},
+    {"position": [0, 0, 1], "orientation_wxyz": [0, 0, 0, 0]},
+    {"position": [0, 0, 1], "orientation_wxyz": [1, 0, 0]},
+    {"position": [0, 0, 1], "orientation_wxyz": [1, 0, 0, 0, 0]},
+    {"position": [0, 0, 1], "orientation_rpy_deg": [0, 0]},
+    {"position": [0, 0, 1], "orientation_rpy_deg": 3},
+])
+def test_malformed_pose_attrs_with_pose_noise_name_the_camera(manager, attrs):
+    with pytest.raises(ValueError, match="badpose: noise.pose_mm/pose_deg"):
+        IsaacCamera.validate_config(_cam("badpose", noise={"enabled": True, "pose_deg": 0.5}, **attrs))

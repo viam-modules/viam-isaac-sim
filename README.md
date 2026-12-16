@@ -1061,7 +1061,9 @@ consumers that decode only the first image, such as `obstacles-depth`.
 
 `noise` adds RealSense D4xx-like sensor noise to what the camera serves (`get_image`,
 `get_images`, `get_point_cloud`). It is off unless `"enabled": true`, and it applies
-live. Episode captures read the sim directly and stay clean.
+live. Sensor noise is applied only to what the camera serves; episode captures read the
+sim directly and carry none of it. With `pose_mm`/`pose_deg`, though, the sim camera itself
+sits at the moved pose, so anything that reads it sees that pose.
 
 - **Depth:**
   - axial noise in disparity, correlated over a `grid_px` window, so
@@ -1081,15 +1083,17 @@ live. Episode captures read the sim directly and stay clean.
   oriented through the standard `frame` (Z out of the lens) is the case that matches a
   real cell's calibration error. A `target` camera also works (the sim gets the rotated
   look-at orientation instead of a moved target, so a straight-down camera does not
-  flip), but its clouds are returned in Isaac's world axes (see the point cloud note below). A camera needs
-  a position and an orientation (frame orientation, `orientation_wxyz`,
-  `orientation_rpy_deg` or `target`; an identity frame orientation counts as unset);
-  `parent_prim` cameras are not supported. DoCommand `{"command": "noise"}` reports
+  flip), but its clouds are returned in Isaac's world axes (see the point cloud
+  note below). `pose_deg` is at most 30, so the reported `angle_deg` (at most
+  3σ·√3, about 156° at the cap) is always the actual rotation, which stays under 180°.
+  A camera needs a position and an orientation (frame orientation,
+  `orientation_wxyz`, `orientation_rpy_deg` or `target`; an identity frame
+  orientation counts as unset); `parent_prim` cameras are not supported. DoCommand `{"command": "noise"}` reports
   `dx_mm`/`dy_mm`/`dz_mm`, `rx_deg`/`ry_deg`/`rz_deg` (about the world axes) and
   `angle_deg`.
 - **Validation:** whole-number keys (`seed`, `grid_px`, `flying_px`, `dark_level`,
   `shadow_sign`) accept `2` or `2.0`; non-numbers, out-of-range values (probabilities
-  outside 0-1, `flying_px` > 100, `blur_px` > 20, `pose_deg` > 90, `min_range_mm` at or
+  outside 0-1, `flying_px` > 100, `blur_px` > 20, `pose_deg` > 30, `min_range_mm` at or
   above `max_range_mm`) are rejected when the config is validated.
 
 The defaults are a D455 at 1280×720. For a D435, set `baseline_mm` to 50 and

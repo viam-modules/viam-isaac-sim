@@ -91,15 +91,28 @@ def _pose_source(attrs: Mapping[str, Any]) -> Optional[Tuple[list, list, str]]:
     has no position or orientation (or hangs off a prim) and pose error cannot apply."""
     if attrs.get("parent_prim") or attrs.get("position") is None:
         return None
-    position = [float(v) for v in attrs["position"]]
+
+    def vec(key: str, n: int) -> list:
+        raw = attrs[key]
+        try:
+            v = [float(x) for x in raw]
+        except (TypeError, ValueError) as e:
+            raise ValueError(f"{key} must be a list of {n} numbers") from e
+        if len(v) != n:
+            raise ValueError(f"{key} must be a list of {n} numbers, got {len(v)}")
+        return v
+
+    position = vec("position", 3)
     if attrs.get("target") is not None:
-        return position, list(look_at_quat(position, [float(v) for v in attrs["target"]])), "target"
+        return position, list(look_at_quat(position, vec("target", 3))), "target"
     if attrs.get("orientation_wxyz") is not None:
-        q = [float(v) for v in attrs["orientation_wxyz"]]
+        q = vec("orientation_wxyz", 4)
         n = sum(v * v for v in q) ** 0.5
+        if n == 0:
+            raise ValueError("orientation_wxyz must not be all zeros")
         return position, [v / n for v in q], "quat"
     if attrs.get("orientation_rpy_deg") is not None:
-        return position, list(quat_from_euler_deg(*(float(v) for v in attrs["orientation_rpy_deg"]))), "rpy"
+        return position, list(quat_from_euler_deg(*vec("orientation_rpy_deg", 3))), "rpy"
     return None
 
 
@@ -178,7 +191,11 @@ class IsaacCamera(Camera, EasyResource):
             raise ValueError(f"{config.name}: {e}") from e
         if noise.enabled and (noise.pose_mm > 0 or noise.pose_deg > 0):
             placed = apply_camera_frame_to_attrs(config, dict(attrs))
-            if _pose_source(placed) is None:
+            try:
+                source = _pose_source(placed)
+            except ValueError as e:
+                raise ValueError(f"{config.name}: noise.pose_mm/pose_deg: {e}") from e
+            if source is None:
                 raise ValueError(
                     f"{config.name}: noise.pose_mm/pose_deg need a fixed camera placed by "
                     "position (or frame translation) and an orientation (frame orientation, "

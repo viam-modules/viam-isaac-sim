@@ -132,7 +132,7 @@ class NoiseConfig:
         cfg.read = _real("read", cfg.read, 0)
         cfg.blur_px = _real("blur_px", cfg.blur_px, 0, 20)
         cfg.pose_mm = _real("pose_mm", cfg.pose_mm, 0)
-        cfg.pose_deg = _real("pose_deg", cfg.pose_deg, 0, 90)
+        cfg.pose_deg = _real("pose_deg", cfg.pose_deg, 0, 30)
         return cfg
 
     def rng(self, name: str, n: int) -> np.random.Generator:
