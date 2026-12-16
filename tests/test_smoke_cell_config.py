@@ -7,6 +7,7 @@ import asyncio
 import copy
 import importlib.util
 import inspect
+import itertools
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -298,6 +300,8 @@ class FakeAppClient:
     async def update_robot_part(self, part_id, name, **kwargs):
         self.pushes.append({"part_id": part_id, "name": name, **kwargs})
         self.part.robot_config_json = kwargs["robot_config_json"]
+        self.part.last_updated = f"t{len(self.pushes)}"  # every push moves it
+        return self.part
 
 
 def test_add_probe_prop_changes_only_the_world_props():
@@ -475,8 +479,10 @@ class FlakyAppClient(FakeAppClient):
             raise ConnectionError("push failed")
         if n not in self.ignore_pushes:
             self.part.robot_config_json = kwargs["robot_config_json"]
+            self.part.last_updated = f"t{len(self.pushes)}"
         if n in self.raise_after_apply:
             raise TimeoutError("timed out after the server applied it")
+        return self.part
 
 
 ORIGINAL = json.dumps({"components": [{"name": "sim-world", "attributes": {"props": []}}]}, indent=1)
@@ -693,7 +699,7 @@ def _happy_rig(script, monkeypatch, loop_values):
         resets.append(command)
 
     rig.world = SimpleNamespace(do_command=do_command)
-    values = iter(loop_values)
+    values = iter(loop_values)  # body start, one poll, the restore's poll, after the reset
     exists = iter([False, True, False])  # pre-check, after the edit, after the restore
 
     async def loops(rig_):
@@ -713,15 +719,15 @@ def _happy_rig(script, monkeypatch, loop_values):
 
 def test_the_check_passes_when_the_counter_rises_and_the_config_is_restored(monkeypatch):
     script = smoke_script()
-    rig, app, resets = _happy_rig(script, monkeypatch, [10, 14])
+    rig, app, resets = _happy_rig(script, monkeypatch, [10, 14, 18, 22])
     detail = asyncio.run(script.check_live_reconfigure(rig))
-    assert "10 -> 14" in detail and app.part.robot_config_json == ORIGINAL
+    assert "10 -> 22" in detail and app.part.robot_config_json == ORIGINAL
     assert resets == [{"command": "reset"}]
 
 
 def test_the_check_fails_when_the_counter_falls_but_still_restores(monkeypatch):
     script = smoke_script()
-    rig, app, _ = _happy_rig(script, monkeypatch, [10, 3])
+    rig, app, _ = _happy_rig(script, monkeypatch, [10, 3, 5, 6])
     with pytest.raises(script.CheckFailed, match="Kit restarted"):
         asyncio.run(script.check_live_reconfigure(rig))
     assert app.part.robot_config_json == ORIGINAL
@@ -744,6 +750,7 @@ def test_the_check_reports_the_refused_edit_and_makes_no_hand_fix_claim(monkeypa
     app = FlakyAppClient(ORIGINAL, fail_pushes=set(range(20)))
     rig = _reconfigure_rig(script, app, monkeypatch)
     rig.world = SimpleNamespace(do_command=lambda c: _async({}))
+    monkeypatch.setattr(script, "world_loops", lambda rig_: _async(1.0))
     with pytest.raises(ConnectionError):
         asyncio.run(script.check_live_reconfigure(rig))
     assert "fix it by hand" not in capsys.readouterr().err
@@ -770,7 +777,7 @@ def test_a_normalised_read_back_without_the_probe_is_not_a_restore_error():
 def test_the_check_says_normalised_and_asks_for_no_hand_fix(monkeypatch, capsys):
     script = smoke_script()
     monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
-    rig, app, _ = _happy_rig(script, monkeypatch, [10, 14])
+    rig, app, _ = _happy_rig(script, monkeypatch, [10, 14, 18, 22])
     app = NormalisingAppClient(ORIGINAL)
     monkeypatch.setattr(script, "open_app_client", lambda options: _async(SimpleNamespace(app_client=app, close=lambda: None)))
     with pytest.raises(script.CheckFailed, match="normalised") as caught:
@@ -831,7 +838,7 @@ def test_setup_and_check_failures_print_the_status_not_the_message(monkeypatch, 
     monkeypatch.setattr(script, "CHECKS", [("x", failing_check)])
     monkeypatch.setattr(script.asyncio, "sleep", noop)
     rig = SimpleNamespace(world=SimpleNamespace(do_command=noop), attempted=set())
-    assert asyncio.run(script.run_checks(rig)) == 1
+    assert asyncio.run(script.run_checks(rig)).failed == 1
     out = capsys.readouterr()
     assert "UNAVAILABLE" in out.out and "host.example" not in out.out + out.err and "SECRET" not in out.out + out.err
 
@@ -849,3 +856,580 @@ def test_a_missing_sigterm_handler_api_does_not_stop_the_run(monkeypatch):
         script.cancel_on_sigterm()
 
     asyncio.run(main())
+
+
+# ---- round 4: hangs, exit codes, the restore phase, concurrent edits -------------
+
+
+def quick_sleep(monkeypatch, cap=0.01):
+    """asyncio.sleep that cuts the script's own pauses (up to 2 s) to `cap`
+    and leaves longer ones, which the tests use as hangs, alone."""
+    orig = asyncio.sleep
+
+    async def sleep(delay, *args, **kwargs):
+        await orig(min(delay, cap) if delay <= 2.0 else delay, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+
+def run_rig():
+    async def noop(*a, **k):
+        return {}
+
+    return SimpleNamespace(world=SimpleNamespace(do_command=noop), attempted=set())
+
+
+def test_wait_until_cuts_off_a_hung_probe():
+    script = smoke_script()
+
+    async def hung():
+        await asyncio.sleep(3)
+
+    started = time.monotonic()
+    with pytest.raises(script.CheckFailed, match="TimeoutError"):
+        asyncio.run(script.wait_until(hung, "nothing", timeout_s=0.5))
+    assert time.monotonic() - started < 1.5
+
+
+def test_a_hung_check_fails_and_the_run_goes_on(monkeypatch, capsys):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+
+    async def hang(rig):
+        await asyncio.sleep(5)
+
+    async def fine(rig):
+        return "ok"
+
+    monkeypatch.setattr(script, "CHECKS", [("hang", hang), ("fine", fine)])
+    monkeypatch.setattr(script, "CHECK_TIMEOUTS_S", {"hang": 0.05})
+    result = asyncio.run(script.run_checks(run_rig()))
+    out = capsys.readouterr().out
+    assert "FAIL hang - hung" in out and "PASS fine" in out
+    assert (result.passed, result.failed) == (1, 1)
+
+
+def test_a_timeout_the_check_raised_itself_is_not_called_a_hang(monkeypatch, capsys):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+
+    async def inner_timeout(rig):
+        raise TimeoutError("a cloud call")
+
+    monkeypatch.setattr(script, "CHECKS", [("inner", inner_timeout)])
+    assert asyncio.run(script.run_checks(run_rig())).failed == 1
+    out = capsys.readouterr().out
+    assert "FAIL inner - TimeoutError" in out and "hung" not in out and "a cloud call" not in out
+
+
+def test_a_hung_live_reconfigure_restores_the_config_and_says_hung(monkeypatch, capsys):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+    rig, app, _ = _happy_rig(script, monkeypatch, [10, 14, 18, 22])
+
+    async def hung(rig_):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(script, "unanswered", hung)
+    monkeypatch.setattr(script, "CHECKS", [("live-reconfigure", script.check_live_reconfigure)])
+    monkeypatch.setattr(script, "CHECK_TIMEOUTS_S", {"live-reconfigure": 0.2})
+    rig.attempted = set()
+    assert asyncio.run(script.run_checks(rig)).failed == 1
+    assert "FAIL live-reconfigure - hung" in capsys.readouterr().out
+    assert app.part.robot_config_json == ORIGINAL and len(app.pushes) == 2
+
+
+def test_the_first_world_reset_is_bounded(monkeypatch):
+    script = smoke_script()
+    monkeypatch.setattr(script, "RESET_TIMEOUT_S", 0.05)
+
+    async def hung(*a, **k):
+        await asyncio.sleep(5)
+
+    rig = SimpleNamespace(world=SimpleNamespace(do_command=hung), attempted=set())
+    with pytest.raises(script.CheckFailed, match="did not return"):
+        asyncio.run(script.run_checks(rig))
+
+
+def test_a_requested_check_that_skips_is_a_fail(monkeypatch, capsys):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+
+    async def skips(rig):
+        raise script.Skipped("not today")
+
+    monkeypatch.setattr(script, "CHECKS", [("x", skips)])
+    assert asyncio.run(script.run_checks(run_rig())).skipped == 1
+    assert "SKIP x - not today" in capsys.readouterr().out
+    result = asyncio.run(script.run_checks(run_rig(), ["x"], {"x"}))
+    assert (result.failed, result.skipped) == (1, 0)
+    assert "FAIL x - requested but did not run: not today" in capsys.readouterr().out
+
+
+def test_only_the_drop_check_alone_fails(monkeypatch, capsys):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+    result = asyncio.run(script.run_checks(run_rig(), ["photo-eye-counts-drop"], {"photo-eye-counts-drop"}))
+    assert result.failed == 1 and "needs suction-picks-cube" in capsys.readouterr().out
+
+
+def test_main_exits_1_when_nothing_passed(monkeypatch, capsys):
+    script = smoke_script()
+
+    async def nothing_ran(*a, **k):
+        return script.RunResult(0, 0, 3)
+
+    monkeypatch.setattr(script, "main_async", nothing_ran)
+    assert script.main(["host", "--api-key-id", KEY_ID, "--api-key", "k"]) == 1
+    assert "no check passed" in capsys.readouterr().out
+
+
+def test_with_config_edits_needs_live_reconfigure_in_only(capsys):
+    script = smoke_script()
+    args = ["host", "--api-key-id", KEY_ID, "--api-key", "k", "--with-config-edits", "--part-id", "p"]
+    assert script.main([*args, "--only", "spawner"]) == 2
+    assert "live-reconfigure" in capsys.readouterr().err
+
+
+def test_an_empty_only_list_exits_2(capsys):
+    script = smoke_script()
+    assert script.main(["host", "--api-key-id", KEY_ID, "--api-key", "k", "--only", ","]) == 2
+    assert "names no check id" in capsys.readouterr().err
+
+
+def _restore_rig(script, monkeypatch, loop_values, fail_pushes=()):
+    """_happy_rig with the polls that follow a body failure free to repeat."""
+    quick_sleep(monkeypatch)
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+    app = FlakyAppClient(ORIGINAL, fail_pushes=fail_pushes)
+    rig = _reconfigure_rig(script, app, monkeypatch)
+    rig.world = SimpleNamespace(do_command=lambda c: _async({}))
+    values = iter(loop_values)
+    seen = []
+
+    async def loops(rig_):
+        return next(values)
+
+    async def prop_exists(rig_, name):  # absent for the pre-check, there until the restore push lands
+        seen.append(name)
+        return len(seen) > 1 and len(app.pushes) < 2
+
+    async def nothing_dead(rig_):
+        return []
+
+    monkeypatch.setattr(script, "world_loops", loops)
+    monkeypatch.setattr(script, "prop_exists", prop_exists)
+    monkeypatch.setattr(script, "unanswered", nothing_dead)
+    return rig, app
+
+
+def test_counter_fall_during_the_restore_fails(monkeypatch):
+    script = smoke_script()
+    rig, app = _restore_rig(script, monkeypatch, [10, 14, 16, 2])
+    with pytest.raises(script.CheckFailed, match=r"fell 16 -> 2 \(during the restore\)"):
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert app.part.robot_config_json == ORIGINAL
+
+
+def test_counter_stall_during_the_restore_fails(monkeypatch):
+    script = smoke_script()
+    rig, _ = _restore_rig(script, monkeypatch, [10, 14, 14, 14])
+    with pytest.raises(script.CheckFailed, match="did not rise during the restore"):
+        asyncio.run(script.check_live_reconfigure(rig))
+
+
+def test_a_counter_fall_in_the_body_is_not_blamed_on_the_restore(monkeypatch):
+    script = smoke_script()
+    rig, _ = _restore_rig(script, monkeypatch, [10, 3, 5, 6])
+    with pytest.raises(script.CheckFailed, match="Kit restarted") as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert "during the restore" not in str(caught.value)
+
+
+def _failing_body_rig(script, monkeypatch, **kwargs):
+    """A rig whose body times out at once because a component never answers."""
+    rig, app = _restore_rig(script, monkeypatch, itertools.count(10), **kwargs)
+
+    async def one_dead(rig_):
+        return ["arm"]
+
+    monkeypatch.setattr(script, "unanswered", one_dead)
+    monkeypatch.setattr(script, "RECONFIGURE_TIMEOUT_S", 0.05)
+    return rig, app
+
+
+def test_body_failure_and_restore_failure_are_both_reported(monkeypatch, capsys):
+    script = smoke_script()
+    rig, app = _failing_body_rig(script, monkeypatch, fail_pushes={1, 2, 3, 4})
+    with pytest.raises(script.CheckFailed) as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    message = str(caught.value)
+    assert "may still contain" in message and "the reconfigure itself failed first: timed out" in message
+    assert "timed out" in capsys.readouterr().err
+
+
+def test_a_non_check_body_error_is_named_by_type_only(monkeypatch, capsys):
+    script = smoke_script()
+    rig, _ = _restore_rig(script, monkeypatch, [], fail_pushes={1, 2, 3, 4})
+
+    async def broken(rig_):
+        raise ConnectionError("SECRET")
+
+    monkeypatch.setattr(script, "world_loops", broken)
+    with pytest.raises(script.CheckFailed) as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    shown = str(caught.value) + capsys.readouterr().err
+    assert "failed first: ConnectionError" in shown and "SECRET" not in shown
+
+
+def test_cause_text_names_a_cancel_and_our_own_text():
+    script = smoke_script()
+    error = script.RestoreError("x")
+    assert script.cause_text(error) == ""
+    error.__context__ = asyncio.CancelledError()
+    assert "cut off" in script.cause_text(error) and "CancelledError" not in script.cause_text(error)
+    error.__context__ = script.CheckFailed("our words")
+    assert script.cause_text(error).endswith(": our words")
+
+
+def test_body_failure_and_world_problem_are_both_reported(monkeypatch):
+    script = smoke_script()
+    rig, _ = _failing_body_rig(script, monkeypatch)
+
+    async def reset_fails(command):
+        raise ConnectionError("SECRET")
+
+    rig.world = SimpleNamespace(do_command=reset_fails)
+    with pytest.raises(script.CheckFailed) as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert "timed out" in str(caught.value) and "did not settle" in str(caught.value) and "SECRET" not in str(caught.value)
+
+
+def test_a_body_failure_alone_keeps_its_own_exception(monkeypatch):
+    script = smoke_script()
+    rig, _ = _failing_body_rig(script, monkeypatch)
+    with pytest.raises(script.CheckFailed, match="timed out") as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert "also" not in str(caught.value)
+
+
+def _foreign(app, remove_probe=False):
+    """Someone else edits the part while the body runs."""
+    config = json.loads(app.part.robot_config_json)
+    config["components"].append({"name": "someone-elses-component"})
+    if remove_probe:
+        config["components"][0]["attributes"]["props"] = []
+    app.part.robot_config_json = json.dumps(config)
+    app.part.last_updated = "theirs"
+
+
+def test_restore_refuses_to_overwrite_a_concurrent_edit():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL)
+
+    async def body():
+        _foreign(app)
+
+    with pytest.raises(script.ForeignEdit) as caught:
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, body, backoff_s=0))
+    assert caught.value.probe_present and len(app.pushes) == 1
+    assert "someone-elses-component" in app.part.robot_config_json
+
+
+def test_restore_proceeds_when_the_app_normalised_our_edit():
+    script = smoke_script()
+
+    class NormalisesTheEdit(FlakyAppClient):
+        async def update_robot_part(self, part_id, name, **kwargs):
+            result = await super().update_robot_part(part_id, name, **kwargs)
+            if len(self.pushes) == 1:
+                self.part.robot_config_json = json.dumps({**json.loads(self.part.robot_config_json), "added_by_app": True})
+            return result
+
+    app = NormalisesTheEdit(ORIGINAL)
+    asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, backoff_s=0))
+    assert app.part.robot_config_json == ORIGINAL and len(app.pushes) == 2
+
+
+def test_restore_proceeds_when_only_our_probe_changed_the_part_and_the_edit_push_raised():
+    script = smoke_script()
+    app = FlakyAppClient(ORIGINAL, raise_after_apply={0})  # no last_updated from the push: the config decides
+    with pytest.raises(TimeoutError):
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, backoff_s=0))
+    assert app.part.robot_config_json == ORIGINAL
+
+
+def test_restore_does_not_push_blind_when_the_part_cannot_be_re_read():
+    script = smoke_script()
+
+    class Unreadable(FlakyAppClient):
+        async def get_robot_part(self, part_id):
+            if self.pushes:
+                raise ConnectionError("SECRET")
+            return await super().get_robot_part(part_id)
+
+    app = Unreadable(ORIGINAL)
+    with pytest.raises(script.RestoreError, match="re-read") as caught:
+        asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, _noop, attempts=2, backoff_s=0))
+    assert len(app.pushes) == 1 and "SECRET" not in str(caught.value)
+
+
+@pytest.mark.parametrize("remove_probe, advice", [(False, "still contains 'smoke-probe'"), (True, "no longer in it")])
+def test_the_check_reports_a_foreign_edit_and_does_not_overwrite_it(monkeypatch, capsys, remove_probe, advice):
+    script = smoke_script()
+    rig, app = _restore_rig(script, monkeypatch, [])
+    calls = []
+
+    async def loops(rig_):
+        calls.append(1)
+        if len(calls) == 2:
+            _foreign(app, remove_probe)
+        return float(len(calls))
+
+    monkeypatch.setattr(script, "world_loops", loops)
+    with pytest.raises(script.CheckFailed, match="did not make") as caught:
+        asyncio.run(script.check_live_reconfigure(rig))
+    assert advice in str(caught.value) and "WARNING" in capsys.readouterr().err
+    assert len(app.pushes) == 1 and "someone-elses-component" in app.part.robot_config_json
+
+
+def test_strip_probe_removes_only_the_probe():
+    script = smoke_script()
+    config = json.loads(ORIGINAL)
+    assert script.strip_probe(script.add_probe_prop(config)) == config
+
+
+# ---- hardware checks against fakes: a good rig passes, one broken reading fails ---
+
+
+def acall(value):
+    async def call(*args, **kwargs):
+        return value
+
+    return call
+
+
+def fast_waits(script, monkeypatch):
+    """Every wait_until gets a 0.2 s budget and a 10 ms poll."""
+    original = script.wait_until
+
+    async def quick(probe, what, timeout_s=30.0, interval_s=0.25):
+        return await original(probe, what, 0.2, 0.01)
+
+    monkeypatch.setattr(script, "wait_until", quick)
+
+
+def new_rig(script, **parts):
+    return SimpleNamespace(cell=script.Cell.load(), attempted=set(), holding=False, **parts)
+
+
+def fake_arm(joints):
+    async def move(jp):
+        joints[:] = list(jp.values)
+
+    return SimpleNamespace(
+        get_joint_positions=lambda: _async(SimpleNamespace(values=list(joints))),
+        move_to_joint_positions=move,
+    )
+
+
+def rig_initial_pose(script, broken):
+    joints = list(script.Cell.load().initial_joints_deg)
+    if broken:
+        joints[2] += 5.0
+    return new_rig(script, arm=fake_arm(joints))
+
+
+def rig_force_torque(script, broken):
+    state = {"tared": False}
+    load = {"zeros": 0.0}.get(broken, 1.84)
+    left = {"half": 0.5, "ignored": 1.0}.get(broken, 0.0)  # the share of the load a tare leaves
+
+    async def readings():
+        z = load * (left if state["tared"] else 1.0)
+        return {"force": {"x": 0.0, "y": 0.0, "z": z}, "torque": {"x": 0.0, "y": 0.0, "z": 0.0}, "tared": state["tared"]}
+
+    async def command(cmd):
+        state["tared"] = cmd["command"] == "tare"
+        return {"tared": state["tared"]}
+
+    return new_rig(script, ft=SimpleNamespace(get_readings=readings, do_command=command))
+
+
+def rig_scale(script, broken):
+    return new_rig(script, scale=SimpleNamespace(
+        get_readings=acall({"stable": broken != "unstable", "weight_kg": 0.0 if broken == "zero" else 0.2})
+    ))
+
+
+def rig_range(script, broken):
+    cell = script.Cell.load()
+    chassis_x = 1.0
+    distance = cell.wall_face_x_m - (chassis_x + cell.range_dx_m) + (0.1 if broken else 0.0)
+    return new_rig(
+        script,
+        odo=SimpleNamespace(get_readings=acall({"sim_position_m": {"x": chassis_x}})),
+        ranger=SimpleNamespace(get_readings=acall({"distance": distance})),
+    )
+
+
+def rig_jetbot(script, broken):
+    state = {"distance": 1.5}
+
+    async def move_straight(mm, speed):
+        if not broken:
+            state["distance"] -= mm / 1000.0
+
+    return new_rig(
+        script,
+        ranger=SimpleNamespace(get_readings=lambda: _async({"distance": state["distance"]})),
+        base=SimpleNamespace(move_straight=move_straight, is_moving=acall(False)),
+    )
+
+
+def rig_suction(script, broken):
+    moves = []
+
+    async def move(name, pose):
+        moves.append(pose)
+        return True
+
+    async def weight():
+        lifted = len(moves) >= 3 and broken != "never_unloads"
+        return {"weight_kg": 0.0 if lifted else 0.2}
+
+    async def holding():
+        held = not (broken == "fell_off" and len(moves) >= 3)
+        prop = "other" if broken == "wrong_prop" else script.PAYLOAD
+        return SimpleNamespace(is_holding_something=held, meta={"held_prop": prop})
+
+    return new_rig(
+        script,
+        motion=SimpleNamespace(move=move),
+        cup=SimpleNamespace(grab=acall(broken != "no_grab"), is_holding_something=holding),
+        scale=SimpleNamespace(get_readings=weight),
+    )
+
+
+def rig_photo_eye(script, broken):
+    state = {"count": 1}
+
+    async def counts():
+        return {"count": state["count"]}
+
+    async def release():
+        if broken != "count_stuck":
+            state["count"] += 1
+
+    rig = new_rig(
+        script,
+        motion=SimpleNamespace(move=acall(True)),
+        cup=SimpleNamespace(open=release),
+        eye=SimpleNamespace(get_readings=counts),
+        scale=SimpleNamespace(get_readings=acall({"stable": True, "weight_kg": 0.0 if broken == "off_scale" else 0.2})),
+    )
+    rig.attempted, rig.holding = {script.PICK_CHECK}, True
+    return rig
+
+
+def rig_spawner(script, broken):
+    state = {"spawned": 3, "active": 0}
+
+    async def command(cmd):
+        name = cmd["command"]
+        if name == "clear":
+            cleared, state["active"] = state["active"], 0
+            return {"cleared": cleared}
+        if name == "spawn":
+            if broken != "no_change":
+                state["spawned"] += 1
+                state["active"] += 1
+            return {"spawned": state["spawned"]}
+        return {"parcels": [{"id": 1}]}
+
+    return new_rig(script, feed=SimpleNamespace(do_command=command, get_readings=lambda: _async(dict(state))))
+
+
+def rig_world_reset(script, broken):
+    initial = list(script.Cell.load().initial_joints_deg)
+    joints = list(initial)
+
+    async def reset(cmd):
+        if broken != "arm_stays":
+            joints[:] = initial
+
+    eye = {"blocked": broken != "eye_clear", "count": 5 if broken == "count_kept" else 1}
+    return new_rig(
+        script,
+        arm=fake_arm(joints),
+        world=SimpleNamespace(do_command=reset),
+        scale=SimpleNamespace(get_readings=acall({"stable": True, "weight_kg": 0.2})),
+        eye=SimpleNamespace(get_readings=acall(eye)),
+    )
+
+
+def rig_camera(script, broken):
+    state = {"ns": 1_000_000_000}
+
+    async def get_images():
+        if broken != "frozen":
+            state["ns"] += 50_000_000
+        ns = 0 if broken == "zero" else state["ns"]
+        return [SimpleNamespace(data=b"jpeg")], SimpleNamespace(captured_at=SimpleNamespace(ToNanoseconds=lambda: ns))
+
+    return new_rig(script, camera=SimpleNamespace(get_images=get_images))
+
+
+HARDWARE_CASES = [
+    ("initial-pose", rig_initial_pose, None, None),
+    ("initial-pose", rig_initial_pose, "off", "from the initial pose"),
+    ("force-torque-tare", rig_force_torque, None, None),
+    ("force-torque-tare", rig_force_torque, "zeros", "before the tare"),
+    ("force-torque-tare", rig_force_torque, "ignored", "not near 0"),
+    ("force-torque-tare", rig_force_torque, "half", "did not take out"),
+    ("scale-weighs-cube", rig_scale, None, None),
+    ("scale-weighs-cube", rig_scale, "zero", "weighs 0.0000 kg"),
+    ("scale-weighs-cube", rig_scale, "unstable", "the scale to report stable"),
+    ("range-reads-wall", rig_range, None, None),
+    ("range-reads-wall", rig_range, "off", "expected"),
+    ("jetbot-drives", rig_jetbot, None, None),
+    ("jetbot-drives", rig_jetbot, "static", "a change of 0 mm"),
+    ("suction-picks-cube", rig_suction, None, None),
+    ("suction-picks-cube", rig_suction, "no_grab", "grab.. returned False"),
+    ("suction-picks-cube", rig_suction, "wrong_prop", "holding 'other'"),
+    ("suction-picks-cube", rig_suction, "never_unloads", "the scale to unload"),
+    ("suction-picks-cube", rig_suction, "fell_off", "fell off the cup"),
+    ("photo-eye-counts-drop", rig_photo_eye, None, None),
+    ("photo-eye-counts-drop", rig_photo_eye, "count_stuck", "the photo_eye count to rise"),
+    ("photo-eye-counts-drop", rig_photo_eye, "off_scale", "did not settle"),
+    ("spawner", rig_spawner, None, None),
+    ("spawner", rig_spawner, "no_change", "did not change by one"),
+    ("world-reset", rig_world_reset, None, None),
+    ("world-reset", rig_world_reset, "arm_stays", "the arm to return to its initial pose"),
+    ("world-reset", rig_world_reset, "eye_clear", "does not see the cube"),
+    ("world-reset", rig_world_reset, "count_kept", "should zero the count"),
+    ("camera-captured-at", rig_camera, None, None),
+    ("camera-captured-at", rig_camera, "zero", "no captured_at"),
+    ("camera-captured-at", rig_camera, "frozen", "did not advance"),
+]
+
+
+@pytest.mark.parametrize("check_id, make_rig, broken, match", HARDWARE_CASES, ids=[f"{c[0]}-{c[2] or 'good'}" for c in HARDWARE_CASES])
+def test_each_hardware_check_passes_a_good_rig_and_fails_a_broken_one(monkeypatch, check_id, make_rig, broken, match):
+    script = smoke_script()
+    fast_waits(script, monkeypatch)
+    check = dict(script.CHECKS)[check_id]
+    rig = make_rig(script, broken)
+    if broken is None:
+        assert asyncio.run(check(rig))
+    else:
+        with pytest.raises(script.CheckFailed, match=match):
+            asyncio.run(check(rig))
+
+
+def test_every_hardware_check_has_a_good_and_a_broken_case():
+    script = smoke_script()
+    hardware = {cid for cid, _ in script.CHECKS} - {"live-reconfigure"}
+    assert {c[0] for c in HARDWARE_CASES if c[2] is None} == hardware
+    assert {c[0] for c in HARDWARE_CASES if c[2] is not None} == hardware

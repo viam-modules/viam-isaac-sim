@@ -8,8 +8,10 @@ The machine must run examples/smoke/smoke.json (see the README next to this
 file). The script connects, waits for the world to boot, then runs the checks
 against the cell and prints PASS, FAIL or SKIP for each one with the values it
 measured. A failed check does not stop the run; the checks that depend on it
-say so. Exit code: 0 if no check failed, 1 if one did, 2 if the run could not
-start (bad arguments, no connection, the world did not boot).
+say so. Exit code: 0 if no check failed and at least one passed; 1 if a check
+failed or none passed (a check you asked for with --only or --with-config-edits
+that cannot run is a FAIL, not a SKIP); 2 if the run could not start (bad
+arguments, no connection, the world did not boot).
 
 The API key and key id come from the environment (VIAM_API_KEY_ID and
 VIAM_API_KEY) or --api-key-id and --api-key. The script never prints them: a
@@ -36,7 +38,7 @@ import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, NamedTuple
 
 from viam.components.arm import Arm, JointPositions
 from viam.components.base import Base
@@ -67,6 +69,11 @@ APP_TIMEOUT_S = 30.0  # one app (cloud) call
 RESTORE_ATTEMPTS = 4
 RESTORE_BACKOFF_S = 2.0
 RECONFIGURE_TIMEOUT_S = 90.0  # a config push takes about 25 s to land
+PROBE_TIMEOUT_S = 30.0  # one poll of wait_until
+RESET_TIMEOUT_S = 60.0  # the world reset that opens a run
+CHECK_TIMEOUT_S = 120.0  # default time limit of one check; the slowest live check takes 6.6 s
+# live-reconfigure: 90 s for the prop to appear, 90 s for it to go, and the cloud calls with retries
+CHECK_TIMEOUTS_S = {"suction-picks-cube": 240.0, "live-reconfigure": 900.0}
 
 JOINT_TOLERANCE_DEG = 1.0
 WEIGHT_TOLERANCE = 0.10  # fraction of the cube's mass
@@ -74,6 +81,8 @@ RANGE_TOLERANCE_M = 0.02
 DRIVE_MM = 200
 DRIVE_TOLERANCE_MM = 40
 FT_TARE_TOLERANCE_N = 1.0
+FT_LOADED_MIN_N = 0.5  # the cup weighs 1.84 N on the sensor; a dead sensor reads zeros
+FT_TARE_DROP = 0.2  # after the tare the force is at most this fraction of what it was
 PICK_ABOVE_M = 0.005  # the cup tip hovers this far over the cube's top face
 CARRY_CLEARANCE_M = 0.17  # tip height over the platform when carrying
 DROP_CLEARANCE_M = 0.12  # the cube's underside, over the platform, when it is let go
@@ -195,7 +204,8 @@ async def wait_until(
     last: Exception | None = None
     while time.monotonic() < deadline:
         try:
-            value = await probe()
+            remaining = deadline - time.monotonic()
+            value = await asyncio.wait_for(probe(), min(max(remaining, 0.05), PROBE_TIMEOUT_S))
             if value:
                 return value
         except Exception as exc:
@@ -247,19 +257,26 @@ async def check_initial_pose(rig: Rig) -> str:
 
 
 async def check_force_torque_and_tare(rig: Rig) -> str:
-    """force_torque reads a finite wrench, and tare and untare change `tared`. A broken build would read NaN or ignore the tare."""
+    """force_torque reads a finite wrench that carries the cup's weight, and tare takes it out. A broken build would read all zeros (a dead sensor) or ignore the tare."""
     await rig.ft.do_command({"command": "untare"})  # a tare outlives a run, and a world reset
     reading = await rig.ft.get_readings()
     values = [float(reading[group][axis]) for group in ("force", "torque") for axis in "xyz"]
     require(all(math.isfinite(v) for v in values), f"non-finite wrench {values}")
     require(reading["tared"] is False, "untare did not clear the tare")
+    before_n = math.sqrt(sum(f * f for f in values[:3]))
+    require(
+        before_n >= FT_LOADED_MIN_N,
+        f"force {before_n:.3f} N before the tare: a sensor carrying the cup should read at least {FT_LOADED_MIN_N} N, so it may be dead (all zeros)",
+    )
     reply = await rig.ft.do_command({"command": "tare"})
     require(reply.get("tared") is True, f"tare replied {dict(reply)}")
     after = await rig.ft.get_readings()
     force = [float(after["force"][axis]) for axis in "xyz"]
+    after_n = math.sqrt(sum(f * f for f in force))
     require(after["tared"] is True, "readings do not say tared")
     require(max(abs(f) for f in force) <= FT_TARE_TOLERANCE_N, f"force after tare {force} N is not near 0")
-    return f"force before {values[:3]} N; after tare {[round(f, 3) for f in force]} N"
+    require(after_n <= FT_TARE_DROP * before_n, f"force went {before_n:.3f} -> {after_n:.3f} N: the tare did not take out the load")
+    return f"force {before_n:.3f} N before the tare {[round(f, 3) for f in values[:3]]}; {after_n:.3f} N after {[round(f, 3) for f in force]}"
 
 
 async def check_scale_weighs_the_cube(rig: Rig) -> str:
@@ -453,6 +470,15 @@ class RestoreError(Exception):
     the probe prop: it needs fixing by hand."""
 
 
+class ForeignEdit(Exception):
+    """The part's config changed in a way this check did not make, so the
+    restore did not push over it. `probe_present`: the probe is still in it."""
+
+    def __init__(self, probe_present: bool) -> None:
+        super().__init__("foreign edit")
+        self.probe_present = probe_present
+
+
 class ConfigNormalised(Exception):
     """The config was restored (the probe is gone), but the stored text differs
     from what was read, as if the app normalised it. Nothing needs fixing by hand."""
@@ -471,14 +497,55 @@ def has_probe(config_text: str) -> bool:
         return True  # unreadable text: assume the worst
 
 
-async def restore_config(app: Any, part_id: str, name: str, original: str, attempts: int, backoff_s: float) -> None:
-    """Push `original` (the exact text that was read) back, with no
+def strip_probe(config: dict[str, Any]) -> dict[str, Any]:
+    """The part config without the probe prop. Pure. A world that had no `props`
+    key comes back with an empty list, so compare against configs that have one."""
+    out = copy.deepcopy(config)
+    world = next((c for c in out.get("components", []) if c.get("name") == WORLD), None)
+    if world is not None and "props" in world.get("attributes", {}):
+        world["attributes"]["props"] = [p for p in world["attributes"]["props"] if p.get("name") != PROBE]
+    return out
+
+
+async def guard_against_foreign_edit(app: Any, part_id: str, original: str, after: Any, attempts: int, backoff_s: float) -> None:
+    """Read the part again before the restore pushes, and raise ForeignEdit if
+    it holds something this check did not put there: it is ours if its
+    last_updated is the one our edit push returned, or if it is the original
+    config, with or without the probe. An edit saved between this read and the
+    push is still overwritten. If the part cannot be read, raise RestoreError
+    rather than push blind."""
+    problem = "no attempt made"
+    for attempt in range(attempts):
+        if attempt:
+            await asyncio.sleep(backoff_s * attempt)
+        try:
+            current = await app_call(app.get_robot_part(part_id))
+        except Exception as exc:
+            problem = f"the re-read before the restore failed ({safe_error(exc)})"
+            continue
+        if after is not None and current.last_updated == after:
+            return
+        try:
+            if strip_probe(json.loads(current.robot_config_json)) == json.loads(original):
+                return
+        except Exception:
+            pass
+        raise ForeignEdit(has_probe(current.robot_config_json or ""))
+    raise RestoreError(f"{problem}; not pushing over a config that could not be read")
+
+
+async def restore_config(
+    app: Any, part_id: str, name: str, original: str, attempts: int, backoff_s: float, after: Any = None
+) -> None:
+    """Re-read the part (guard_against_foreign_edit), then push `original` (the exact text that was read) back, with no
     last_known_update since our own push moved it, then read the config back and
     compare it with the original. A push that raises is still followed by the
     read-back, since it may have applied, and an unchanged config counts as
     restored (so an edit that was refused surfaces as its own error). Retries
     with a growing pause. Raises RestoreError if the probe may remain, and
-    ConfigNormalised if the read-back differs but holds no probe."""
+    ConfigNormalised if the read-back differs but holds no probe. Raises
+    ForeignEdit, pushing nothing, if someone else changed the part meanwhile."""
+    await guard_against_foreign_edit(app, part_id, original, after, attempts, backoff_s)
     problem = "no attempt made"
     readback: str | None = None
     for attempt in range(attempts):
@@ -521,15 +588,17 @@ async def with_edited_config(
     if not original:
         raise ConfigUnavailable("the part's robot_config_json is empty, so the original config text cannot be restored exactly")
     edited = edit(json.loads(original))
+    after = None  # the part's last_updated once our edit landed; None if the push raised
     try:
-        await app_call(
+        pushed = await app_call(
             app.update_robot_part(part_id, part.name, robot_config_json=json.dumps(edited), last_known_update=part.last_updated)
         )
+        after = getattr(pushed, "last_updated", None)
         return await body()
     finally:
         await restore_config(
             app, part_id, part.name, original, RESTORE_ATTEMPTS if attempts is None else attempts,
-            RESTORE_BACKOFF_S if backoff_s is None else backoff_s,
+            RESTORE_BACKOFF_S if backoff_s is None else backoff_s, after,
         )
 
 
@@ -610,40 +679,83 @@ async def check_live_reconfigure(rig: Rig) -> str:
         except ConfigNormalised as exc:
             raise CheckFailed(
                 f"the part config was restored (the probe is gone) but the stored text differs from what was read, as if the app "
-                f"normalised it; nothing needs fixing by hand ({exc})"
+                f"normalised it; nothing needs fixing by hand ({exc}){cause_text(exc)}"
             ) from None
+        except ForeignEdit as exc:
+            if exc.probe_present:
+                advice = f"it still contains {PROBE!r}: delete that prop from sim-world, and keep the other changes"
+            else:
+                advice = f"the probe is no longer in it, so nothing needs fixing by hand for {PROBE!r}"
+            message = f"the part config changed in a way this check did not make, so it was not overwritten; {advice}{cause_text(exc)}"
+            print(f"WARNING live-reconfigure: {message}", file=sys.stderr, flush=True)
+            raise CheckFailed(message) from None
         except RestoreError as exc:
-            message = f"the part's cloud config may still contain {PROBE!r} ({exc}); fix it by hand: delete that prop from sim-world"
+            message = f"the part's cloud config may still contain {PROBE!r} ({exc}); fix it by hand: delete that prop from sim-world{cause_text(exc)}"
             print(f"WARNING live-reconfigure: {message}", file=sys.stderr, flush=True)
             raise CheckFailed(message) from None
         except Exception as exc:
             body_error = exc
         # the config is confirmed back: now the world
-        problem = await restore_world(rig)
+        restore_from = len(loops)
+        problem = await restore_world(rig, loops)
+        failures = [problem] if problem else []
+        if restore_from >= 1:  # the body sampled the counter at least once
+            failures += counter_failures(loops, restore_from)
         if problem:
             print(f"WARNING live-reconfigure: {problem}", file=sys.stderr, flush=True)
+        if failures and body_error is not None:
+            body_text = str(body_error) if isinstance(body_error, CheckFailed) else safe_error(body_error)
+            raise CheckFailed("; ".join([body_text, "also " + failures[0], *failures[1:]])) from body_error
         if body_error is not None:
             raise body_error
+        require(not failures, "; ".join(failures))
     finally:
         client.close()
-    require(problem is None, str(problem))
-    falls = [(a, b) for a, b in itertools.pairwise(loops) if b < a]
-    if falls:
-        raise CheckFailed(f"the loop counter fell {falls[0][0]:.0f} -> {falls[0][1]:.0f}: Kit restarted")
-    require(loops[-1] > loops[0], f"the loop counter did not rise ({loops[0]:.0f} -> {loops[-1]:.0f})")
     return f"prop {PROBE!r} appeared and was removed and the part config read back as it was; every component answered; loop counter {loops[0]:.0f} -> {loops[-1]:.0f} over {len(loops)} samples"
 
 
-async def restore_world(rig: Rig) -> str | None:
+def cause_text(exc: BaseException) -> str:
+    """When `exc` was raised by the restore while the reconfigure was failing,
+    why that failed: our own CheckFailed text, or only the type of anything else."""
+    cause = exc.__context__
+    if cause is None:
+        return ""
+    if isinstance(cause, asyncio.CancelledError):
+        return "; the check was cut off first"
+    return f"; the reconfigure itself failed first: {str(cause) if isinstance(cause, CheckFailed) else safe_error(cause)}"
+
+
+def counter_failures(loops: list[float], restore_from: int) -> list[str]:
+    """What the loop-counter samples say. `loops[:restore_from]` were taken
+    while the edit applied, the rest while the restore waited and after the reset.
+    The counter never resets while Kit lives, so a fall means a restart."""
+    falls = [(i, a, b) for i, (a, b) in enumerate(itertools.pairwise(loops)) if b < a]
+    if falls:
+        i, a, b = falls[0]
+        phase = " (during the restore)" if i + 1 >= restore_from else ""
+        return [f"the loop counter fell {a:.0f} -> {b:.0f}{phase}: Kit restarted"]
+    out = []
+    if len(loops) >= 2 and not loops[-1] > loops[0]:
+        out.append(f"the loop counter did not rise ({loops[0]:.0f} -> {loops[-1]:.0f})")
+    if len(loops) > restore_from and not loops[-1] > loops[restore_from - 1]:
+        out.append("the loop counter did not rise during the restore")
+    return out
+
+
+async def restore_world(rig: Rig, loops: list[float]) -> str | None:
     """After the config is confirmed back: wait for the probe prop to go, then
-    reset the world. Returns a problem description, or None."""
+    reset the world. The loop counter is sampled into `loops` on every poll and
+    once after the reset. Returns a problem description, or None."""
 
     async def gone() -> bool | None:
-        return None if await prop_exists(rig, PROBE) else True
+        exists = await prop_exists(rig, PROBE)
+        loops.append(await world_loops(rig))
+        return None if exists else True
 
     try:
         await wait_until(gone, f"the {PROBE!r} prop to go after the restore", RECONFIGURE_TIMEOUT_S, 2.0)
         await rig.world.do_command({"command": "reset"})
+        loops.append(await world_loops(rig))
     except Exception as exc:
         return f"the part config was confirmed restored but the world did not settle ({safe_error(exc)})"
     return None
@@ -671,34 +783,58 @@ def summary_line(check: Callable[..., Any]) -> str:
     return (check.__doc__ or "").strip().split(". ")[0].rstrip(".")
 
 
-async def run_checks(rig: Rig, selected: list[str] | None = None) -> int:
+class RunResult(NamedTuple):
+    passed: int
+    failed: int
+    skipped: int
+
+
+def check_timeout(cid: str) -> float:
+    return CHECK_TIMEOUTS_S.get(cid, CHECK_TIMEOUT_S)
+
+
+async def run_checks(rig: Rig, selected: list[str] | None = None, required: frozenset[str] | set[str] = frozenset()) -> RunResult:
     """Run the checks (all, or the ids in `selected`) in table order and print
-    one line each. Returns the number that failed."""
+    one line each. A check that does not return within its time limit is a FAIL
+    and the run goes on. A check in `required` that would SKIP is a FAIL."""
     # Start every run from the spawn poses: an idle Jetbot creeps (about
     # 0.5 mm/s and 0.2 deg/s at real time), so a cell left running drifts
     # away from where the checks expect it.
-    await rig.world.do_command({"command": "reset"})
+    try:
+        await asyncio.wait_for(rig.world.do_command({"command": "reset"}), RESET_TIMEOUT_S)
+    except TimeoutError:
+        raise CheckFailed(f"the world reset that opens the run did not return within {RESET_TIMEOUT_S:.0f} s") from None
     await asyncio.sleep(1.0)
     counts = {"PASS": 0, "FAIL": 0, "SKIP": 0}
     ran = [(cid, check) for cid, check in CHECKS if selected is None or cid in selected]
     for cid, check in ran:
         started = time.monotonic()
+        limit = check_timeout(cid)
         rig.attempted.add(cid)
         try:
-            detail = await check(rig)
+            detail = await asyncio.wait_for(check(rig), limit)
             verdict = "PASS"
         except Skipped as exc:
             detail, verdict = str(exc), "SKIP"
+            if cid in required:
+                detail, verdict = f"requested but did not run: {detail}", "FAIL"
         except CheckFailed as exc:
             detail, verdict = str(exc), "FAIL"
         except Exception as exc:  # a gRPC error, a missing key: the check failed, the run goes on
-            detail, verdict = f"{safe_error(exc)} (the message is withheld; --debug prints it)", "FAIL"
-            if DEBUG:
-                traceback.print_exc(file=sys.stderr)
+            if isinstance(exc, TimeoutError) and time.monotonic() - started >= limit - 0.05:
+                # only a timeout at the check's own limit is a hang; one the check raised sooner is an ordinary failure
+                detail = f"hung: no result after {limit:.0f} s (a call did not return)"
+                if cid == "live-reconfigure":
+                    detail += "; the config restore ran, the world was not reset"
+                verdict = "FAIL"
+            else:
+                detail, verdict = f"{safe_error(exc)} (the message is withheld; --debug prints it)", "FAIL"
+                if DEBUG:
+                    traceback.print_exc(file=sys.stderr)
         counts[verdict] += 1
         print(f"{verdict} {cid} - {detail} [{time.monotonic() - started:.1f} s]", flush=True)
     print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['SKIP']} skipped of {len(ran)} checks", flush=True)
-    return counts["FAIL"]
+    return RunResult(counts["PASS"], counts["FAIL"], counts["SKIP"])
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +908,7 @@ def cancel_on_sigterm() -> None:
         pass
 
 
-async def main_async(args: argparse.Namespace, selected: list[str] | None, reconfigure: ReconfigureOptions | None) -> int:
+async def main_async(args: argparse.Namespace, selected: list[str] | None, reconfigure: ReconfigureOptions | None) -> RunResult:
     cancel_on_sigterm()
     options = RobotClient.Options.with_api_key(api_key=args.api_key, api_key_id=args.api_key_id)
     if args.disable_webrtc:
@@ -784,7 +920,8 @@ async def main_async(args: argparse.Namespace, selected: list[str] | None, recon
         print("connected; the world is up", flush=True)
         rig = Rig(machine, Cell.load())
         rig.reconfigure = reconfigure
-        return await run_checks(rig, selected)
+        required = set(selected or []) | ({"live-reconfigure"} if reconfigure else set())
+        return await run_checks(rig, selected, required)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -825,11 +962,14 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --version only applies to --print-config", file=sys.stderr)
         return 2
     selected = None
-    if args.only:
+    if args.only is not None:
         selected = [s.strip() for s in args.only.split(",") if s.strip()]
         unknown = [s for s in selected if s not in {cid for cid, _ in CHECKS}]
         if unknown:
             print(f"error: unknown check id(s) {', '.join(unknown)}; see --list", file=sys.stderr)
+            return 2
+        if not selected:
+            print("error: --only names no check id; see --list", file=sys.stderr)
             return 2
     if not args.address:
         print("error: the machine address is required (or use --list / --print-config)", file=sys.stderr)
@@ -847,10 +987,13 @@ def main(argv: list[str] | None = None) -> int:
         if not args.part_id:
             print("error: --with-config-edits needs --part-id", file=sys.stderr)
             return 2
+        if selected is not None and "live-reconfigure" not in selected:
+            print("error: --with-config-edits needs live-reconfigure in --only", file=sys.stderr)
+            return 2
         reconfigure = ReconfigureOptions(args.part_id, args.api_key_id, args.api_key)
     print(f"smoke cell run: {args.label}", flush=True)
     try:
-        failures = asyncio.run(main_async(args, selected, reconfigure))
+        result = asyncio.run(main_async(args, selected, reconfigure))
     except CheckFailed as exc:
         print(f"FAIL setup - {exc}", flush=True)
         return 2
@@ -863,7 +1006,12 @@ def main(argv: list[str] | None = None) -> int:
         if DEBUG:
             traceback.print_exc(file=sys.stderr)
         return 2
-    return 1 if failures else 0
+    if result.failed:
+        return 1
+    if result.passed == 0:
+        print("FAIL run - no check passed", flush=True)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

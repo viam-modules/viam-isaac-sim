@@ -1,18 +1,25 @@
 # Smoke cell
 
-A live check of any build of the module: one small Isaac cell that exercises
-most of the models together, and a script that drives it and prints PASS, FAIL
-or SKIP per check. It is run by hand against a sandbox machine, not by pytest.
+A live check of the current release candidates: one small Isaac cell that
+exercises most of the models together, and a script that drives it and prints
+PASS, FAIL or SKIP per check. It is run by hand against a sandbox machine, not by pytest.
 The offline half is `tests/test_smoke_cell_config.py`, which runs in `make test`
 and validates `smoke.json` against each model's own `validate_config` and builds
 it in mock mode, so the cell cannot drift from the models.
 
-**Running the cell is a release-checklist step on every release candidate.**
-Put the run log in `docs/runs/` of
+**Running the cell is a manual step of the release-candidate checklist.** It
+needs a GPU Isaac Sim host, so CI cannot run it, and nothing enforces it:
+`deploy.yml` publishes on any tag. This README is where the step is written
+down. Put the run log in `docs/runs/` of
 [viam-labs/example-isaac-simulations](https://github.com/viam-labs/example-isaac-simulations).
 
 The cell catches what the offline tests cannot: real physics and the real prim
 layout of the assets (it found the Jetbot's chassis offset and its idle creep).
+
+Builds: the cell was validated on 0.0.8-rc1 only, and older builds are not
+validated. `camera-captured-at` and `live-reconfigure` need 0.0.8-rc1 (#51,
+#76). The `odo` sensor's prim path is an internal detail of the Jetbot asset, so
+a change to that asset's layout breaks `odo` and the checks that read it.
 
 ## The cell
 
@@ -49,7 +56,7 @@ or renamed. Checks run in this order, and a failed check does not stop the run.
 | Id | Guards |
 |---|---|
 | `initial-pose` | the arm spawns at `initial_joint_positions_deg` (within 1 degree) |
-| `force-torque-tare` | `force_torque` reads finite values; `tare` and `untare` work |
+| `force-torque-tare` | `force_torque` reads a non-zero wrench with the cup on (at least 0.5 N), and `tare` removes most of it (to 20% or less) |
 | `scale-weighs-cube` | the scale weighs the cube within 10% of its mass |
 | `range-reads-wall` | `range_sensor` reads the distance to the wall within 2 cm |
 | `jetbot-drives` | `move_straight` of 200 mm changes the range by about 200 mm (within 40 mm) |
@@ -61,7 +68,8 @@ or renamed. Checks run in this order, and a failed check does not stop the run.
 | `live-reconfigure` | opt-in, last: a cloud config edit applies without restarting Kit (#76, #91) |
 
 `photo-eye-counts-drop` needs `suction-picks-cube` to have run first; with
-`--only` it reports SKIP when that check was not selected.
+`--only` it reports FAIL when that check was not selected, since you asked for
+the check and it could not run.
 
 The expected values (the wall face, the sensor's mount offset, the cube mass,
 the scale position) are read from `smoke.json`, so editing the cell changes what
@@ -91,9 +99,18 @@ says what it tested. `--only id,id` runs a subset, `--list` lists the ids,
 `--boot-timeout` sets how many seconds to wait for the world (default 600; the
 first Isaac boot is slow).
 
-Exit code: 0 if no check failed (SKIP does not fail), 1 if a check failed, 2 if
-the run could not start (bad arguments, no connection, the world did not boot,
-the run was interrupted). A setup or check failure prints the exception type (and the gRPC status name,
+Every poll is bounded (30 s) and every check has its own time limit (120 s; 240 s
+for the pick, 900 s for `live-reconfigure`). A check that does not return is a
+FAIL for that check, and the run goes on. The first connection and the boot wait
+are bounded only by `--boot-timeout`. In the worst case a run takes the boot
+timeout plus about 2300 s, so time-box it generously.
+
+Exit code: 0 if no check failed and at least one passed; 1 if a check failed or
+none passed; 2 if the run could not start (bad arguments, no connection, the
+world did not boot, the run was interrupted). A check you asked for with
+`--only` or `--with-config-edits` that cannot run is a FAIL, not a SKIP.
+`--with-config-edits` with an `--only` list that leaves out `live-reconfigure`
+is a bad argument (exit 2). A setup or check failure prints the exception type (and the gRPC status name,
 such as `PERMISSION_DENIED`) but not its message, which can carry the machine
 address; `--debug` prints the traceback to stderr. Before committing a run log, still
 read it for the address: the SDK can log it.
@@ -142,16 +159,21 @@ the version pin survives), adds one small cube prop (`smoke-probe`) to
 `sim-world`, and waits up to 90 s for the prop to appear, every component the
 script reads (the world, arm, cup, wrist-ft, scale, eye, range, feed, odo,
 jetbot and camera) to answer, and the world's `perf_totals.loops` counter to
-rise. The counter is sampled on every poll; it is never reset while Kit lives,
-so any fall means Kit restarted.
+rise. The counter is sampled on every poll, in the body and again while the
+restore waits for the prop to go; it is never reset while Kit lives, so any fall
+means Kit restarted, and a counter that does not rise in either part is a FAIL.
 
 It then puts the config back, in a `finally`:
 
 - The first push is inside the `try`, so a push that timed out after
   the server applied it is still undone.
-- The original text read at the start is pushed back, overwriting any edit made
-  to the part while the check ran. A failed push is retried a few times with a
-  growing pause.
+- Before pushing the original back, the part is read again. If its config is
+  neither what our edit left nor the original, the check does not overwrite it:
+  it FAILs and says what to delete and that something else changed. An edit
+  saved between that read and the push is still overwritten. If the part cannot
+  be read, nothing is pushed and the check FAILs with the hand-fix line.
+- Otherwise the original text read at the start is pushed back. A failed push is
+  retried a few times with a growing pause.
 - The config is read back and compared with the original. Only a matching
   read-back is reported as restored. If it never matches and still contains
   `smoke-probe`, the check FAILs with a line saying the part's cloud config may
@@ -164,13 +186,16 @@ It then puts the config back, in a `finally`:
   itself.
 - SIGTERM (`timeout`, `kill`) cancels the run the way Ctrl-C does, so the
   restore still runs. SIGKILL cannot be handled. To time-box a run, put
-  `timeout` around the interpreter directly (`timeout 1800 .venv/bin/python
+  `timeout` around the interpreter directly (`timeout 3600 .venv/bin/python
   examples/smoke/smoke.py ...`), not around `uv run`, which may not forward the
   signal. Give it a generous `-k` grace (a restore can take about a minute with
   retries); a short one SIGKILLs the restore.
 - Every cloud call is bounded to 30 s.
-- If the part's `robot_config_json` is empty, the check SKIPs and pushes nothing,
-  since an approximation of the config is not restored exactly.
+- If the reconfigure and its restore both fail, the FAIL line carries both
+  reasons.
+- If the part's `robot_config_json` is empty, the check SKIPs (a FAIL with
+  `--with-config-edits`) and pushes nothing, since an approximation of the
+  config is not restored exactly.
 
 After the config is restored the check waits for the prop to go and resets the
 world.
