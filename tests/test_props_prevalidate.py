@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from isaac_module.bodies import BuoyancySpec
+from isaac_module.world_state import parse_collider
 from isaac_module.sim_manager import (
     SimConfig,
     SimManager,
@@ -323,9 +325,10 @@ def ccd_manager(monkeypatch):
         if kinematic:
             api.CreateKinematicEnabledAttr(True)
 
-    scene_ccd = {"on": False, "enabled": []}
+    scene_ccd = {"on": False, "enabled": [], "gpu": False}
     context = SimpleNamespace(
         is_ccd_enabled=lambda: scene_ccd["on"],
+        is_gpu_dynamics_enabled=lambda: scene_ccd["gpu"],
         enable_ccd=lambda flag: scene_ccd["enabled"].append(flag),
     )
     manager = SimManager()
@@ -381,6 +384,62 @@ def _warnings(caplog):
         r for r in caplog.records
         if r.levelname == "WARNING" and "no dynamic rigid body" in r.getMessage()
     ]  # fmt: skip
+
+
+def _gpu_warnings(caplog):
+    return [
+        r for r in caplog.records
+        if r.levelname == "WARNING" and "GPU" in r.getMessage()
+    ]  # fmt: skip
+
+
+def test_swept_with_gpu_dynamics_warns(ccd_manager, caplog):
+    manager, _, scene = ccd_manager
+    scene["gpu"] = True
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "a", "ccd": "swept"})
+    (record,) = _gpu_warnings(caplog)
+    assert "'a'" in record.getMessage() and "swept" in record.getMessage()
+
+
+def test_swept_with_gpu_dynamics_warns_even_if_the_scene_flag_is_already_on(ccd_manager, caplog):
+    manager, _, scene = ccd_manager
+    scene["gpu"] = True
+    scene["on"] = True
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "a", "ccd": "swept"})
+    assert len(_gpu_warnings(caplog)) == 1
+
+
+def test_swept_on_cpu_dynamics_does_not_warn(ccd_manager, caplog):
+    manager, _, _ = ccd_manager
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "a", "ccd": "swept"})
+    assert _gpu_warnings(caplog) == []
+
+
+def test_speculative_ccd_with_gpu_dynamics_does_not_warn(ccd_manager, caplog):
+    manager, _, scene = ccd_manager
+    scene["gpu"] = True
+    with caplog.at_level("INFO"):
+        manager._spawn_prop({"name": "a", "ccd": True})
+    assert _gpu_warnings(caplog) == []
+
+
+@pytest.mark.parametrize("kind", ["cube", "usd"])
+def test_a_prop_whose_buoyancy_block_was_all_null_still_gets_its_isaac_body(
+    ccd_manager, monkeypatch, kind
+):
+    manager, _, _ = ccd_manager
+    bodies = []
+    monkeypatch.setattr(manager, "_isaac_body_for_prop", lambda prop, path: bodies.append(path))
+    extra = {"type": "usd", "usd_path": "x.usd"} if kind == "usd" else {}
+    # the all-null block is {} once normalised, and {} floats, like `true`
+    manager._spawn_prop(normalised_prop({"name": "f", "buoyancy": {"water_level_m": None}, **extra}))
+    manager._spawn_prop(normalised_prop({"name": "t", "buoyancy": True, **extra}))
+    manager._spawn_prop(normalised_prop({"name": "n", "buoyancy": False, **extra}))
+    manager._spawn_prop(normalised_prop({"name": "x", **extra}))
+    assert bodies == ["/World/f", "/World/t"]
 
 
 def test_a_fixed_cube_with_ccd_warns_because_it_has_no_body(ccd_manager, caplog):
@@ -684,6 +743,53 @@ def test_no_stored_prop_holds_a_null_after_boot_or_an_update(sim):
 def test_a_null_in_a_vector_is_still_refused(sim):
     with pytest.raises((ValueError, TypeError)):
         sim.update_props([TRAY, {"name": "n", "position": [None, 0, 0]}])
+
+
+def test_normalised_prop_drops_nulls_inside_buoyancy_and_collider():
+    prop = {
+        "name": "n",
+        "buoyancy": {"water_level_m": None, "points": [[0.1, None]]},
+        "collider": {"type": "box", "size": [1, 1, 1], "center": None},
+    }
+    out = normalised_prop(prop)
+    assert out["buoyancy"] == {"points": [[0.1, None]]}  # a null in a list is not a key
+    assert out["collider"] == {"type": "box", "size": [1, 1, 1]}
+    assert prop["buoyancy"]["water_level_m"] is None  # the caller's dict is untouched
+    assert normalised_prop({"buoyancy": True})["buoyancy"] is True
+    assert normalised_prop({"buoyancy": False})["buoyancy"] is False
+
+
+@pytest.mark.parametrize("key", ["water_level_m", "bottom_z_m", "water_density", "points"])
+def test_a_null_buoyancy_key_means_the_default(sim, key):
+    f = {"name": "f", "mass": 0.2, "size": 0.1, "buoyancy": {key: None}}
+    g = {"name": "g", "mass": 0.2, "size": 0.1, "buoyancy": True}
+    sim.ensure_booted(SimConfig(mock=True, props=[f, g], water={"level_m": 0.3}))
+    assert sim._prop_specs["f"]["buoyancy"] == {}  # no None left in the stored block
+    assert BuoyancySpec.from_prop(sim._prop_specs["f"], 0.3) == BuoyancySpec.from_prop(
+        sim._prop_specs["g"], 0.3
+    )
+    assert BuoyancySpec.from_prop(sim._prop_specs["f"], 0.3).water_level_m == 0.3
+
+
+def test_a_null_collider_center_means_the_origin(sim):
+    block = {"type": "box", "size": [0.1, 0.1, 0.1], "center": None}
+    sim.ensure_booted(SimConfig(mock=True, props=[{"name": "c", "collider": block}]))
+    assert parse_collider(sim._prop_specs["c"]["collider"], "c").center_m == (0, 0, 0)
+
+
+def test_a_null_required_collider_key_is_refused_by_name(sim):
+    with pytest.raises(ValueError, match=r"collider\.radius"):
+        sim.update_props([TRAY, {"name": "c", "collider": {"type": "sphere", "radius": None}}])
+
+
+def test_an_unchanged_save_with_a_buoyancy_null_is_not_a_change(sim, monkeypatch):
+    def prop(**extra):
+        return {"name": "f", "mass": 0.2, "size": 0.1, "buoyancy": {"water_density": 1000.0, **extra}}
+
+    sim.update_props([TRAY, PEG, prop()])
+    calls = _spies(sim, monkeypatch)
+    sim.update_props([TRAY, PEG, prop(points=None)])
+    assert calls == {"remove": [], "spawn": [], "body": [], "reset": []}
 
 
 def test_a_one_element_scale_and_color_are_spelled_out_as_three():

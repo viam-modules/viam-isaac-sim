@@ -3280,7 +3280,7 @@ class SimManager:
                 # has to agree with it
                 self._apply_rigid_body_mass(prim_path, float(prop["mass"]), name)
             self._apply_prop_ccd(prop, prim_path, name)
-            if prop.get("buoyancy"):
+            if prop.get("buoyancy") not in (None, False):
                 self._isaac_body_for_prop(prop, prim_path)
             return
 
@@ -3321,7 +3321,7 @@ class SimManager:
         self._apply_prop_ccd(prop, prim_path, name)
         if prop.get("visual_material") is not None:
             self._apply_visual_material(prim_path, str(prop["visual_material"]))
-        if prop.get("buoyancy"):
+        if prop.get("buoyancy") not in (None, False):
             self._isaac_body_for_prop(prop, prim_path)
 
     def _apply_prop_ccd(self, prop: dict[str, Any], prim_path: str, name: str) -> None:
@@ -3350,6 +3350,14 @@ class SimManager:
                 api.CreateEnableSpeculativeCCDAttr(True)
         if mode == "swept" and bodies:
             context = self.world.get_physics_context()
+            if context.is_gpu_dynamics_enabled():
+                LOGGER.warning(
+                    'prop %r: ccd "swept" does nothing with GPU dynamics (the scene has '
+                    "it on, for example from a usd_stage that authors its own physics "
+                    "scene), so the prop is not protected; use ccd: true (speculative) "
+                    "instead",
+                    name,
+                )
             if not context.is_ccd_enabled():
                 context.enable_ccd(True)
         if bodies:
@@ -6983,9 +6991,14 @@ CCD_MODES = ("speculative", "swept")
 
 def normalised_prop(raw: dict[str, Any]) -> dict[str, Any]:
     """The prop as every reader sees it: a key whose value is null is absent
-    (so it means its default), whatever the key. Done once, where props are
-    parsed, so no reader needs its own null handling."""
+    (so it means its default), whatever the key, also inside the buoyancy and
+    collider blocks. Done once, where props are parsed, so no reader needs
+    its own null handling. A null inside a list is not a key and is kept."""
     prop = {key: value for key, value in raw.items() if value is not None}
+    for key in ("buoyancy", "collider"):
+        block = prop.get(key)
+        if isinstance(block, dict):
+            prop[key] = {k: v for k, v in block.items() if v is not None}
     for key in ("scale", "color"):
         # Isaac builds both as a Vec3 that takes one number or three, and a
         # single number is the same on every axis: spell it out once, so no
