@@ -1,7 +1,7 @@
 import math
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
-from viam.proto.app.robot import ComponentConfig
+from viam.proto.app.robot import ComponentConfig, Frame
 from viam.logging import getLogger
 from viam.utils import struct_to_dict
 
@@ -57,6 +57,115 @@ def frame_pose(config: ComponentConfig) -> Tuple[Optional[Vec3], Optional[Quat]]
         a = o.axis_angles
         quat = quat_from_axis_angle((a.x, a.y, a.z), a.theta)
     return position, quat
+
+
+# A frame's orientation in the machine config's JSON form, as viam-server's
+# spatialmath.OrientationConfig reads it: {"type": ..., "value": {...}}. Each
+# entry maps the JSON type to the Orientation proto's oneof field and the
+# (JSON key, proto field) pairs of its value. Angles stay in the type's unit.
+# viam-server reads the value's keys case-insensitively, as Go's encoding/json
+# does, and writes a quaternion's keys in upper case.
+_ORIENTATION_TYPES: Dict[str, Tuple[str, Tuple[Tuple[str, str], ...]]] = {
+    "ov_degrees": (
+        "vector_degrees",
+        (("x", "x"), ("y", "y"), ("z", "z"), ("th", "theta")),
+    ),
+    "ov_radians": (
+        "vector_radians",
+        (("x", "x"), ("y", "y"), ("z", "z"), ("th", "theta")),
+    ),
+    "quaternion": ("quaternion", (("W", "w"), ("X", "x"), ("Y", "y"), ("Z", "z"))),
+    "euler_angles": (
+        "euler_angles",
+        (("roll", "roll"), ("pitch", "pitch"), ("yaw", "yaw")),
+    ),
+    "axis_angles": (
+        "axis_angles",
+        (("x", "x"), ("y", "y"), ("z", "z"), ("th", "theta")),
+    ),
+}
+
+
+def finite_number(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{what} must be a number, got {value!r}")
+    if not math.isfinite(value):
+        raise ValueError(f"{what} must be finite, got {value!r}")
+    return float(value)
+
+
+def frame_from_json(frame: Any, default_parent: str = "world") -> Frame:
+    """A Frame proto from a frame in the machine config's JSON form:
+    {"parent", "translation": {"x", "y", "z"} in mm, "orientation": {"type",
+    "value"}}. A missing translation is the origin and a missing parent is
+    default_parent."""
+    if not isinstance(frame, Mapping):
+        raise ValueError(f"frame must be an object, got {frame!r}")
+    unknown = set(frame) - {"parent", "translation", "orientation"}
+    if unknown:
+        raise ValueError(f"frame has unknown fields: {sorted(unknown)}")
+    out = Frame(parent=str(frame.get("parent") or default_parent))
+    translation = frame.get("translation")
+    if translation is not None:
+        if not isinstance(translation, Mapping):
+            raise ValueError("frame.translation must be an object")
+        for axis in ("x", "y", "z"):
+            setattr(
+                out.translation,
+                axis,
+                finite_number(translation.get(axis, 0.0), f"frame.translation.{axis}"),
+            )
+    # No orientation leaves the proto's oneof unset, which validate_config and
+    # frame_pose read as no orientation.
+    orientation = frame.get("orientation")
+    if orientation is None:
+        return out
+    if not isinstance(orientation, Mapping):
+        raise ValueError("frame.orientation must be an object")
+    kind = orientation.get("type")
+    if kind == "no_orientation":
+        return out
+    if kind not in _ORIENTATION_TYPES:
+        raise ValueError(
+            f"frame.orientation.type must be one of "
+            f"{sorted(_ORIENTATION_TYPES)}, got {kind!r}"
+        )
+    field, keys = _ORIENTATION_TYPES[kind]
+    value = orientation.get("value")
+    if not isinstance(value, Mapping):
+        raise ValueError("frame.orientation.value must be an object")
+    by_key = {str(key).lower(): v for key, v in value.items()}
+    unknown = set(by_key) - {json_key.lower() for json_key, _ in keys}
+    if unknown:
+        raise ValueError(f"frame.orientation.value has unknown fields: {sorted(unknown)}")
+    target = getattr(out.orientation, field)
+    target.SetInParent()
+    for json_key, proto_key in keys:
+        if json_key.lower() in by_key:
+            setattr(
+                target,
+                proto_key,
+                finite_number(by_key[json_key.lower()], f"frame.orientation.value.{json_key}"),
+            )
+    return out
+
+
+def frame_to_json(frame: Frame) -> Dict[str, Any]:
+    """The inverse of frame_from_json, keeping the orientation's type."""
+    t = frame.translation
+    out: Dict[str, Any] = {
+        "parent": frame.parent,
+        "translation": {"x": t.x, "y": t.y, "z": t.z},
+    }
+    which = frame.orientation.WhichOneof("type")
+    for kind, (field, keys) in _ORIENTATION_TYPES.items():
+        if field == which:
+            value = getattr(frame.orientation, field)
+            out["orientation"] = {
+                "type": kind,
+                "value": {json_key: getattr(value, proto_key) for json_key, proto_key in keys},
+            }
+    return out
 
 
 def camera_frame_orientation(config: ComponentConfig) -> Optional[Quat]:
