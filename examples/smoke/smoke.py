@@ -68,6 +68,7 @@ PICK_CHECK = "suction-picks-cube"  # the check photo-eye-counts-drop builds on
 APP_TIMEOUT_S = 30.0  # one app (cloud) call
 RESTORE_ATTEMPTS = 4
 RESTORE_BACKOFF_S = 2.0
+RESTORE_BOUND_S = 480.0  # the whole restore, shielded from a cancel: the re-read and 4 pushes with read-backs take 384 s at worst
 RECONFIGURE_TIMEOUT_S = 90.0  # a config push takes about 25 s to land
 PROBE_TIMEOUT_S = 30.0  # one poll of wait_until
 RESET_TIMEOUT_S = 60.0  # the world reset that opens a run
@@ -507,6 +508,16 @@ def strip_probe(config: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def without_empty_props(config: dict[str, Any]) -> dict[str, Any]:
+    """`config` with an empty `props` list dropped from the world, so a world with no
+    `props` key and one with `props: []` compare equal. Pure."""
+    out = copy.deepcopy(config)
+    world = next((c for c in out.get("components", []) if c.get("name") == WORLD), None)
+    if world is not None and world.get("attributes", {}).get("props") == []:
+        del world["attributes"]["props"]
+    return out
+
+
 async def guard_against_foreign_edit(app: Any, part_id: str, original: str, after: Any, attempts: int, backoff_s: float) -> None:
     """Read the part again before the restore pushes, and raise ForeignEdit if
     it holds something this check did not put there: it is ours if its
@@ -526,7 +537,7 @@ async def guard_against_foreign_edit(app: Any, part_id: str, original: str, afte
         if after is not None and current.last_updated == after:
             return
         try:
-            if strip_probe(json.loads(current.robot_config_json)) == json.loads(original):
+            if without_empty_props(strip_probe(json.loads(current.robot_config_json))) == without_empty_props(json.loads(original)):
                 return
         except Exception:
             pass
@@ -569,6 +580,32 @@ async def restore_config(
     raise RestoreError(problem)
 
 
+async def restore_shielded(bound_s: float, *args: Any) -> None:
+    """restore_config, run so that a cancel (the check's time limit, SIGTERM) cannot
+    cut it short: the restore is its own task and is awaited to completion, within
+    `bound_s`; a cancel that arrived meanwhile is re-raised after it. If the bound
+    runs out the restore is stopped and RestoreError raised, so the caller prints the
+    hand-fix line. If the restore itself fails, its error wins over the cancel."""
+    task = asyncio.ensure_future(restore_config(*args))
+    cancelled: asyncio.CancelledError | None = None
+    deadline = time.monotonic() + bound_s
+    while not task.done():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    if not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise RestoreError(f"the restore did not finish within {bound_s:.0f} s")
+    task.result()  # its own error, if any
+    if cancelled is not None:
+        raise cancelled
+
+
 async def with_edited_config(
     app: Any,
     part_id: str,
@@ -596,8 +633,8 @@ async def with_edited_config(
         after = getattr(pushed, "last_updated", None)
         return await body()
     finally:
-        await restore_config(
-            app, part_id, part.name, original, RESTORE_ATTEMPTS if attempts is None else attempts,
+        await restore_shielded(
+            RESTORE_BOUND_S, app, part_id, part.name, original, RESTORE_ATTEMPTS if attempts is None else attempts,
             RESTORE_BACKOFF_S if backoff_s is None else backoff_s, after,
         )
 
@@ -735,8 +772,8 @@ def counter_failures(loops: list[float], restore_from: int) -> list[str]:
         phase = " (during the restore)" if i + 1 >= restore_from else ""
         return [f"the loop counter fell {a:.0f} -> {b:.0f}{phase}: Kit restarted"]
     out = []
-    if len(loops) >= 2 and not loops[-1] > loops[0]:
-        out.append(f"the loop counter did not rise ({loops[0]:.0f} -> {loops[-1]:.0f})")
+    if restore_from >= 2 and not loops[restore_from - 1] > loops[0]:  # the body samples alone
+        out.append(f"the loop counter did not rise ({loops[0]:.0f} -> {loops[restore_from - 1]:.0f})")
     if len(loops) > restore_from and not loops[-1] > loops[restore_from - 1]:
         out.append("the loop counter did not rise during the restore")
     return out

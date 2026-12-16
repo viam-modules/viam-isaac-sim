@@ -185,8 +185,11 @@ It then puts the config back, in a `finally`:
 - If the edit push is refused (for example, the key cannot write the part), the
   config is read back, found unchanged, and the check reports the refusal
   itself.
-- SIGTERM (`timeout`, `kill`) cancels the run the way Ctrl-C does, so the
-  restore still runs. SIGKILL cannot be handled. To time-box a run, put
+- SIGTERM (`timeout`, `kill`) cancels the run the way Ctrl-C does. The restore
+  is shielded from that cancel and from the check's own time limit: it runs to
+  its end, within 480 s, and then the cancel is re-raised. If the restore fails
+  or does not finish in that time, the check prints the hand-fix line.
+  SIGKILL cannot be handled. To time-box a run, put
   `timeout` around the interpreter directly (`timeout 4200 .venv/bin/python
   examples/smoke/smoke.py ...`), not around `uv run`, which may not forward the
   signal. Give it a generous `-k` grace (a restore can take about six minutes in the

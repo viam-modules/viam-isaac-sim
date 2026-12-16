@@ -4,6 +4,7 @@ each other and with what the smoke script measures, and the whole cell must
 build in mock mode. Nothing here needs Isaac."""
 
 import asyncio
+import contextlib
 import copy
 import importlib.util
 import inspect
@@ -1491,3 +1492,123 @@ def test_main_exits_1_when_a_requested_check_cannot_run(monkeypatch, extra):
     monkeypatch.setattr(script, "wait_for_boot", lambda *a: _async(None))
     monkeypatch.setattr(script, "Rig", lambda machine, cell: run_rig())
     assert script.main(["host", "--api-key-id", KEY_ID, "--api-key", "k", *extra]) == 1
+
+
+# ---- round 6: a cancel inside the restore, a stalled body, a world with no props --
+
+
+class SlowRestoreApp(FakeAppClient):
+    """The restore push (the second) takes `delay` s and then lands."""
+
+    def __init__(self, config_text, delay):
+        super().__init__(config_text)
+        self.delay = delay
+
+    async def update_robot_part(self, part_id, name, **kwargs):
+        if self.pushes:  # not asyncio.sleep: quick_sleep shortens that
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.Event().wait(), self.delay)
+        return await super().update_robot_part(part_id, name, **kwargs)
+
+
+def test_a_cancel_inside_the_restore_does_not_abandon_it():
+    script = smoke_script()
+    app = SlowRestoreApp(ORIGINAL, 0.2)
+
+    async def body():
+        await asyncio.sleep(0.01)
+
+    async def run():
+        task = asyncio.ensure_future(script.with_edited_config(app, "p", script.add_probe_prop, body, backoff_s=0))
+        while not app.pushes:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)  # the restore push is now in flight
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert len(app.pushes) == 2 and app.part.robot_config_json == ORIGINAL
+
+
+def test_a_time_limit_inside_the_restore_leaves_the_config_restored(monkeypatch, capsys):
+    script = smoke_script()
+    quick_sleep(monkeypatch)
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+    monkeypatch.setitem(script.CHECK_TIMEOUTS_S, "live-reconfigure", 0.3)
+    app = SlowRestoreApp(ORIGINAL, 0.5)
+    rig = _reconfigure_rig(script, app, monkeypatch)
+    rig.world = SimpleNamespace(do_command=lambda c: _async({}))
+    rig.attempted = set()
+
+    async def loops(rig_):
+        return 1.0
+
+    async def prop_exists(rig_, name):  # absent for the pre-check, there once the edit landed
+        return bool(app.pushes)
+
+    async def nothing_dead(rig_):
+        return []
+
+    monkeypatch.setattr(script, "world_loops", loops)
+    monkeypatch.setattr(script, "prop_exists", prop_exists)
+    monkeypatch.setattr(script, "unanswered", nothing_dead)
+    monkeypatch.setattr(script, "CHECKS", [("live-reconfigure", script.check_live_reconfigure)])
+    asyncio.run(script.run_checks(rig))
+    out = capsys.readouterr().out
+    assert "FAIL live-reconfigure - hung" in out
+    assert app.part.robot_config_json == ORIGINAL  # the line says restored, and it was
+
+
+def test_a_restore_that_outlasts_its_bound_prints_the_hand_fix_line(monkeypatch, capsys):
+    script = smoke_script()
+    monkeypatch.setattr(script, "RESTORE_BACKOFF_S", 0)
+    monkeypatch.setattr(script, "RESTORE_BOUND_S", 0.1)
+    app = SlowRestoreApp(ORIGINAL, 5)
+    rig = _reconfigure_rig(script, app, monkeypatch)
+    rig.world = SimpleNamespace(do_command=lambda c: _async({}))
+    rig.attempted = set()
+
+    async def loops(rig_):
+        return 1.0
+
+    async def prop_exists(rig_, name):
+        return bool(app.pushes)
+
+    async def nothing_dead(rig_):
+        return []
+
+    monkeypatch.setattr(script, "world_loops", loops)
+    monkeypatch.setattr(script, "prop_exists", prop_exists)
+    monkeypatch.setattr(script, "unanswered", nothing_dead)
+    monkeypatch.setattr(script, "CHECKS", [("live-reconfigure", script.check_live_reconfigure)])
+    asyncio.run(script.run_checks(rig))
+    out = capsys.readouterr().out
+    assert "may still contain" in out and "fix it by hand" in out and "did not finish within" in out
+
+
+def test_counter_stall_through_the_body_fails():
+    script = smoke_script()
+    assert script.counter_failures([10, 10, 10, 14, 18], 3) == ["the loop counter did not rise (10 -> 10)"]
+    assert script.counter_failures([10, 12, 14, 14, 18], 3) == []
+    assert script.counter_failures([10, 14], 1) == []  # one body sample: no body rule, and no IndexError
+
+
+def test_a_world_with_no_props_key_is_restored_without_a_foreign_edit_report():
+    script = smoke_script()
+    original = json.dumps({"components": [{"name": "sim-world", "attributes": {}}]})
+    app = FakeAppClient(original)
+
+    # the push response carries a stamp other than the stored one, so the guard needs its config tier
+    async def body():
+        return None
+
+    real_update = app.update_robot_part
+
+    async def update(part_id, name, **kwargs):
+        await real_update(part_id, name, **kwargs)
+        return SimpleNamespace(last_updated="other")
+
+    app.update_robot_part = update
+    asyncio.run(script.with_edited_config(app, "p", script.add_probe_prop, body, backoff_s=0))
+    assert app.part.robot_config_json == original
