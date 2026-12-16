@@ -1553,6 +1553,7 @@ class SimManager:
         # resources on config change, but prims can't be re-spawned without
         # restarting kit, so handles are cached per component name.
         self._handles: dict[str, tuple[dict[str, Any], Any]] = {}
+        self._joint_and_gripper_stream_active = False
         self._reset_epoch = 0  # bumped by every world reset
         # component name -> (model, its config, its dependencies), in attach
         # order, so a stage rebuild can re-run each one's reconfigure
@@ -5884,6 +5885,116 @@ class SimManager:
             self._step_callbacks.pop(key, None)
         elif self.world.physics_callback_exists(key):
             self.world.remove_physics_callback(key)
+
+    def stream_joint_and_gripper(
+        self,
+        arm_name: str,
+        gripper_name: str,
+        actions: Any,
+        cancelled: threading.Event,
+        timeout: float = 8.0,
+    ) -> list[dict[str, Any]]:
+        """Apply measured-relative joint deltas and jaw targets at 15 Hz."""
+        if not isinstance(actions, (list, tuple)) or not 1 <= len(actions) <= 5:
+            raise ValueError("expected one to five actions")
+        parsed = []
+        for action in actions:
+            if not isinstance(action, Mapping):
+                raise ValueError("each action must be an object")
+            delta = action.get("joint_deltas")
+            percent = action.get("percent_open")
+            if not isinstance(delta, (list, tuple)) or not delta or not all(
+                type(v) in (int, float) and math.isfinite(v) for v in delta
+            ):
+                raise ValueError("joint_deltas must contain finite numbers")
+            if type(percent) not in (int, float) or not 0 <= percent <= 1:
+                raise ValueError("percent_open must be in [0, 1]")
+            parsed.append((tuple(delta), float(percent)))
+
+        self._require_booted()
+        key = "joint_and_gripper_stream"
+        finished: Future[list[dict[str, Any]]] = Future()
+        installed = False
+        deadline = time.monotonic() + timeout
+
+        def start() -> None:
+            nonlocal installed
+            if cancelled.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError("joint and gripper stream expired before startup")
+            if self._joint_and_gripper_stream_active:
+                raise RuntimeError("a joint and gripper stream is already active")
+            if not self.is_playing():
+                raise RuntimeError("the simulator must be playing")
+            arm = self._handles.get(arm_name, ({}, None))[1]
+            jaw = self._handles.get(gripper_name, ({}, None))[1]
+            if not isinstance(arm, ArmHandle) or not isinstance(jaw, (IsaacGripperHandle, MockGripperHandle)):
+                raise ValueError("expected a simulated arm and position gripper")
+            if any(len(delta) != len(arm.joint_names()) for delta, _ in parsed):
+                raise ValueError("joint_deltas length must match the arm joint count")
+            opened, closed = jaw.jaw_limits()
+            if opened == closed:
+                raise ValueError("gripper has no position range")
+            epoch = self._reset_epoch
+            ticks: list[dict[str, Any]] = []
+            first_step = None
+            due = 0.0
+
+            def tick(_dt: float) -> None:
+                nonlocal first_step, due
+                if cancelled.is_set() or finished.done() or time.monotonic() >= deadline:
+                    return
+                try:
+                    if (self._reset_epoch != epoch
+                            or self._handles.get(arm_name, ({}, None))[1] is not arm
+                            or self._handles.get(gripper_name, ({}, None))[1] is not jaw):
+                        raise RuntimeError("simulation reset or stream resources changed")
+                    trajectory = getattr(arm, "_trajectory_future", None)
+                    if trajectory is not None and not trajectory.done():
+                        raise RuntimeError("arm is executing a separate trajectory")
+                    now = self.sim_time_s()
+                    if first_step is None:
+                        first_step = now
+                    elapsed = now - first_step
+                    if elapsed + 1e-7 < due:
+                        return
+                    measured = arm.get_joint_positions()
+                    if ticks:
+                        ticks[-1].update(
+                            measured_joint_positions=measured,
+                            measured_percent_open=min(1.0, max(0.0, (jaw.get_jaw() - closed) / (opened - closed))),
+                        )
+                    if len(ticks) == len(parsed):
+                        finished.set_result(ticks)
+                        return
+                    delta, percent = parsed[len(ticks)]
+                    target = [q + dq for q, dq in zip(measured, delta, strict=True)]
+                    arm.set_joint_targets(target)
+                    jaw.set_jaw(closed + percent * (opened - closed))
+                    ticks.append(dict(
+                        sim_time_s=now, wall_time_s=time.monotonic(),
+                        joint_targets=target, target_percent_open=percent,
+                    ))
+                    due = max(due + 1 / 15, elapsed)
+                except Exception as exc:
+                    finished.set_exception(exc)
+
+            self._add_step_callback(key, tick)
+            installed = True
+            self._joint_and_gripper_stream_active = True
+
+        def cleanup() -> None:
+            if installed:
+                try:
+                    self._remove_step_callback(key)
+                finally:
+                    self._joint_and_gripper_stream_active = False
+
+        try:
+            self.run(start, timeout)
+            return finished.result(timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            cancelled.set()
+            self.run(cleanup, 2.0)
 
     def create_spawner(self, name: str, attrs: dict[str, Any]) -> "SpawnerHandle":
         """Build (or rebuild) a parcel spawner. A rebuild returns the old

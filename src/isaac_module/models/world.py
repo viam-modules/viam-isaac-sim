@@ -110,6 +110,8 @@ With world_state_render "both" or "models", a usd prop publishes its mesh too.
 DoCommand:
   {"command": "status"} | {"command": "play"} | {"command": "pause"} |
   {"command": "reset"} |
+  {"command": "stream_joint_and_gripper", "arm": "arm", "gripper": "gripper",
+   "actions": [{"joint_deltas": [0.01, 0, 0, 0, 0, 0, 0], "percent_open": 0.5}]} |
   {"command": "park_props", "props": ["pick_block"]} |
   {"command": "get_prop_pose", "prop": "pick_block"} |
   {"command": "set_prop_pose", "prop": "pick_block", "position": [x, y, z],
@@ -130,10 +132,19 @@ DoCommand:
               "cosmos_path": "runs/demo/cosmoswriter/000042"}} |
   {"command": "add_usd", "usd_path": "...", "prim_path": "/World/thing",
    "position": [x, y, z], "world_state": true, "collider": {...}}
+
+stream_joint_and_gripper applies up to five paired actions at 15 Hz of
+simulation time and returns each target and its next-tick readback. Deltas
+are relative to measured joints (radians or metres); percent_open is 0
+closed to 1 open, based on actuator position, not pad spacing. This is
+direct control, not motion planning; do not command the same arm or gripper
+concurrently. A cancelled stream stops submitting targets but leaves the last
+one in effect.
 """
 
 import asyncio
 import math
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -417,6 +428,23 @@ class IsaacWorld(Generic, EasyResource):
         if cmd == "reset":
             sim.reset()
             return {"ok": True}
+        if cmd == "stream_joint_and_gripper":
+            # Direct simulated control: no path planning or collision checks.
+            # Deltas use native joint units (radians/metres); percent_open
+            # follows the Gripper API, not a calibrated jaw width.
+            cancelled = threading.Event()
+            try:
+                ticks = await asyncio.to_thread(
+                    sim.stream_joint_and_gripper,
+                    str(command.get("arm", "")),
+                    str(command.get("gripper", "")),
+                    command.get("actions"),
+                    cancelled,
+                    min(timeout, 8.0) if timeout is not None else 8.0,
+                )
+                return {"ticks": ticks}
+            finally:
+                cancelled.set()
         if cmd == "park_props":
             props = command.get("props") or []
             return sim.park_props([str(name) for name in props])
