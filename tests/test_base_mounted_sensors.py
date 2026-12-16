@@ -49,6 +49,7 @@ def axis_of(quat):
     [
         ({"asset": "jetbot"}, "chassis"),
         ({"asset": "jackal"}, "base_link"),
+        ({"swerve_modules": [{"steer_joint": "s1", "drive_joint": "d1"}, {"steer_joint": "s2", "drive_joint": "d2"}]}, "base_link"),
         ({"prim_path": "/World/tank", "chassis_link": "body"}, "body"),
     ],
 )

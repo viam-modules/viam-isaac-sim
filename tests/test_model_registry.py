@@ -63,7 +63,8 @@ def test_every_registered_model_is_in_meta_json_and_vice_versa():
         assert entry["api"] == registered[model], model
         description = entry.get("short_description", "")
         assert description.strip(), f"{model} has no short_description"
-        assert len(description) <= 100, f"{model}: short_description is {len(description)} characters (limit 100)"
+        size = len(description.encode())  # the registry counts bytes (Go len())
+        assert size <= 100, f"{model}: short_description is {size} bytes (limit 100)"
 
 
 def test_every_registered_model_is_in_the_readme_table_and_vice_versa():

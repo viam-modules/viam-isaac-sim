@@ -218,8 +218,9 @@ class HookLog:
                 return original(user)
             self._active.add(label)
             try:
-                self.events.append((phase, label, user))
-                return original(user)
+                result = original(user)
+                self.events.append((phase, label, user))  # a hook that raised was not called
+                return result
             finally:
                 self._active.discard(label)
 
@@ -229,13 +230,18 @@ class HookLog:
         return [user for p, name, user in self.events if p == phase and name == label]
 
 
+def hook_failures(records):
+    """The dispatcher logs, and swallows, a raising hook: these are those records."""
+    return [r for r in records if "hook failed" in r.getMessage()]
+
+
 class Rig:
     """One Isaac-mode SimManager holding a real handle of each kind that has a
     world-reset behaviour, over fakes. Built by the `rig` fixture."""
 
 
 @pytest.fixture
-def rig(monkeypatch):
+def rig(monkeypatch, caplog):
     r = Rig()
     m = SimManager()
     m.mock = False
@@ -262,7 +268,10 @@ def rig(monkeypatch):
     r.view = FakeContactView()
     r.m, r.world, r.log = m, m.world, HookLog()
     m.world.on_reset = lambda: r.log.events.append(("world", "reset", None))
-    return r
+    yield r
+    # the dispatcher swallows a raising hook, so a test must not pass over one
+    failed = hook_failures(caplog.get_records("call"))
+    assert not failed, f"a world-reset hook raised: {[f.getMessage() for f in failed]}"
 
 
 def add_scale(r):
@@ -443,6 +452,8 @@ def build_everything(r, monkeypatch):
         original = getattr(arm, name)
         setattr(arm, name, lambda original=original, name=name: (
             r.log.events.append(("arm", name, None)), original())[1])
+    original = swerve.refresh_dofs  # the swerve base re-looks-up its joints the same way
+    swerve.refresh_dofs = lambda: (r.log.events.append(("swerve", "refresh_dofs", None)), original())[1]
     r.m.world.resets = 0
     r.log.events.clear()
     return SimpleNamespace(
@@ -461,6 +472,10 @@ def test_every_class_with_a_reset_hook_is_classified():
     assert not unclassified, f"classes with a reset hook that are not in HOOKS: {unclassified}"
     assert not stale, f"classes in HOOKS with no reset hook: {stale}"
     assert not changed, f"classes whose hooks differ from HOOKS: {changed}"
+
+
+def test_not_in_rig_names_only_classes_with_hooks():
+    assert NOT_IN_RIG.keys() <= HOOKS.keys()
 
 
 def test_the_rig_holds_every_hook_class_the_contract_lists(rig, monkeypatch):
@@ -499,6 +514,8 @@ def test_reset_world_calls_every_hook_once_with_the_right_user(rig, monkeypatch,
     arm_events = [e[1] for e in events if e[0] == "arm"]
     assert arm_events == ["refresh_dofs", "apply_drive_gains"]
     assert events.index(("arm", "refresh_dofs", None)) > reset_at
+    assert [e[1] for e in events if e[0] == "swerve"] == ["refresh_dofs"]
+    assert events.index(("swerve", "refresh_dofs", None)) > reset_at
     # the range sensor: no hook, the epoch bump is what makes it recompute its own links
     assert rig.m._reset_epoch == epoch + 1
     assert not rig.m._in_reset
@@ -516,7 +533,7 @@ def test_user_reset_command_dispatches_user_true_and_internal_dispatches_false(r
 
 
 @pytest.mark.parametrize("user", [False, True])
-def test_reset_world_undoes_what_each_handle_holds(rig, monkeypatch, user):
+def test_reset_world_undoes_what_each_handle_holds(rig, monkeypatch, user, caplog):
     s = build_everything(rig, monkeypatch)
     # preconditions: the state each reset behaviour acts on is actually set
     for _ in range(3):
@@ -564,6 +581,7 @@ def test_reset_world_undoes_what_each_handle_holds(rig, monkeypatch, user):
     # the range sensor sees the new epoch and recomputes its own links
     s.bumper.readings()
     assert rig.links_computed == ["bumper", "bumper"]
+    assert not hook_failures(caplog.records)
 
 
 def test_the_scale_keeps_its_tare_across_a_reset(rig):
@@ -577,16 +595,20 @@ def test_the_scale_keeps_its_tare_across_a_reset(rig):
     assert scale.readings()["weight_kg"] == pytest.approx(-scale.tare_kg, abs=1e-3)  # filter restarted at 0
 
 
-def test_a_failing_hook_does_not_starve_the_others_across_features(rig, monkeypatch):
+def test_a_failing_hook_does_not_starve_the_others_across_features(rig, monkeypatch, caplog):
     s = build_everything(rig, monkeypatch)
     s.ft.on_world_reset = lambda user=False: (_ for _ in ()).throw(RuntimeError("boom"))
     rig.m._reset_world(user=True)
     assert rig.log.calls("scale", "after") == [True]
     assert rig.log.calls("photo_eye", "after") == [True]
     assert s.unwelded == [1]
+    # force_torque's before hook runs its after hook, so the one raiser fails both dispatches
+    failed = hook_failures(caplog.get_records("call"))
+    assert sorted(f.getMessage().split()[0] for f in failed) == ["before_world_reset", "on_world_reset"]
+    caplog.clear()  # expected: keep the rig's teardown check quiet
 
 
-def test_mock_reset_dispatches_through_the_sim_loop(monkeypatch):
+def test_mock_reset_dispatches_through_the_sim_loop(monkeypatch, caplog):
     """Mock mode has no world to reset, but still runs every hook, user=True."""
     m = SimManager()
     m.mock = True
@@ -605,6 +627,7 @@ def test_mock_reset_dispatches_through_the_sim_loop(monkeypatch):
     assert ran
     assert log.calls("ft", "before") == [True] and log.calls("ft", "after") == [True]
     assert log.calls("eye", "after") == [True] and log.calls("scale", "after") == [True]
+    assert not hook_failures(caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -762,7 +785,7 @@ def mock_manager(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 6. Suction gripper and force_torque on one arm (mock)
+# 4. Suction gripper and force_torque on one arm (mock)
 # ---------------------------------------------------------------------------
 
 
