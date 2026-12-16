@@ -76,7 +76,6 @@ LOGGER = getLogger("viam-isaac-sim")
 # short name in component config. Paths are relative to the assets root;
 # where isaac 5.0 moved an asset, the 5.0 path is listed first with the 4.x
 # path as a fallback - the first candidate that exists is used.
-_UR_KINEMATICS = "https://raw.githubusercontent.com/viam-modules/universal-robots/main/src/kinematics"
 UR_JOINT_NAMES = (
     "shoulder_pan_joint",
     "shoulder_lift_joint",
@@ -101,9 +100,6 @@ GRASP_CONTACT_OFFSET_M = 0.001
 GRASP_REST_OFFSET_M = 0.0
 GRIPPER_CONTACT_FORCE_N = 0.15
 GRIPPER_HOLD_FORCE_N = 2.0
-_UFACTORY_KINEMATICS = (
-    "https://raw.githubusercontent.com/viam-modules/viam-ufactory-xarm/main/arm"
-)
 # USDs this module ships itself, for robots the Isaac content server lacks.
 MODULE_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 
@@ -148,48 +144,56 @@ _UR5E_DRIVE_DAMPING: dict[str, float] = {
     "wrist_3_joint": 200.0,
 }
 
-# Isaac's UR USDs reach +X at zero joints; ur5e.json and ur20.json reach -X,
-# so those assets spawn turned to match (ur3e.json already matches its USD).
+# "kinematic_model" is the asset's kinematic model file under
+# assets/kinematic_models, built from its maker's robot description by
+# tools/build_kinematic_models.py: its kinematics, collision meshes and the
+# GLB of each link that Get3DModels serves.
+# Isaac's UR USDs reach +X at zero joints; a real UR5e and UR20 reach -X in
+# their controller's base frame, so those assets spawn turned and their models
+# are built with the same turn at their base (base_yaw_deg in the tool).
 KNOWN_ASSETS: dict[str, dict[str, Any]] = {
     "ur3e": {
         "usd": ["/Isaac/Robots/UniversalRobots/ur3e/ur3e.usd"],
-        "kinematics": f"{_UR_KINEMATICS}/ur3e.json",
+        "kinematic_model": "ur3e/ur3e.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur5e": {
         "drive_damping": _UR5E_DRIVE_DAMPING,
         "usd": ["/Isaac/Robots/UniversalRobots/ur5e/ur5e.usd"],
-        "kinematics": f"{_UR_KINEMATICS}/ur5e.json",
+        "kinematic_model": "ur5e/ur5e.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
         "base_yaw_offset_deg": 180.0,
     },
     "ur10": {
         "usd": ["/Isaac/Robots/UniversalRobots/ur10/ur10.usd"],
+        "kinematic_model": "ur10/ur10.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur10e": {
         "usd": ["/Isaac/Robots/UniversalRobots/ur10e/ur10e.usd"],
+        "kinematic_model": "ur10e/ur10e.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur16e": {
         "usd": ["/Isaac/Robots/UniversalRobots/ur16e/ur16e.usd"],
+        "kinematic_model": "ur16e/ur16e.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
     },
     "ur20": {
         "usd": ["/Isaac/Robots/UniversalRobots/ur20/ur20.usd"],
-        "kinematics": f"{_UR_KINEMATICS}/ur20.json",
+        "kinematic_model": "ur20/ur20.json",
         "joint_names": UR_JOINT_NAMES,
         "end_effector_link": "wrist_3_link",
         "base_yaw_offset_deg": 180.0,
     },
     "lite6": {
         "usd": ["/Isaac/Robots/Ufactory/lite6/lite6.usd"],
-        "kinematics": f"{_UFACTORY_KINEMATICS}/lite6_kinematics.json",
+        "kinematic_model": "lite6/lite6.json",
         "joint_names": LITE6_JOINT_NAMES,
         "end_effector_link": "gripper/uflite_gripper_link",
         "variants": {"Variant_Set": "lite_gripper"},
@@ -199,7 +203,7 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
     # PhysX mimics of drive_joint, so only drive_joint is driven.
     "uf850_g2": {
         "module_usd": "uf850_g2/uf850_g2.usd",
-        "kinematics": f"{_UFACTORY_KINEMATICS}/xarm850_kinematics.json",
+        "kinematic_model": "uf850_g2/uf850_g2.json",
         "joint_names": LITE6_JOINT_NAMES,  # UFACTORY arms share joint1..joint6
         "end_effector_link": "link6",
     },
@@ -207,12 +211,15 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "usd": [
             "/Isaac/Robots/FrankaRobotics/FrankaPanda/franka.usd",
             "/Isaac/Robots/Franka/franka.usd",
-        ]
+        ],
+        # the seven arm joints only: served once joint_names leaves the hand out
+        "kinematic_model": "franka/franka.json",
     },
     "robotiq_2f_85": {
         "kind": "gripper",
         "usd": ["/Isaac/Robots/Robotiq/2F-85/Robotiq_2F_85_edit.usd"],
         "drive_joint": "finger_joint",
+        "kinematic_model": "robotiq_2f_85/robotiq_2f_85.json",
         "open_deg": 0.0,
         "closed_deg": 45.0,
         "tcp_offset_m": 0.134,
@@ -231,6 +238,7 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         "kind": "gripper",
         "usd": ["/Isaac/Robots/Ufactory/lite6_gripper/uf_lite_gripper.usd"],
         "integrated_arm_asset": "lite6",
+        "kinematic_model": "lite6_gripper/lite6_gripper.json",
         "drive_joint": "finger_joint1",
         "open_limit": "upper",
         "closed_limit": "lower",
@@ -254,6 +262,7 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
     "g2": {
         "kind": "gripper",
         "integrated_arm_asset": "uf850_g2",
+        "kinematic_model": "g2/g2.json",
         "joints_on_arm": True,
         "drive_joint": "drive_joint",
         "coupled_drive_joints": (),

@@ -1,0 +1,332 @@
+{
+  "name": "ur16e",
+  "links": [
+    {
+      "id": "base_link",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "base_link-base_link_inertia",
+      "parent": "base_link",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "yaw": 180
+        }
+      }
+    },
+    {
+      "id": "base_link_inertia",
+      "parent": "base_link-base_link_inertia",
+      "pose": {
+        "translation": {
+          "z": 180.7
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/base_link_inertia_collision.stl"
+          },
+          "label": "base_link_inertia"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/base_link_inertia.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shoulder_link",
+      "parent": "shoulder_pan_joint",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "roll": 90.00000001175157
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/shoulder_link_collision.stl"
+          },
+          "label": "shoulder_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/shoulder_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "upper_arm_link",
+      "parent": "shoulder_lift_joint",
+      "pose": {
+        "translation": {
+          "x": -478.4
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/upper_arm_link_collision.stl"
+          },
+          "label": "upper_arm_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/upper_arm_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "forearm_link",
+      "parent": "elbow_joint",
+      "pose": {
+        "translation": {
+          "x": -360,
+          "z": 174.15
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/forearm_link_collision.stl"
+          },
+          "label": "forearm_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/forearm_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "wrist_1_link",
+      "parent": "wrist_1_joint",
+      "pose": {
+        "translation": {
+          "y": -119.85,
+          "z": -2.4581645907562442e-8
+        },
+        "euler_angles": {
+          "roll": 90.00000001175157
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/wrist_1_link_collision.stl"
+          },
+          "label": "wrist_1_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/wrist_1_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "wrist_2_link",
+      "parent": "wrist_2_joint",
+      "pose": {
+        "translation": {
+          "y": 116.55,
+          "z": -2.3904804593461847e-8
+        },
+        "euler_angles": {
+          "roll": 89.99999998824845,
+          "pitch": 180,
+          "yaw": 180
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/wrist_2_link_collision.stl"
+          },
+          "label": "wrist_2_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/wrist_2_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "wrist_3_link",
+      "parent": "wrist_3_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/ur16e/collision/wrist_3_link_collision.stl"
+          },
+          "label": "wrist_3_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/ur16e/visual/wrist_3_link.glb"
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "shoulder_pan_joint",
+      "parent": "base_link_inertia",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    },
+    {
+      "id": "shoulder_lift_joint",
+      "parent": "shoulder_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    },
+    {
+      "id": "elbow_joint",
+      "parent": "upper_arm_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -180,
+        "max": 180
+      }
+    },
+    {
+      "id": "wrist_1_joint",
+      "parent": "forearm_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    },
+    {
+      "id": "wrist_2_joint",
+      "parent": "wrist_1_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    },
+    {
+      "id": "wrist_3_joint",
+      "parent": "wrist_2_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -360,
+        "max": 360
+      }
+    }
+  ]
+}

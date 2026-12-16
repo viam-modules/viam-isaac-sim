@@ -1,16 +1,16 @@
 import asyncio
 import json
-import urllib.error
 
 import pytest
 from viam.components.arm import KinematicsFileFormat
+from viam.errors import MethodNotImplementedError
 from viam.proto.app.robot import ComponentConfig
 from viam.utils import dict_to_struct
 
 from isaac_module.models.arm import IsaacArm
 
 # reuse the booted mock sim from test_mock_sim's fixtures via our own tiny setup
-from isaac_module.sim_manager import SimConfig, SimManager
+from isaac_module.sim_manager import KNOWN_ASSETS, SimConfig, SimManager
 import threading
 
 
@@ -61,19 +61,67 @@ def test_kinematics_missing_raises(sim):
         asyncio.run(arm.get_kinematics())
 
 
-def test_kinematics_known_asset_download(sim):
-    arm = _arm("kin-ur20-arm", {"world": "sim-world", "asset": "ur20"})
-    try:
-        fmt, data = asyncio.run(arm.get_kinematics())
-    except urllib.error.URLError:
-        pytest.skip("no network")
-    assert fmt == KinematicsFileFormat.KINEMATICS_FILE_FORMAT_SVA
-    parsed = json.loads(data)
-    assert parsed["name"].lower() == "ur20"
-    assert parsed["kinematic_param_type"] == "SVA"
-    # cached: second call returns identical bytes
-    fmt2, data2 = asyncio.run(arm.get_kinematics())
-    assert data2 == data
+ARM_ASSETS = ("lite6", "uf850_g2", "ur3e", "ur5e", "ur10", "ur10e", "ur16e", "ur20")
+
+
+@pytest.mark.parametrize("asset", ARM_ASSETS)
+def test_known_asset_serves_its_bundled_kinematic_model(sim, asset):
+    from isaac_module.kinematic_models import driven_joints
+
+    arm = _arm(f"kin-{asset}-arm", {"world": "sim-world", "asset": asset})
+    model = asyncio.run(arm.get_kinematic_model())
+    # one input per joint the arm drives, in the arm's joint order
+    assert [joint.id for joint in driven_joints(model)] == list(KNOWN_ASSETS[asset]["joint_names"])
+    # the SDK writes the file an older client asks for from the model
+    with pytest.raises(MethodNotImplementedError):
+        asyncio.run(arm.get_kinematics())
+
+
+@pytest.mark.parametrize("asset", ARM_ASSETS)
+def test_known_asset_serves_a_model_for_each_link(sim, asset):
+    arm = _arm(f"models-{asset}-arm", {"world": "sim-world", "asset": asset})
+    model = asyncio.run(arm.get_kinematic_model())
+    models = asyncio.run(arm.get_3d_models())
+    assert len(models) == 7  # the base and six links
+    assert all(mesh.content_type == "model/gltf-binary" for mesh in models.values())
+    assert all(mesh.mesh.startswith(b"glTF") for mesh in models.values())
+    # a viewer hangs each model on its link's collision geometry
+    collision = {link.id for link in model.links if link.collision}
+    assert set(models) <= collision
+
+
+@pytest.mark.parametrize("asset", ("ur5e", "ur20"))
+def test_turned_ur_models_start_at_the_controller_base(sim, asset):
+    """These assets spawn turned half a turn (base_yaw_offset_deg), so their
+    models carry the same turn between their base and the USD's base_link."""
+    arm = _arm(f"yaw-{asset}-arm", {"world": "sim-world", "asset": asset})
+    model = asyncio.run(arm.get_kinematic_model())
+    mount = next(link for link in model.links if link.id == f"{asset}_base_mount")
+    assert KNOWN_ASSETS[asset]["base_yaw_offset_deg"] == 180.0
+    assert abs(mount.pose.euler_angles.yaw) == pytest.approx(180.0)
+
+
+def test_kinematics_url_replaces_a_known_assets_model_and_link_models(sim, tmp_path):
+    path = tmp_path / "other.json"
+    path.write_text(json.dumps({"name": "other", "kinematic_param_type": "SVA", "links": [], "joints": []}))
+    arm = _arm("models-override-arm", {"world": "sim-world", "asset": "ur20", "kinematics_url": path.as_uri()})
+    with pytest.raises(MethodNotImplementedError):
+        asyncio.run(arm.get_kinematic_model())
+    assert asyncio.run(arm.get_3d_models()) == {}
+
+
+def test_franka_model_needs_the_arm_to_be_its_seven_joints(sim):
+    """A franka with no joint_names drives its hand's fingers too (six joints
+    in the mock), which the seven-joint model does not describe."""
+    from isaac_module.kinematic_models import bundled, driven_joints
+
+    assert len(driven_joints(bundled(KNOWN_ASSETS["franka"]["kinematic_model"]))) == 7
+    arm = _arm("kin-franka-all-arm", {"world": "sim-world", "asset": "franka"})
+    with pytest.raises(MethodNotImplementedError):
+        asyncio.run(arm.get_kinematic_model())
+    assert asyncio.run(arm.get_3d_models()) == {}
+    seven = _arm("kin-franka-arm", {"world": "sim-world", "asset": "franka", "mock_dof": 7})
+    assert len(asyncio.run(seven.get_3d_models())) == 8
 
 
 def _derived_arm(name, monkeypatch, **attrs):

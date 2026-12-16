@@ -1,0 +1,442 @@
+{
+  "name": "robotiq_2f_85",
+  "links": [
+    {
+      "id": "robotiq_2f_85_tcp",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "robotiq_2f_85_tcp_mount",
+      "parent": "robotiq_2f_85_tcp",
+      "pose": {
+        "translation": {
+          "z": -134
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_base_link",
+      "parent": "robotiq_2f_85_tcp_mount",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_base_link_collision.stl"
+          },
+          "label": "robotiq_85_base_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_base_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_left_inner_knuckle_joint_origin",
+      "parent": "robotiq_85_base_link",
+      "pose": {
+        "translation": {
+          "x": 12.7,
+          "z": 61.42
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_left_knuckle_joint_origin",
+      "parent": "robotiq_85_base_link",
+      "pose": {
+        "translation": {
+          "x": 30.601139999999997,
+          "z": 54.90452
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_right_inner_knuckle_joint_origin",
+      "parent": "robotiq_85_base_link",
+      "pose": {
+        "translation": {
+          "x": -12.7,
+          "z": 61.42
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_right_knuckle_joint_origin",
+      "parent": "robotiq_85_base_link",
+      "pose": {
+        "translation": {
+          "x": -30.601139999999997,
+          "z": 54.90452
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_left_inner_knuckle_link",
+      "parent": "robotiq_85_left_inner_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_left_inner_knuckle_link_collision.stl"
+          },
+          "label": "robotiq_85_left_inner_knuckle_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_left_inner_knuckle_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_left_knuckle_link",
+      "parent": "robotiq_85_left_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_left_knuckle_link_collision.stl"
+          },
+          "label": "robotiq_85_left_knuckle_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_left_knuckle_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_right_inner_knuckle_link",
+      "parent": "robotiq_85_right_inner_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_right_inner_knuckle_link_collision.stl"
+          },
+          "label": "robotiq_85_right_inner_knuckle_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_right_inner_knuckle_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_right_knuckle_link",
+      "parent": "robotiq_85_right_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_right_knuckle_link_collision.stl"
+          },
+          "label": "robotiq_85_right_knuckle_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_right_knuckle_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_left_finger_joint",
+      "parent": "robotiq_85_left_knuckle_link",
+      "pose": {
+        "translation": {
+          "x": 31.526159999999997,
+          "z": -3.7634700000000003
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_right_finger_joint",
+      "parent": "robotiq_85_right_knuckle_link",
+      "pose": {
+        "translation": {
+          "x": -31.526159999999997,
+          "z": -3.7634700000000003
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "robotiq_85_left_finger_link",
+      "parent": "robotiq_85_left_finger_joint",
+      "pose": {
+        "translation": {
+          "x": 5.631340000000001,
+          "z": 47.18515
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_left_finger_link_collision.stl"
+          },
+          "label": "robotiq_85_left_finger_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_left_finger_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_right_finger_link",
+      "parent": "robotiq_85_right_finger_joint",
+      "pose": {
+        "translation": {
+          "x": -5.631340000000001,
+          "z": 47.18515
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_right_finger_link_collision.stl"
+          },
+          "label": "robotiq_85_right_finger_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_right_finger_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_left_finger_tip_link",
+      "parent": "robotiq_85_left_finger_tip_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_left_finger_tip_link_collision.stl"
+          },
+          "label": "robotiq_85_left_finger_tip_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_left_finger_tip_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "robotiq_85_right_finger_tip_link",
+      "parent": "robotiq_85_right_finger_tip_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/collision/robotiq_85_right_finger_tip_link_collision.stl"
+          },
+          "label": "robotiq_85_right_finger_tip_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/robotiq_2f_85/visual/robotiq_85_right_finger_tip_link.glb"
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "robotiq_85_left_inner_knuckle_joint",
+      "parent": "robotiq_85_left_inner_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "mimic": {
+        "joint": "robotiq_85_left_knuckle_joint",
+        "multiplier": 1
+      }
+    },
+    {
+      "id": "robotiq_85_left_knuckle_joint",
+      "parent": "robotiq_85_left_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "limits": {
+        "min": 0,
+        "max": 45.83662361046586
+      }
+    },
+    {
+      "id": "robotiq_85_right_inner_knuckle_joint",
+      "parent": "robotiq_85_right_inner_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "mimic": {
+        "joint": "robotiq_85_left_knuckle_joint",
+        "multiplier": -1
+      }
+    },
+    {
+      "id": "robotiq_85_right_knuckle_joint",
+      "parent": "robotiq_85_right_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "mimic": {
+        "joint": "robotiq_85_left_knuckle_joint",
+        "multiplier": -1
+      }
+    },
+    {
+      "id": "robotiq_85_left_finger_tip_joint",
+      "parent": "robotiq_85_left_finger_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "mimic": {
+        "joint": "robotiq_85_left_knuckle_joint",
+        "multiplier": -1
+      }
+    },
+    {
+      "id": "robotiq_85_right_finger_tip_joint",
+      "parent": "robotiq_85_right_finger_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "mimic": {
+        "joint": "robotiq_85_left_knuckle_joint",
+        "multiplier": 1
+      }
+    }
+  ],
+  "output_frames": [
+    "robotiq_2f_85_tcp"
+  ]
+}

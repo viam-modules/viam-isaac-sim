@@ -1,0 +1,177 @@
+{
+  "name": "lite6_gripper",
+  "links": [
+    {
+      "id": "lite6_gripper_tcp",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "lite6_gripper_tcp_mount",
+      "parent": "lite6_gripper_tcp",
+      "pose": {
+        "translation": {
+          "z": -83.6
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "uflite_gripper_link",
+      "parent": "lite6_gripper_tcp_mount",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/lite6_gripper/collision/uflite_gripper_link_collision.stl"
+          },
+          "label": "uflite_gripper_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/lite6_gripper/visual/uflite_gripper_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "finger_joint1_origin",
+      "parent": "uflite_gripper_link",
+      "pose": {
+        "translation": {
+          "z": 54.300000000000004
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "finger_joint2_origin",
+      "parent": "uflite_gripper_link",
+      "pose": {
+        "translation": {
+          "z": 54.300000000000004
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "joint_tcp",
+      "parent": "uflite_gripper_link",
+      "pose": {
+        "translation": {
+          "z": 83.6
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "link_tcp",
+      "parent": "joint_tcp",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "uflite_finger1",
+      "parent": "finger_joint1",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/lite6_gripper/collision/uflite_finger1_collision.stl"
+          },
+          "label": "uflite_finger1"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/lite6_gripper/visual/uflite_finger1.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "uflite_finger2",
+      "parent": "finger_joint2",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/lite6_gripper/collision/uflite_finger2_collision.stl"
+          },
+          "label": "uflite_finger2"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/lite6_gripper/visual/uflite_finger2.glb"
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "finger_joint1",
+      "parent": "finger_joint1_origin",
+      "type": "JOINT_TYPE_PRISMATIC",
+      "axis": {
+        "y": 1
+      },
+      "limits": {
+        "min": 0,
+        "max": 8.9
+      }
+    },
+    {
+      "id": "finger_joint2",
+      "parent": "finger_joint2_origin",
+      "type": "JOINT_TYPE_PRISMATIC",
+      "axis": {
+        "y": -1
+      },
+      "mimic": {
+        "joint": "finger_joint1",
+        "multiplier": 1
+      }
+    }
+  ],
+  "output_frames": [
+    "lite6_gripper_tcp"
+  ]
+}

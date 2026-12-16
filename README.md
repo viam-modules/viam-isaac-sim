@@ -690,12 +690,24 @@ joint velocity when the trajectory finishes or the request is cancelled. IK
 and motion planning are deliberately left to Viam (the motion service), not
 Isaac—the module's job is just to expose the simulated arm.
 
-`GetKinematics` works: `lite6`, `ur3e`, `ur5e`, and `ur20` fetch their official
-Viam kinematics files automatically and cache them in the module data directory.
-For anything else set `kinematics_url` to an SVA `.json` or `.urdf` (http(s)://
-or file://). With kinematics served, the motion service can plan
-for the simulated arm. Module-level `MoveToPosition` still raises - use the
-motion service.
+`GetKinematics` works: every known arm asset (`lite6`, `uf850_g2`, `ur3e`,
+`ur5e`, `ur10`, `ur10e`, `ur16e`, `ur20`, `franka`) serves a kinematic model
+the module ships, built from its maker's robot description: its joints and
+limits, a collision mesh for each link, and each link's 3D model, which
+`Get3DModels` serves as GLB so Viam's 3D scene draws the arm as its real shape.
+The model's base is the asset's root link (for `ur5e` and `ur20`, turned half a
+turn to the controller's base frame, as those assets are spawned) and its end is
+the asset's end effector link. `franka` serves its model once `joint_names`
+limits the arm to its seven joints. To serve other kinematics, such as the file
+a real arm's module serves, set `kinematics_url` to an SVA `.json` or `.urdf`
+(http(s):// or file://); `Get3DModels` then serves nothing, since the 3D
+models belong to the shipped model's links. For any other robot set
+`kinematics_url` too. With kinematics served, the motion service can plan for
+the simulated arm. Module-level `MoveToPosition` still raises - use the motion
+service. The models live in `src/isaac_module/assets/kinematic_models` (see its
+`NOTICE.md` for sources and licenses) and are rebuilt with
+`make kinematic-models`. Drawing them needs a `viam-server` whose components
+serve `Get3DModels` (RDK #6902 or newer).
 
 An arm with no `kinematics_url` whose base is a link (a `.urdf` `usd_path`,
 or `joint_names` on a shared `prim_path`) derives its kinematics from the live
@@ -803,11 +815,28 @@ grip point 172 mm past the flange.
 {"name": "gripper", "model": "viam-labs:isaac-sim:gripper", "attributes": {"world": "sim-world", "arm": "arm", "asset": "g2"}}
 ```
 
-`GetGeometries` serves the 2F-85 jaw box as 36 x 146 x 153 mm. With the
-default mounting its longest extent, across the jaws, runs along the gripper
-frame's y axis: the jaws open along y. A grasp planner that assumes they open
-along x closes them across the wrong side of a part, so configure it for y or
-turn its grasps 90 degrees about the tool's z axis.
+`robotiq_2f_85`, `lite6_gripper` and `g2` each serve a kinematic model the
+module ships, built from the maker's robot description: the hand's base and
+fingers as links, the fingers on joints that follow one drive joint, a
+collision mesh for each link, and each link's 3D model through `Get3DModels`,
+so Viam's 3D scene draws the hand and its fingers move with the jaw. The
+model's root is the gripper's frame, which sits at the tool center point; the
+hand hangs behind it along -z by the asset's TCP offset (134 mm, 83.6 mm and
+172 mm). `GetGeometries` is left to `viam-server`, which poses the model's
+collision meshes at the current inputs.
+
+`GetCurrentInputs` and `GoToInputs` speak the model's drive joint, not a
+0-to-1 closure as they did before these models: radians for the 2F-85
+(`robotiq_85_left_knuckle_joint`, 0 open) and the G2 (`drive_joint`), and mm of
+finger travel for the Lite6 gripper (`finger_joint1`, 8.9 open to 0 closed). A
+value outside the joint's limits is rejected. `SetPercentOpen`, `GetPercentOpen`
+and the `set_input` DoCommand are unchanged. A `suction` cup and a `joint_names`
+gripper have no model and keep the 0-to-1 input.
+
+With the default mounting the 2F-85's jaws open along the gripper frame's y
+axis. A grasp planner that assumes they open along x closes them across the
+wrong side of a part, so configure it for y or turn its grasps 90 degrees about
+the tool's z axis.
 
 `suction` is a vacuum cup for picking parts from the top (a depalletizer, a
 conveyor pick, a gantry sorter). It mounts like the `robotiq_2f_85`: under the
@@ -916,11 +945,13 @@ false until reads succeed again. Set `sensorless: true` for the Lite6
 to match the production gripper. The module logs a warning when a
 `lite6_gripper` is configured without it.
 
-Lite6 policy controls are binary. `Open`, `Grab`, binary `GoToInputs`, and
-binary `set_input` latch an open/closed target and return immediately, matching
-the production driver's command timing. `GetCurrentInputs` reports the latched
-binary state, not measured jaw position. Position-capable grippers retain
-continuous normalized `GetCurrentInputs`, `GoToInputs`, and `set_input`.
+Lite6 policy controls are binary. `Open`, `Grab`, `GoToInputs` (which takes
+only the jaw's open or closed position, 8.9 or 0 mm), and binary `set_input`
+latch an open/closed target and return immediately, matching the production
+driver's command timing. `GetCurrentInputs` reports the measured finger
+position in mm, which is what poses the fingers in a 3D scene. Position-capable
+grippers accept any position in their drive joint's range, and any value in
+`[0,1]` for `set_input`.
 
 Internally, Isaac still simulates continuous jaw position and contact. After
 bilateral fingertip contact, the Lite6 gripper switches its drive to a continuous
@@ -933,7 +964,8 @@ middle layouts are intentionally named in the gripper's local Y axis for this
 simulator spike; the physical module can replace that convention with
 plug-relative names once the deployed mounting orientation is measured. The
 layout rotates each visual bracket and its compound contact colliders together;
-the conservative planning envelope remains unchanged. `jaw_layout` does not
+the served kinematic model and 3D models are the same for every layout (the
+maker's fingers, not the brackets). `jaw_layout` does not
 automatically update the configured TCP frame. For this Lite6 simulator model,
 planner Y is opposite the USD gripper-body Y. Set `frame.translation` X to `0`
 and Z to `83.6` mm, and select Y explicitly with the layout:

@@ -1,0 +1,377 @@
+{
+  "name": "franka",
+  "links": [
+    {
+      "id": "fer_link0",
+      "pose": {
+        "translation": {
+          "z": 333
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link0_collision.stl"
+          },
+          "label": "fer_link0"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link0.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link1",
+      "parent": "fer_joint1",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "roll": -90.00000000000001
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link1_collision.stl"
+          },
+          "label": "fer_link1"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link1.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link2",
+      "parent": "fer_joint2",
+      "pose": {
+        "translation": {
+          "y": -316
+        },
+        "euler_angles": {
+          "roll": 90.00000000000001
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link2_collision.stl"
+          },
+          "label": "fer_link2"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link2.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link3",
+      "parent": "fer_joint3",
+      "pose": {
+        "translation": {
+          "x": 82.5
+        },
+        "euler_angles": {
+          "roll": 90.00000000000001
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link3_collision.stl"
+          },
+          "label": "fer_link3"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link3.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link4",
+      "parent": "fer_joint4",
+      "pose": {
+        "translation": {
+          "x": -82.5,
+          "y": 384
+        },
+        "euler_angles": {
+          "roll": -90.00000000000001
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link4_collision.stl"
+          },
+          "label": "fer_link4"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link4.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link5",
+      "parent": "fer_joint5",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "roll": 90.00000000000001
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link5_collision.stl"
+          },
+          "label": "fer_link5"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link5.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link6",
+      "parent": "fer_joint6",
+      "pose": {
+        "translation": {
+          "x": 88
+        },
+        "euler_angles": {
+          "roll": 90.00000000000001
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link6_collision.stl"
+          },
+          "label": "fer_link6"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link6.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_link7",
+      "parent": "fer_joint7",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/franka/collision/fer_link7_collision.stl"
+          },
+          "label": "fer_link7"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/franka/visual/fer_link7.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "fer_joint8",
+      "parent": "fer_link7",
+      "pose": {
+        "translation": {
+          "z": 107
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "fer_link8",
+      "parent": "fer_joint8",
+      "pose": {
+        "translation": {}
+      }
+    }
+  ],
+  "joints": [
+    {
+      "id": "fer_joint1",
+      "parent": "fer_link0",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -166.00306198325342,
+        "max": 166.00306198325342
+      }
+    },
+    {
+      "id": "fer_joint2",
+      "parent": "fer_link1",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -101.0010001256615,
+        "max": 101.0010001256615
+      }
+    },
+    {
+      "id": "fer_joint3",
+      "parent": "fer_link2",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -166.00306198325342,
+        "max": 166.00306198325342
+      }
+    },
+    {
+      "id": "fer_joint4",
+      "parent": "fer_link3",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -176.00117550828628,
+        "max": -3.9992454100131463
+      }
+    },
+    {
+      "id": "fer_joint5",
+      "parent": "fer_link4",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -166.00306198325342,
+        "max": 166.00306198325342
+      }
+    },
+    {
+      "id": "fer_joint6",
+      "parent": "fer_link5",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -1.0026761414789405,
+        "max": 215.00241262284143
+      }
+    },
+    {
+      "id": "fer_joint7",
+      "parent": "fer_link6",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -166.00306198325342,
+        "max": 166.00306198325342
+      }
+    }
+  ]
+}
