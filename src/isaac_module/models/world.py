@@ -138,9 +138,10 @@ DoCommand:
   {"command": "add_usd", "usd_path": "...", "prim_path": "/World/thing",
    "position": [x, y, z], "world_state": true, "collider": {...}}
 
-stream_joint_and_gripper applies up to five paired actions at 15 Hz of
-simulation time and returns each target and its next-tick readback. Deltas
-are relative to measured joints (radians or metres); percent_open is 0
+stream_joint_and_gripper applies up to fifteen paired actions at 15 Hz of
+simulation time and returns each target and its next-tick readback. Each
+action sets either joint_deltas (relative to measured joints, radians or
+metres) or joint_positions (absolute native joint targets); percent_open is 0
 closed to 1 open, based on actuator position, not pad spacing. This is
 direct control, not motion planning; do not command the same arm or gripper
 concurrently. A cancelled stream stops submitting targets but leaves the last

@@ -61,6 +61,16 @@ def test_stream_uses_measured_pose_and_reads_after_each_target():
     assert not sim.callbacks
 
 
+def test_stream_supports_absolute_joint_positions():
+    sim = ManualPhysics()
+    first, second = sim.stream_joint_and_gripper('arm', 'jaw', [
+        {'joint_positions': [0.25], 'percent_open': 1.0},
+        {'joint_positions': [-0.15], 'percent_open': 0.0},
+    ], threading.Event())
+    assert [first['joint_targets'], second['joint_targets']] == [[0.25], [-0.15]]
+    assert [call.args[0] for call in sim.jaw.set_jaw.call_args_list] == [0.0, 0.8]
+
+
 def test_reset_interrupts_remaining_actions():
     sim = ManualPhysics()
     sim.reset_during_stream = True

@@ -403,6 +403,17 @@ class IsaacArm(Arm, EasyResource):
         mount = _mount_dependency(config, attrs)
         if mount is not None and mount not in result[0]:
             result = [*result[0], mount], result[1]
+        if "disable_gravity" in attrs and not isinstance(attrs["disable_gravity"], bool):
+            raise ValueError(f"{config.name}: disable_gravity must be true or false")
+        if "max_depenetration_velocity" in attrs:
+            val = attrs["max_depenetration_velocity"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise ValueError(f"{config.name}: max_depenetration_velocity must be finite and positive")
+        for int_key in ("solver_position_iteration_count", "solver_velocity_iteration_count"):
+            if int_key in attrs:
+                val = attrs[int_key]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val or int(val) < 0:
+                    raise ValueError(f"{config.name}: {int_key} must be a non-negative integer")
         if attrs.get("planning_geometry", "shapes") not in ("shapes", "mesh"):
             raise ValueError(f'{config.name}: planning_geometry must be "shapes" or "mesh"')
         if not isinstance(attrs.get("visual_models", False), bool):

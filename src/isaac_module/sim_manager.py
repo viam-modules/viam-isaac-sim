@@ -1006,6 +1006,36 @@ def _author_arm_drive_gains(
         raise ValueError(f"drive gains: {'; '.join(parts)} under {root_prim.GetPath()}")
 
 
+def _author_articulation_physics(root_prim: Any, attrs: Mapping[str, Any]) -> None:
+    """Author articulation/rigid-body solver settings before PhysX builds the articulation."""
+    if not hasattr(root_prim, "GetStage"):
+        return
+    from pxr import PhysxSchema, Usd, UsdPhysics
+
+    disable_gravity = attrs.get("disable_gravity")
+    max_depen = attrs.get("max_depenetration_velocity")
+    pos_iters = attrs.get("solver_position_iteration_count")
+    vel_iters = attrs.get("solver_velocity_iteration_count")
+
+    for prim in Usd.PrimRange(root_prim):
+        if prim.HasAPI(UsdPhysics.ArticulationRootAPI):
+            physx_art = PhysxSchema.PhysxArticulationAPI.Apply(prim)
+            if pos_iters is not None:
+                physx_art.CreateSolverPositionIterationCountAttr().Set(int(pos_iters))
+            if vel_iters is not None:
+                physx_art.CreateSolverVelocityIterationCountAttr().Set(int(vel_iters))
+        if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            physx_rb = PhysxSchema.PhysxRigidBodyAPI.Apply(prim)
+            if disable_gravity is not None:
+                physx_rb.CreateDisableGravityAttr().Set(bool(disable_gravity))
+            if max_depen is not None:
+                physx_rb.CreateMaxDepenetrationVelocityAttr().Set(float(max_depen))
+            if pos_iters is not None:
+                physx_rb.CreateSolverPositionIterationCountAttr().Set(int(pos_iters))
+            if vel_iters is not None:
+                physx_rb.CreateSolverVelocityIterationCountAttr().Set(int(vel_iters))
+
+
 def _set_dof_gains(
     kps: Any,
     kds: Any,
@@ -4550,6 +4580,16 @@ class SimManager:
         if joint_order and self._arm_drive_gains(attrs, meta, joint_order) != (None, None):
             # before the first reset, so PhysX builds the articulation with them
             self._author_arm_drives(prim_path, attrs, meta, joint_order)
+        if any(
+            k in attrs
+            for k in (
+                "disable_gravity",
+                "max_depenetration_velocity",
+                "solver_position_iteration_count",
+                "solver_velocity_iteration_count",
+            )
+        ):
+            _author_articulation_physics(self._isaac.get_prim_at_path(prim_path), attrs)
 
         # Set the base pose directly on the USD prim. The `position=` /
         # `orientation=` kwargs on SingleArticulation don't persist across the
@@ -5980,22 +6020,27 @@ class SimManager:
         cancelled: threading.Event,
         timeout: float = 8.0,
     ) -> list[dict[str, Any]]:
-        """Apply measured-relative joint deltas and jaw targets at 15 Hz."""
-        if not isinstance(actions, (list, tuple)) or not 1 <= len(actions) <= 5:
-            raise ValueError("expected one to five actions")
+        """Apply measured-relative joint deltas or absolute joint positions and jaw targets at 15 Hz."""
+        if not isinstance(actions, (list, tuple)) or not 1 <= len(actions) <= 15:
+            raise ValueError("expected one to fifteen actions")
         parsed = []
         for action in actions:
             if not isinstance(action, Mapping):
                 raise ValueError("each action must be an object")
             delta = action.get("joint_deltas")
+            positions = action.get("joint_positions")
             percent = action.get("percent_open")
-            if not isinstance(delta, (list, tuple)) or not delta or not all(
-                type(v) in (int, float) and math.isfinite(v) for v in delta
+            if (delta is None) == (positions is None):
+                raise ValueError("each action must specify exactly one of joint_deltas or joint_positions")
+            values = positions if positions is not None else delta
+            label = "joint_positions" if positions is not None else "joint_deltas"
+            if not isinstance(values, (list, tuple)) or not values or not all(
+                type(v) in (int, float) and math.isfinite(v) for v in values
             ):
-                raise ValueError("joint_deltas must contain finite numbers")
+                raise ValueError(f"{label} must contain finite numbers")
             if type(percent) not in (int, float) or not 0 <= percent <= 1:
                 raise ValueError("percent_open must be in [0, 1]")
-            parsed.append((tuple(delta), float(percent)))
+            parsed.append((positions is not None, tuple(values), float(percent)))
 
         self._require_booted()
         key = "joint_and_gripper_stream"
@@ -6015,8 +6060,8 @@ class SimManager:
             jaw = self._handles.get(gripper_name, ({}, None))[1]
             if not isinstance(arm, ArmHandle) or not isinstance(jaw, (IsaacGripperHandle, MockGripperHandle)):
                 raise ValueError("expected a simulated arm and position gripper")
-            if any(len(delta) != len(arm.joint_names()) for delta, _ in parsed):
-                raise ValueError("joint_deltas length must match the arm joint count")
+            if any(len(values) != len(arm.joint_names()) for _, values, _ in parsed):
+                raise ValueError("joint action length must match the arm joint count")
             opened, closed = jaw.jaw_limits()
             if opened == closed:
                 raise ValueError("gripper has no position range")
@@ -6052,8 +6097,8 @@ class SimManager:
                     if len(ticks) == len(parsed):
                         finished.set_result(ticks)
                         return
-                    delta, percent = parsed[len(ticks)]
-                    target = [q + dq for q, dq in zip(measured, delta, strict=True)]
+                    is_abs, values, percent = parsed[len(ticks)]
+                    target = list(values) if is_abs else [q + dq for q, dq in zip(measured, values, strict=True)]
                     arm.set_joint_targets(target)
                     jaw.set_jaw(closed + percent * (opened - closed))
                     ticks.append(dict(
