@@ -185,6 +185,7 @@ def test_defaults_and_pose_is_the_frame_pose():
     cfg.frame.orientation.euler_angles.yaw = math.pi / 2
     spec = parse_obstacle(cfg)
     assert (spec.mesh_scale, spec.max_triangles) == (1.0, 5000)
+    assert spec.contact_offset_m == 0.02
     w, _, _, z = spec.orientation_wxyz
     assert 2 * math.atan2(z, w) == pytest.approx(math.pi / 2)
 
@@ -211,6 +212,13 @@ def test_defaults_and_pose_is_the_frame_pose():
         ({"mesh": "/m/a.stl", "visual_material": "wood"}, "visual_material"),
         ({"scale": 2}, "go with the mesh attribute"),
         ({"max_triangles": 100}, "go with the mesh attribute"),
+        ({"contact_offset_m": 0.02}, "go with the mesh attribute"),
+        ({"mesh": "/m/a.stl", "contact_offset_m": 0}, "contact_offset_m"),
+        ({"mesh": "/m/a.stl", "contact_offset_m": 0.0005}, "contact_offset_m"),
+        ({"mesh": "/m/a.stl", "contact_offset_m": 0.5}, "contact_offset_m"),
+        ({"mesh": "/m/a.stl", "contact_offset_m": float("nan")}, "contact_offset_m"),
+        ({"mesh": "/m/a.stl", "contact_offset_m": "0.02"}, "contact_offset_m"),
+        ({"mesh": "/m/a.stl", "contact_offset_m": True}, "contact_offset_m"),
     ],
 )
 def test_invalid_mesh_attributes(attrs, message):
@@ -629,7 +637,34 @@ def test_a_mesh_obstacle_is_a_static_triangle_collider(stage_manager, tmp_path):
     assert prim.HasAPI(UsdPhysics.MeshCollisionAPI)
     assert UsdPhysics.MeshCollisionAPI(prim).GetApproximationAttr().Get() == "none"
     assert not prim.HasAPI(UsdPhysics.RigidBodyAPI)
-    assert offsets == {(path, "rest"): 0.0, (path, "contact"): 0.001}
+    # a mesh has no thickness: it sees a body from further away; the rest offset
+    # (the resting height) is the same as for every other collider
+    assert offsets == {(path, "rest"): 0.0, (path, "contact"): 0.02}
+
+
+def test_a_mesh_contact_offset_follows_the_attribute(stage_manager, tmp_path):
+    manager, stage, offsets = stage_manager
+    manager._author_obstacle(_spec(tmp_path, {"contact_offset_m": 0.05}))
+    assert offsets == {
+        ("/World/Obstacles/bin", "rest"): 0.0,
+        ("/World/Obstacles/bin", "contact"): 0.05,
+    }
+
+
+def test_the_contact_offset_is_part_of_the_spec(tmp_path):
+    assert _spec(tmp_path) != _spec(tmp_path, {"contact_offset_m": 0.04})
+
+
+def test_primitives_keep_the_grasp_contact_offset(stage_manager):
+    manager, stage, offsets = stage_manager
+    cfg = _config("blk")
+    cfg.frame.geometry.box.dims_mm.x = cfg.frame.geometry.box.dims_mm.y = 100
+    cfg.frame.geometry.box.dims_mm.z = 100
+    manager._author_obstacle(parse_obstacle(cfg))
+    assert offsets == {
+        ("/World/Obstacles/blk", "rest"): 0.0,
+        ("/World/Obstacles/blk", "contact"): 0.001,
+    }
 
 
 def test_primitives_get_no_mesh_collision_api(stage_manager):

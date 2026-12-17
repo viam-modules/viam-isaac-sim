@@ -16,6 +16,9 @@ Attributes:
                               of frame.geometry. Read as meters, in the frame's axes
   scale (float)             - > 0, multiplies the mesh's vertices (0.001 for a mm file)
   max_triangles (int)       - 4 to 50000 (default 5000); a bigger mesh is decimated
+  contact_offset_m (float)  - 0.001 to 0.1 m (default 0.02), mesh only. How far from the
+                              surface the physics starts to see a falling body; raise it
+                              for faster falls (a mesh has no thickness)
 
 The geometry's translation and orientation place the shape within the frame.
 Obstacles never move; world reset leaves them where they are. Removing or
@@ -40,7 +43,9 @@ from viam.resource.types import Model, ModelFamily
 from .. import FAMILY, NAMESPACE
 from ..obstacle_mesh import (
     DEFAULT_MAX_TRIANGLES,
+    DEFAULT_MESH_CONTACT_OFFSET_M,
     MeshData,
+    check_contact_offset,
     check_max_triangles,
     check_mesh_source,
     check_scale,
@@ -77,6 +82,8 @@ class ObstacleSpec:
     mesh_path: Optional[str] = None
     mesh_scale: float = 1.0
     max_triangles: int = DEFAULT_MAX_TRIANGLES
+    # PhysX contact offset of a mesh collider (primitives keep the grasp offset)
+    contact_offset_m: float = DEFAULT_MESH_CONTACT_OFFSET_M
     # what was loaded: compared, so a changed file is a changed spec
     mesh_digest: Optional[str] = None
     mesh: Optional[MeshData] = field(default=None, compare=False, repr=False)
@@ -164,8 +171,12 @@ def parse_obstacle(config: ComponentConfig) -> ObstacleSpec:
     validate_sim_component(config, needs_source=False)
     attrs = get_attrs(config)
     has_mesh = "mesh" in attrs
-    if not has_mesh and ("scale" in attrs or "max_triangles" in attrs):
-        raise ValueError(f"{name}: scale and max_triangles go with the mesh attribute")
+    if not has_mesh and (
+        "scale" in attrs or "max_triangles" in attrs or "contact_offset_m" in attrs
+    ):
+        raise ValueError(
+            f"{name}: scale, max_triangles and contact_offset_m go with the mesh attribute"
+        )
     mesh_fields: dict = {}
     if has_mesh:
         if config.frame.HasField("geometry"):
@@ -182,6 +193,9 @@ def parse_obstacle(config: ComponentConfig) -> ObstacleSpec:
             mesh_scale=check_scale(name, attrs.get("scale", 1.0)),
             max_triangles=check_max_triangles(
                 name, attrs.get("max_triangles", DEFAULT_MAX_TRIANGLES)
+            ),
+            contact_offset_m=check_contact_offset(
+                name, attrs.get("contact_offset_m", DEFAULT_MESH_CONTACT_OFFSET_M)
             ),
         )
         kind, size = "mesh", ()
