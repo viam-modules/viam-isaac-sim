@@ -288,8 +288,10 @@ def quat_to_rpy(q: Quat) -> tuple[float, float, float]:
 
 
 # Angular damping is capped at this fraction of the box inertia over the step,
-# because a usd prop's real inertia can sit below the box estimate (a hollow
-# hull). The linear cap needs no margin: the mass is the configured one.
+# because a usd prop's real inertia can sit below the box estimate (a compact
+# mass inside a larger `size_m`, or an asset with its own authored inertia; a
+# hollow hull has more inertia than the solid box, not less). The linear cap
+# needs no margin: the mass is the configured one.
 ANGULAR_DAMPING_INERTIA_MARGIN = 0.5
 
 
@@ -318,8 +320,9 @@ def net_wrench(
     integrates the damping explicitly. That diverges once the coefficient
     times `dt` exceeds twice the body's mass (or inertia): a 0.3 kg body at
     60 Hz. So with `dt` given, the damping on each axis is capped at
-    mass / dt (inertia / dt for rotation): a step can bring the body to rest
-    but never past it. Bodies the defaults suit never reach the cap. `dt`
+    mass / dt (0.5 * inertia / dt for rotation, the box inertia of `size_m`
+    with half of it kept as margin): a step can bring the body to rest but
+    never past it. Bodies the defaults suit never reach the cap. `dt`
     None applies the coefficients as configured."""
     q = orientation
     q_inv = quat_conj(q)
