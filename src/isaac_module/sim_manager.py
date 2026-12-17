@@ -101,8 +101,13 @@ GRASP_CONTACT_OFFSET_M = 0.001
 GRASP_REST_OFFSET_M = 0.0
 GRIPPER_CONTACT_FORCE_N = 0.15
 GRIPPER_HOLD_FORCE_N = 2.0
+# Pinned to a commit: viam-ufactory-xarm #147 (2026-12-14) moved these files to
+# arm/kinematics/ in a new schema, so the old paths 404 on main. The cache key
+# is the URL, so a new pin downloads a fresh copy.
+_UFACTORY_KINEMATICS_COMMIT = "eae18663e08a9b8efd1ac88b7c627d7a83497cd7"
 _UFACTORY_KINEMATICS = (
-    "https://raw.githubusercontent.com/viam-modules/viam-ufactory-xarm/main/arm"
+    "https://raw.githubusercontent.com/viam-modules/viam-ufactory-xarm/"
+    f"{_UFACTORY_KINEMATICS_COMMIT}/arm"
 )
 # USDs this module ships itself, for robots the Isaac content server lacks.
 MODULE_ASSETS_DIR = Path(__file__).resolve().parent / "assets"
