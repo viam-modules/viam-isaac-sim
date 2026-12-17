@@ -1284,6 +1284,9 @@ forward: keep a MuJoCo sensor frame unchanged by setting
 parent is a dependency, so the sensor builds after its base. The sensor's +X is
 the cone axis, so a frame with no orientation points the cone forward.
 
+A base's chassis link can sit off its root (the Jetbot's is about 42 mm behind it), so a sensor mounted on it sits that far from where the frame system places it; see
+[item 3, Heights, under Porting a viam-mujoco-sim base config](#porting-a-viam-mujoco-sim-base-config).
+
 A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
 `parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
 With a world frame and an explicit `parent_prim`, the frame is ignored (the
@@ -1348,6 +1351,8 @@ parcel that passes between two reads is still counted; `GetReadings` returns the
 latest state; it raises while the simulation is not playing or before the first
 physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
 raycast.
+A base's chassis link can sit off its root (the Jetbot's is about 42 mm behind it), so the eye sits that far from where the frame system places it; see
+[item 3, Heights, under Porting a viam-mujoco-sim base config](#porting-a-viam-mujoco-sim-base-config).
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1502,6 +1507,12 @@ When moving a MuJoCo config:
 3. **Heights.** MuJoCo's z is from the floor. The box and a child's z here are
    from the chassis link's origin (Jackal `base_link`, near axle height), so
    subtract that height from a MuJoCo z.
+   The base's own frame is where its root prim spawns, and the chassis link
+   need not sit there: the Jetbot's link is about 42 mm behind its root, and a
+   base settles onto the floor from its spawn height. A child mounted on the
+   link (a range sensor, a photo-eye) therefore sits that much off from where
+   the frame system places it; read the link's pose with a `movement_sensor`
+   on it when that matters.
 4. **The box.** `GetGeometries` serves the chassis box in the frame's own axes
    (the chassis link's, x forward), about the link's origin and not the floor,
    so it matches the simulated chassis in the frame system. A MuJoCo box is
