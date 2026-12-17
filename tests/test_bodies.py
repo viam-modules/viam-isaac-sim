@@ -16,6 +16,7 @@ from isaac_module.bodies import (
     GRAVITY_MPS2,
     BuoyancySpec,
     GeoOrigin,
+    MockBodyHandle,
     MovementSensorSpec,
     ThrusterState,
     compass_heading_deg,
@@ -23,9 +24,11 @@ from isaac_module.bodies import (
     quat_from_yaw,
     quat_to_rpy,
 )
+from isaac_module import bodies as bodies_module
 from isaac_module.models.motor import IsaacMotor
 from isaac_module.models.movement_sensor import IsaacMovementSensor
 from isaac_module.models.world import IsaacWorld
+from isaac_module.spatial import quat_conj, quat_from_axis_angle, quat_rotate
 from isaac_module.sim_manager import IsaacBodyHandle, SimConfig, SimManager
 
 IDENTITY = (1.0, 0.0, 0.0, 0.0)
@@ -616,6 +619,313 @@ def test_isaac_body_handle_survives_a_physics_error_once():
     handle._on_physics_step(0.01)
     assert view.applied == []
     assert handle._warned is True
+
+
+# ----------------------------------------------------------------------
+# damping stays stable for light bodies and large steps
+# ----------------------------------------------------------------------
+
+
+class IntegratingView(FakeView):
+    """A RigidPrim stand-in that, like PhysX, holds the applied wrench for
+    one step and integrates it with gravity (semi-implicit Euler, full 6 DOF,
+    box inertia). Call `advance(dt)` after each `_on_physics_step`."""
+
+    def __init__(self, position, orientation, mass_kg, size_m):
+        super().__init__(position, orientation)
+        length, width, height = size_m
+        self.mass = mass_kg
+        self.inertia = (
+            mass_kg * (width * width + height * height) / 12.0,
+            mass_kg * (length * length + height * height) / 12.0,
+            mass_kg * (length * length + width * width) / 12.0,
+        )
+        self.pending = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+
+    def apply_forces_and_torques_at_pos(self, forces=None, torques=None, positions=None, is_global=True):
+        super().apply_forces_and_torques_at_pos(forces, torques, positions, is_global)
+        self.pending = (tuple(float(v) for v in forces[0]), tuple(float(v) for v in torques[0]))
+
+    def advance(self, dt: float) -> None:
+        import numpy as np
+
+        from isaac_module.spatial import quat_conj, quat_mul, quat_rotate
+
+        force, torque = self.pending
+        self.pending = ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+        q = tuple(float(v) for v in self.orientation[0])
+        v = [float(x) for x in self.velocity[0, :3]]
+        w = [float(x) for x in self.velocity[0, 3:]]
+        acc = [force[0] / self.mass, force[1] / self.mass, force[2] / self.mass - GRAVITY_MPS2]
+        v = [v[i] + acc[i] * dt for i in range(3)]
+        t_body = quat_rotate(quat_conj(q), torque)
+        w_body = quat_rotate(quat_conj(q), tuple(w))
+        w_body = tuple(w_body[i] + t_body[i] / self.inertia[i] * dt for i in range(3))
+        w = list(quat_rotate(q, w_body))
+        self.position[0] += np.array(v, dtype=np.float32) * dt
+        speed = math.sqrt(sum(x * x for x in w))
+        if speed > 0.0:
+            half = speed * dt / 2.0
+            dq = (math.cos(half), *(math.sin(half) * x / speed for x in w))
+            q = quat_mul(dq, q)
+            norm = math.sqrt(sum(x * x for x in q))
+            q = tuple(x / norm for x in q)
+        self.orientation[0] = np.array(q, dtype=np.float32)
+        self.velocity[0, :3] = v
+        self.velocity[0, 3:] = w
+
+
+def _floater_prop(side: float, mass: float) -> dict:
+    return {"name": "floater", "type": "cube", "size": side, "mass": mass, "buoyancy": True}
+
+
+def _simulate(prop, z0, seconds, dt, *, orientation=IDENTITY, angular=(0.0, 0.0, 0.0), water=0.3):
+    """Float `prop` through IsaacBodyHandle._on_physics_step at step `dt`.
+    Returns the view and the largest |z| and |v| seen."""
+    spec = BuoyancySpec.from_prop(prop, water_level_m=water)
+    sim = SimpleNamespace(world=SimpleNamespace(current_time=0.0))
+    view = IntegratingView((0.0, 0.0, z0), orientation, spec.mass_kg, spec.size_m)
+    view.velocity[0, 3:] = angular
+    handle = IsaacBodyHandle(sim, "floater", spec, (0.0, 0.0, z0), orientation, view)
+    worst_z = worst_v = 0.0
+    for _ in range(round(seconds / dt)):
+        handle._on_physics_step(dt)
+        view.advance(dt)
+        worst_z = max(worst_z, abs(float(view.position[0, 2])))
+        worst_v = max(worst_v, float(abs(view.velocity[0]).max()))
+    assert handle._warned is False
+    return spec, view, worst_z, worst_v
+
+
+def _assert_settled(spec, view, worst_z):
+    import numpy as np
+
+    assert np.isfinite(view.position).all() and np.isfinite(view.velocity).all()
+    assert worst_z < 5.0
+    assert float(view.position[0, 2]) == pytest.approx(spec.rest_z_m, abs=0.005)
+    assert float(abs(view.velocity[0, :3]).max()) < 1e-3
+    assert float(abs(view.velocity[0, 3:]).max()) < 1e-3
+
+
+def test_light_cube_settles_at_its_rest_draft_at_60hz():
+    # the 0.1 m, 0.3 kg cube: c*dt/m = 8 in heave, so explicit damping diverged
+    spec, view, worst_z, _ = _simulate(_floater_prop(0.1, 0.3), 0.5, 15.0, 1.0 / 60.0)
+    assert spec.rest_z_m == pytest.approx(0.32)
+    _assert_settled(spec, view, worst_z)
+
+
+# A 0.3 x 0.3 x 0.05 m, 0.3 kg plate: its waterplane is wide enough to be
+# stable upright (the 0.1 m cube above has a metacentric height below zero, as
+# a real cube of that density does, so it only stays level by symmetry), and
+# c*dt/I is about 2000 in roll at 60 Hz.
+PLATE = {
+    "name": "plate", "type": "cube", "size": 0.1, "scale": [3.0, 3.0, 0.5],
+    "mass": 0.3, "buoyancy": True,
+}
+
+
+def test_light_plate_with_an_initial_spin_settles():
+    spec, view, worst_z, _ = _simulate(PLATE, 0.4, 15.0, 1.0 / 60.0, angular=(0.5, 0.3, 0.2))
+    _assert_settled(spec, view, worst_z)
+    roll, pitch, _yaw = quat_to_rpy(tuple(float(v) for v in view.orientation[0]))
+    assert abs(roll) < math.radians(1.0) and abs(pitch) < math.radians(1.0)
+
+
+def test_tilted_light_plate_rights_itself_without_diverging():
+    tilt = quat_from_axis_angle((1.0, 0.0, 0.0), math.radians(25.0))
+    spec, view, worst_z, worst_v = _simulate(
+        PLATE, 0.33, 15.0, 1.0 / 60.0, orientation=tilt, angular=(0.0, 0.3, 0.0)
+    )
+    _assert_settled(spec, view, worst_z)
+    assert worst_v < 50.0
+    roll, pitch, _yaw = quat_to_rpy(tuple(float(v) for v in view.orientation[0]))
+    assert abs(roll) < math.radians(1.0) and abs(pitch) < math.radians(1.0)
+
+
+def test_boat_dropped_from_height_still_settles_at_rest_z():
+    spec, view, worst_z, _ = _simulate(BOAT | {"buoyancy": True}, 1.0, 15.0, 1.0 / 60.0, water=0.0)
+    _assert_settled(spec, view, worst_z)
+
+
+@pytest.mark.parametrize(
+    "side, mass, dt",
+    [
+        (0.1, 0.3, 1.0 / 30.0),  # large step
+        (0.1, 0.3, 1.0 / 20.0),  # very large step
+        (0.1, 0.3, 1.0 / 240.0),  # small step
+        (0.1, 0.05, 1.0 / 60.0),  # very light
+        (0.3, 3.0, 1.0 / 60.0),  # marginal in roll before the fix
+        (0.3, 3.0, 1.0 / 30.0),
+        (0.5, 100.0, 1.0 / 60.0),  # heavy
+        (0.5, 100.0, 1.0 / 20.0),
+    ],
+)
+def test_floaters_settle_across_mass_and_step_size(side, mass, dt):
+    spec, view, worst_z, _ = _simulate(_floater_prop(side, mass), 0.6, 20.0, dt)
+    _assert_settled(spec, view, worst_z)
+
+
+def _wrench_drag(spec, linear, angular, dt, orientation=IDENTITY):
+    # the body hangs high in the air, so buoyancy is zero and only drag acts
+    return net_wrench(spec, (0.0, 0.0, 50.0), orientation, linear, angular, [], dt=dt)
+
+
+@pytest.mark.parametrize("dt", [1.0 / 240.0, 1.0 / 60.0, 1.0 / 20.0, 0.1])
+@pytest.mark.parametrize("scale", [1e-3, 1.0, 10.0, 1e3])
+def test_one_step_of_drag_can_stop_a_body_but_never_reverse_it(dt, scale):
+    spec = BuoyancySpec.from_prop(_floater_prop(0.1, 0.3), water_level_m=0.3)
+    linear = (1.0 * scale, -2.0 * scale, 3.0 * scale)
+    angular = (4.0 * scale, -5.0 * scale, 6.0 * scale)
+    force, torque = _wrench_drag(spec, linear, angular, dt)
+    for f, v in zip(force, linear):
+        assert f * v <= 0.0
+        assert abs(f) * dt / spec.mass_kg <= abs(v) * (1.0 + 1e-9)
+    inertia = (
+        spec.mass_kg * (0.01 + 0.01) / 12.0,
+        spec.mass_kg * (0.01 + 0.01) / 12.0,
+        spec.mass_kg * (0.01 + 0.01) / 12.0,
+    )
+    for t, w, i in zip(torque, angular, inertia):
+        assert t * w <= 0.0
+        assert abs(t) * dt / i <= abs(w) * (1.0 + 1e-9)
+
+
+def test_boat_drag_is_unchanged_by_the_cap():
+    spec = _spec()
+    pose = (0.0, 0.0, spec.rest_z_m - 0.02)
+    linear, angular = (2.0, -0.5, 0.3), (0.2, -0.1, 0.5)
+    uncapped = net_wrench(spec, pose, IDENTITY, linear, angular, [])
+    for dt in (1.0 / 240.0, 1.0 / 60.0, 1.0 / 30.0):
+        assert net_wrench(spec, pose, IDENTITY, linear, angular, [], dt=dt) == uncapped
+
+
+def test_net_wrench_without_a_step_applies_the_damping_as_configured():
+    spec = BuoyancySpec.from_prop(_floater_prop(0.1, 0.3), water_level_m=0.3)
+    force, _ = net_wrench(spec, (0.0, 0.0, 50.0), IDENTITY, (0.0, 0.0, 1.0), STILL, [])
+    assert force[2] == pytest.approx(-(150.0 + 80.0))
+
+
+@pytest.mark.parametrize("velocity, yaw_rate", [((1.0, -1.0, 0.0), 0.0), ((0.0, 0.0, 0.0), 5.0)])
+def test_mock_body_with_a_light_hull_decays_without_reversing(velocity, yaw_rate):
+    # separate cases: with both, the turning hull rotates its own velocity
+    # into other body axes, which is kinematics and not damping
+    spec = BuoyancySpec.from_prop(_floater_prop(0.1, 0.3), water_level_m=0.3)
+    sim = SimpleNamespace(_step_callbacks={})
+    handle = MockBodyHandle(sim, "floater", spec, 0.3, (0.0, 0.0, 0.0), IDENTITY)
+    handle._velocity = velocity
+    handle._yaw_rate = yaw_rate
+    previous = (abs(velocity[0]), abs(velocity[1]), abs(yaw_rate))
+    for _ in range(200):
+        handle._on_step(1.0 / 60.0)
+        now = (handle._velocity[0], -handle._velocity[1], handle._yaw_rate)
+        assert all(-1e-12 <= n <= p + 1e-12 for n, p in zip(now, previous))
+        previous = now
+
+
+# ----------------------------------------------------------------------
+# the cap on a non-cubic, tilted body, and the step that reaches it
+# ----------------------------------------------------------------------
+
+# 0.4 x 0.2 x 0.1 m, 0.3 kg. Solid-box inertia by hand, m (a^2 + b^2) / 12:
+#   roll  0.3 * (0.2^2 + 0.1^2) / 12 = 0.00125
+#   pitch 0.3 * (0.4^2 + 0.1^2) / 12 = 0.00425
+#   yaw   0.3 * (0.4^2 + 0.2^2) / 12 = 0.005
+BRICK = {"name": "brick", "type": "cube", "size": 0.1, "scale": [4.0, 2.0, 1.0], "mass": 0.3, "buoyancy": True}
+BRICK_INERTIA = (0.00125, 0.00425, 0.005)
+
+
+def _brick() -> BuoyancySpec:
+    return BuoyancySpec.from_prop(BRICK, water_level_m=0.3)
+
+
+def test_box_inertia_matches_the_hand_calculation():
+    assert _brick().inertia == pytest.approx(BRICK_INERTIA)
+
+
+@pytest.mark.parametrize("dt", [1.0 / 120.0, 1.0 / 60.0, 1.0 / 20.0])
+def test_angular_cap_is_half_the_axis_inertia_over_the_step(dt):
+    # fast enough that every axis is capped, with a different spin on each
+    spec = _brick()
+    angular = (300.0, -200.0, 100.0)
+    _force, torque = _wrench_drag(spec, STILL, angular, dt)
+    for t, w, inertia in zip(torque, angular, BRICK_INERTIA):
+        assert t == pytest.approx(-0.5 * inertia / dt * w)
+        # one step keeps at least half of the spin, whatever the axis
+        assert abs(t) * dt / inertia <= 0.5 * abs(w) * (1.0 + 1e-9)
+
+
+@pytest.mark.parametrize("dt", [1.0 / 120.0, 1.0 / 60.0, 1.0 / 20.0])
+@pytest.mark.parametrize("scale", [1e-3, 1.0, 100.0])
+def test_capped_drag_of_a_tilted_body_is_right_in_the_body_frame(dt, scale):
+    spec = _brick()
+    q = quat_from_axis_angle((1.0, 2.0, 3.0), math.radians(70.0))
+    linear = (3.0 * scale, -4.0 * scale, 5.0 * scale)
+    angular = (6.0 * scale, -7.0 * scale, 8.0 * scale)
+    force, torque = _wrench_drag(spec, linear, angular, dt, orientation=q)
+    v_body = quat_rotate(quat_conj(q), linear)
+    w_body = quat_rotate(quat_conj(q), angular)
+    expected_f = tuple(
+        -min(spec.linear_damping[i] + spec.quadratic_damping[i] * abs(v_body[i]), spec.mass_kg / dt) * v_body[i]
+        for i in range(3)
+    )
+    expected_t = tuple(
+        -min(
+            spec.angular_damping[i] + spec.angular_quadratic_damping[i] * abs(w_body[i]),
+            0.5 * BRICK_INERTIA[i] / dt,
+        )
+        * w_body[i]
+        for i in range(3)
+    )
+    assert force == pytest.approx(quat_rotate(q, expected_f))
+    assert torque == pytest.approx(quat_rotate(q, expected_t))
+
+
+def test_uncapped_drag_of_a_tilted_body_is_rotated_back_to_the_world():
+    spec = _brick()
+    q = quat_from_axis_angle((0.0, 0.0, 1.0), math.pi / 2.0)  # body x along world y
+    force, _torque = net_wrench(spec, (0.0, 0.0, 50.0), q, (0.0, 1.0, 0.0), STILL, [])
+    # world +y is body surge: coefficient 2 + 4.5 * 1, and the force opposes it
+    assert force == pytest.approx((0.0, -6.5, 0.0), abs=1e-9)
+
+
+def test_isaac_handle_gives_the_physics_step_to_the_cap(monkeypatch):
+    seen = []
+    real = bodies_module.net_wrench
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("dt"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(bodies_module, "net_wrench", spy)
+    spec = _brick()
+    sim = SimpleNamespace(world=SimpleNamespace(current_time=0.0))
+    view = FakeView((0.0, 0.0, 50.0), IDENTITY)
+    view.velocity[0, 2] = 10.0
+    handle = IsaacBodyHandle(sim, "brick", spec, (0.0, 0.0, 50.0), IDENTITY, view)
+    step = 1.0 / 25.0
+    handle._on_physics_step(step)
+    assert seen == [pytest.approx(step)]
+    # heave is capped, so the force is exactly mass / step times the speed
+    assert float(view.applied[0][0][0][2]) == pytest.approx(-spec.mass_kg / step * 10.0, rel=1e-5)
+
+
+def test_mock_body_gives_the_cap_its_substep_not_the_frame_step():
+    spec = _brick()
+    sim = SimpleNamespace(_step_callbacks={})
+    handle = MockBodyHandle(sim, "brick", spec, 0.3, (0.0, 0.0, 0.0), IDENTITY)
+    steps = []
+    real = handle._wrench
+
+    def spy(position, orientation, linear, angular, dt):
+        steps.append(dt)
+        return real(position, orientation, linear, angular, dt)
+
+    handle._wrench = spy
+    handle._velocity = (5.0, 0.0, 0.0)
+    handle._on_step(0.05)
+    assert len(steps) == math.ceil(0.05 / bodies_module.MOCK_MAX_SUBSTEP_S)
+    assert all(h <= bodies_module.MOCK_MAX_SUBSTEP_S + 1e-12 for h in steps)
+    assert sum(steps) == pytest.approx(0.05)
 
 
 # ----------------------------------------------------------------------

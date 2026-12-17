@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from isaac_module.sim_manager import IsaacBodyHandle, SimManager
+from isaac_module.sim_manager import IsaacBodyHandle, SimConfig, SimManager
 
 
 class _Attr:
@@ -345,3 +345,10 @@ def test_two_prim_path_bodies_with_the_same_leaf_name_do_not_collide(fake_pxr):
     assert a is not b
     assert {v.name for v in FakeRigidPrim.instances[-2:]} == {"World_A_hull_body", "World_B_hull_body"}
     assert {"World_A_hull_body", "World_B_hull_body"} <= set(callbacks)
+
+
+def test_a_floating_prop_spawned_during_a_stage_build_takes_that_stages_water_level(fake_pxr):
+    manager, _, _ = _manager(fake_pxr)
+    manager._stage_cfg = SimConfig(water={"level_m": 0.5})
+    manager._spawn_prop({"name": "f", "type": "cube", "size": 0.1, "mass": 0.3, "buoyancy": True})
+    assert manager._bodies["f"].spec.water_level_m == 0.5

@@ -1726,7 +1726,23 @@ and its `mass`); an object overrides:
 | `angular_quadratic_damping` | `[2, 2, 8]` | roll, pitch, yaw N·m·s² |
 
 The defaults suit a ~1 m unmanned surface vessel: with two 49 N thrusters a
-20 kg box tops out near 4.5 m/s. The world's `get_prop_pose` / `set_prop_pose`
+20 kg box tops out near 4.5 m/s. On a light prop the damping is limited
+so that one physics step can stop the prop but never push it backwards (per
+axis, at most `mass / step` N·s/m, and half the box inertia over the step for
+rotation); without that a 0.3 kg prop at 60 Hz oscillated out of control. The
+README-size boat (1 x 0.6 x 0.3 m, 20 kg) is not affected at the default 60 Hz
+step. The rotation limit depends on the prop's size as well as its mass (a
+compact or slender 20 kg prop is limited in rotation at ordinary speeds), and
+both limits tighten as `physics_dt` grows.
+
+The limit does not cover two cases. The buoyancy restoring force is still
+applied explicitly, so a prop whose rest draft is below about `g * step² / 2`
+(1.4 mm at 60 Hz, 5.4 mm at 30 Hz) keeps hopping, bounded, instead of
+settling. And the rotation limit uses the solid-box inertia of `size_m`: a
+prop whose real inertia is well below that (a compact mass inside a large
+`size_m`, a `usd` asset with its own authored inertia, or a cube whose
+`buoyancy.size_m` is larger than the cube) can still spin up.
+The world's `get_prop_pose` / `set_prop_pose`
 / `park_props` commands work on a floating prop (`set_prop_pose` also stops it),
 which is how a docking attempt is reset to a known approach.
 
