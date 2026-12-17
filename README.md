@@ -1726,7 +1726,11 @@ and its `mass`); an object overrides:
 | `angular_quadratic_damping` | `[2, 2, 8]` | roll, pitch, yaw N·m·s² |
 
 The defaults suit a ~1 m unmanned surface vessel: with two 49 N thrusters a
-20 kg box tops out near 4.5 m/s. The world's `get_prop_pose` / `set_prop_pose`
+20 kg box tops out near 4.5 m/s. On a much lighter prop the damping is limited
+so that one physics step can stop the prop but never push it backwards (per
+axis, at most `mass / step` N·s/m, and half the box inertia over the step for
+rotation); without that a 0.3 kg prop at 60 Hz oscillated out of control. A
+prop of 20 kg or more is not affected. The world's `get_prop_pose` / `set_prop_pose`
 / `park_props` commands work on a floating prop (`set_prop_pose` also stops it),
 which is how a docking attempt is reset to a known approach.
 

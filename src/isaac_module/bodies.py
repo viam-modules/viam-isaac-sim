@@ -192,6 +192,19 @@ class BuoyancySpec:
         length, width, _ = self.size_m
         return self.mass_kg * (length * length + width * width) / 12.0
 
+    @property
+    def inertia(self) -> Vec3:
+        """Roll, pitch and yaw moments of inertia (kg m^2) of the solid box
+        `size_m`. For a usd prop this is an estimate: the asset's real
+        inertia can be lower, which `net_wrench` allows for."""
+        length, width, height = self.size_m
+        m = self.mass_kg
+        return (
+            m * (width * width + height * height) / 12.0,
+            m * (length * length + height * height) / 12.0,
+            m * (length * length + width * width) / 12.0,
+        )
+
 
 @dataclass
 class ThrusterState:
@@ -274,6 +287,20 @@ def quat_to_rpy(q: Quat) -> tuple[float, float, float]:
     return roll, pitch, yaw
 
 
+# Angular damping is capped at this fraction of the box inertia over the step,
+# because a usd prop's real inertia can sit below the box estimate (a hollow
+# hull). The linear cap needs no margin: the mass is the configured one.
+ANGULAR_DAMPING_INERTIA_MARGIN = 0.5
+
+
+def _drag_axis(linear: float, quadratic: float, rate: float, limit: float) -> float:
+    """Damping force or torque on one axis: the drag law, but with the
+    effective coefficient held under `limit` (inf: no cap), so that a step
+    holding the force constant can stop the body and not push it back."""
+    coefficient = min(linear + quadratic * abs(rate), limit)
+    return -coefficient * rate
+
+
 def net_wrench(
     spec: BuoyancySpec | None,
     position: Vec3,
@@ -281,10 +308,19 @@ def net_wrench(
     linear_velocity: Vec3,
     angular_velocity: Vec3,
     thrusters: Sequence[ThrusterState],
+    dt: float | None = None,
 ) -> tuple[Vec3, Vec3]:
     """Net force and torque (world frame, torque about the body origin) from
     buoyancy and hydrodynamic damping (when the body floats) and the
-    thrusters. Gravity is left to the physics engine."""
+    thrusters. Gravity is left to the physics engine.
+
+    The engine holds this wrench for one step of `dt` seconds, which
+    integrates the damping explicitly. That diverges once the coefficient
+    times `dt` exceeds twice the body's mass (or inertia): a 0.3 kg body at
+    60 Hz. So with `dt` given, the damping on each axis is capped at
+    mass / dt (inertia / dt for rotation): a step can bring the body to rest
+    but never past it. Bodies the defaults suit never reach the cap. `dt`
+    None applies the coefficients as configured."""
     q = orientation
     q_inv = quat_conj(q)
     force: Vec3 = (0.0, 0.0, 0.0)
@@ -310,17 +346,25 @@ def net_wrench(
         # damping in the body frame
         v_body = quat_rotate(q_inv, linear_velocity)
         w_body = quat_rotate(q_inv, angular_velocity)
+        if dt is not None and dt > 0.0:
+            linear_limit = (spec.mass_kg / dt,) * 3
+            angular_limit = tuple(
+                ANGULAR_DAMPING_INERTIA_MARGIN * i / dt for i in spec.inertia
+            )
+        else:
+            linear_limit = angular_limit = (math.inf,) * 3
         drag_body = tuple(
-            -(
-                spec.linear_damping[i] * v_body[i]
-                + spec.quadratic_damping[i] * v_body[i] * abs(v_body[i])
+            _drag_axis(
+                spec.linear_damping[i], spec.quadratic_damping[i], v_body[i], linear_limit[i]
             )
             for i in range(3)
         )
         spin_body = tuple(
-            -(
-                spec.angular_damping[i] * w_body[i]
-                + spec.angular_quadratic_damping[i] * w_body[i] * abs(w_body[i])
+            _drag_axis(
+                spec.angular_damping[i],
+                spec.angular_quadratic_damping[i],
+                w_body[i],
+                angular_limit[i],
             )
             for i in range(3)
         )
@@ -388,10 +432,12 @@ class BodyHandle:
         with self._lock:
             return self._state
 
-    def _wrench(self, position: Vec3, orientation: Quat, linear: Vec3, angular: Vec3) -> tuple[Vec3, Vec3]:
+    def _wrench(
+        self, position: Vec3, orientation: Quat, linear: Vec3, angular: Vec3, dt: float
+    ) -> tuple[Vec3, Vec3]:
         with self._lock:
             thrusters = list(self._thrusters.values())
-        return net_wrench(self.spec, position, orientation, linear, angular, thrusters)
+        return net_wrench(self.spec, position, orientation, linear, angular, thrusters, dt=dt)
 
     def _publish(
         self,
@@ -471,7 +517,7 @@ class MockBodyHandle(BodyHandle):
                     self._velocity,
                     self._yaw_rate,
                 )
-            force, torque = self._wrench(position, quat_from_yaw(yaw), velocity, (0.0, 0.0, yaw_rate))
+            force, torque = self._wrench(position, quat_from_yaw(yaw), velocity, (0.0, 0.0, yaw_rate), h)
             vx = velocity[0] + force[0] / self._mass * h
             vy = velocity[1] + force[1] / self._mass * h
             yaw_rate += torque[2] / self._yaw_inertia * h

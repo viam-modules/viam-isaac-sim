@@ -10120,7 +10120,7 @@ class IsaacBodyHandle(BodyHandle):
             velocity = np.asarray(velocities)[0]
             linear = tuple(float(v) for v in velocity[:3])
             angular = tuple(float(v) for v in velocity[3:6])
-            force, torque = self._wrench(position, orientation, linear, angular)
+            force, torque = self._wrench(position, orientation, linear, angular, float(step_size))
             if any(force) or any(torque):
                 self._view.apply_forces_and_torques_at_pos(
                     forces=np.array([force], dtype=np.float32),
