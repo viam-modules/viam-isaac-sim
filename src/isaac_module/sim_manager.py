@@ -1768,9 +1768,27 @@ class SimManager:
                 + "; ".join(f"{name}: {e}" for name, e in sorted(errors.items()))
             )
 
+    # the config a stage is being built from while self.cfg still holds the
+    # previous one (a rebuild records cfg after the stage exists)
+    _stage_cfg: SimConfig | None = None
+
+    def _water_level(self) -> float:
+        """The water level of the stage being built, else of the live config."""
+        cfg = self._stage_cfg or self.cfg
+        return cfg.water_level_m() if cfg is not None else 0.0
+
     def _replace_stage(self, cfg: SimConfig) -> None:
         """Sim thread: drop everything bound to the current stage and build
         this one."""
+        # self.cfg is still the old config until the rebuild succeeds; a body
+        # built meanwhile must take its water level from the new one
+        self._stage_cfg = cfg
+        try:
+            self._replace_stage_from(cfg)
+        finally:
+            self._stage_cfg = None
+
+    def _replace_stage_from(self, cfg: SimConfig) -> None:
         if not self.mock:
             self.world.stop()
             for _, handle in self._handles.values():
@@ -1870,7 +1888,7 @@ class SimManager:
                 _visual_material_properties(prop["visual_material"])
             if prop.get("mass") is not None and float(prop["mass"]) <= 0.0:
                 raise ValueError(f"prop {name}: mass must be positive")
-            BuoyancySpec.from_prop(prop, self.cfg.water_level_m() if self.cfg else 0.0)
+            BuoyancySpec.from_prop(prop, self._water_level())
             # toggler props mirror geometry that is already in the frame system
             prop["world_state"] = bool(
                 prop.get("world_state", not prop.get("from_toggler", False))
@@ -6315,7 +6333,7 @@ class SimManager:
         name = prop["name"]
         if name in self._bodies:
             return self._bodies[name]
-        water_level = self.cfg.water_level_m() if self.cfg is not None else 0.0
+        water_level = self._water_level()
         spec = BuoyancySpec.from_prop(prop, water_level)
         pose = self._mock_prop_poses[name]
         handle = MockBodyHandle(
@@ -6334,7 +6352,7 @@ class SimManager:
         """Wrap a just-spawned floating prop in a RigidPrim view and drive it
         with the force model (runs on the sim thread before the
         initial world.reset, which initializes the view)."""
-        water_level = self.cfg.water_level_m() if self.cfg is not None else 0.0
+        water_level = self._water_level()
         spec = BuoyancySpec.from_prop(prop, water_level)
         name = prop["name"]
         handle = self._isaac_body(name, prim_path, spec, initialize=False)
