@@ -27,10 +27,14 @@ commit given, expands its xacro, and converts it with `viam kinematics convert`.
   link down through its fingers.
 - A link's visual meshes are merged into one GLB in the frame of the link's
   collision geometry, in meters, with the description's material color on a
-  mesh that has none, and decimated toward 10,000 triangles. Only its dense
-  parts are decimated, so a link can stay somewhat above that.
+  mesh that has none. A link of over 10,000 triangles is simplified as far as
+  its surface moves by about 0.1 mm (0.05 mm for `ur3e`, `ur10` and
+  `uf850_g2`). Simplified meshes, and those from an STL, get new vertex normals
+  that keep edges sharp.
 - Collision meshes are rewritten as binary STL with the description's origin
-  and scale applied, and decimated to at most 2,000 triangles.
+  and scale applied. One of over 2,000 triangles is simplified as far as its
+  surface moves by about 0.5 mm.
+- `make compare-kinematic-models` measures every mesh against its original.
 - `ur5e` and `ur20` have a base link turned half a turn about z ahead of the
   description's `base_link`, the controller's base frame, as those assets are
   spawned turned (`base_yaw_offset_deg`).

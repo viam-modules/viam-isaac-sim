@@ -1,7 +1,7 @@
 # /// script
 # requires-python = ">=3.11"
 # dependencies = [
-#   "fast-simplification",
+#   "meshoptimizer==0.2.30a0",
 #   "numpy",
 #   "pycollada",
 #   "pyyaml",
@@ -45,8 +45,12 @@ from xml.etree import ElementTree
 import numpy as np
 
 OUTPUT = Path(__file__).resolve().parents[1] / "src/isaac_module/assets/kinematic_models"
-VISUAL_FACE_CAP = 10_000  # per link, as stage_geometry caps a derived arm's models
-COLLISION_FACE_CAP = 2_000  # per link: every GetKinematics answer carries these
+# A link with more triangles than this is simplified, as far as its tolerance
+# lets it be: the surface moves by about that much and no more.
+VISUAL_FACES, VISUAL_TOLERANCE_M = 10_000, 0.0001
+COLLISION_FACES, COLLISION_TOLERANCE_M = 2_000, 0.0005  # every GetKinematics answer carries these
+WELD_DIGITS = 6  # vertices this close (decimals of a meter) are one
+CREASE_DEG = 40.0  # an edge that bends more than this is shaded sharp
 EXTENT_TOLERANCE_M = 0.02  # a link's visual and collision meshes must span the same box
 
 # name: (git url, commit, {ROS package name: its directory in the repo})
@@ -87,6 +91,8 @@ def _ur(kind: str, base_yaw_deg: float = 0.0) -> dict:
     }
     if base_yaw_deg:
         spec["base_yaw_deg"] = base_yaw_deg
+    if kind in ("ur3e", "ur10"):
+        spec["visual_tolerance_m"] = 0.00005
     if kind == "ur20":
         # its meshes are under Universal Robots' terms for graphical
         # documentation, which must travel with every copy of them
@@ -99,6 +105,8 @@ def _ur(kind: str, base_yaw_deg: float = 0.0) -> dict:
 # tcp_offset_m: a gripper's model is rooted this far behind its component
 # frame, which sits at the TCP. limits: joint limits (lower, upper; rad or m)
 # that replace the description's, where the simulated joint travels further.
+# visual_tolerance_m: for an asset that needs more detail than VISUAL_TOLERANCE_M
+# leaves it to pass tools/compare_kinematic_meshes.py.
 # license: a license file in the source that is copied beside the model.
 ASSETS: dict[str, dict] = {
     "lite6": {
@@ -107,7 +115,7 @@ ASSETS: dict[str, dict] = {
     },
     "uf850_g2": {
         "source": "xarm", "xacro": _XARM, "args": {"robot_type": "uf850", "dof": "6"},
-        "root": "link_base", "leaves": ["link6"],
+        "root": "link_base", "leaves": ["link6"], "visual_tolerance_m": 0.00005,
     },
     "franka": {
         "source": "franka", "xacro": "robots/fer/fer.urdf.xacro", "args": {"hand": "false"},
@@ -244,36 +252,59 @@ def _load(element: ElementTree.Element, packages: dict[str, Path]):
     return scene
 
 
-def _faces(scene) -> int:
-    return sum(len(geometry.faces) for geometry in scene.geometry.values())
-
-
-def _capped(scene, cap: int):
-    """The scene with its meshes decimated to about `cap` triangles in all."""
+def _simplified(mesh, tolerance: float):
+    """The mesh with as few triangles as keep its surface within about
+    `tolerance` meters of where it was."""
+    import meshoptimizer
     import trimesh
 
-    total = _faces(scene)
-    if total <= cap:
-        return scene
-    # Share the cap out smallest part first, so a part that is already coarse
-    # (a tube of a few dozen long triangles) keeps every face and the dense
-    # parts take the whole reduction: decimating a coarse part tears it open.
-    targets, budget = {}, cap
-    parts = sorted(scene.geometry.items(), key=lambda item: len(item[1].faces))
-    for left, (key, geometry) in zip(range(len(parts), 0, -1), parts):
-        targets[key] = min(len(geometry.faces), budget // left)
-        budget -= targets[key]
-    for key, geometry in list(scene.geometry.items()):
-        target = max(targets[key], 4)
-        if target < len(geometry.faces):
-            # A DAE splits its vertices along normal and texture seams, and
-            # decimating split vertices tears holes: weld them by position first.
-            welded = trimesh.Trimesh(geometry.vertices, geometry.faces, process=False)
-            welded.merge_vertices(merge_tex=True, merge_norm=True)
-            simplified = welded.simplify_quadric_decimation(face_count=target)
-            simplified.visual = _flat_visual(geometry)
-            scene.geometry[key] = simplified
-    return scene
+    # A DAE splits its vertices along normal and texture seams, and simplifying
+    # split vertices tears holes: weld them by position first.
+    welded = trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)
+    welded.merge_vertices(merge_tex=True, merge_norm=True, digits_vertex=WELD_DIGITS)
+    welded.update_faces(welded.nondegenerate_faces())
+    before = welded.faces.astype(np.uint32).ravel()
+    after = np.zeros_like(before)
+    count = meshoptimizer.simplify(
+        after, before, welded.vertices.astype(np.float32), target_index_count=0, target_error=tolerance,
+        options=meshoptimizer.SIMPLIFY_ERROR_ABSOLUTE,
+    )
+    simplified = trimesh.Trimesh(welded.vertices, after[:count].reshape(-1, 3), process=False)
+    simplified.remove_unreferenced_vertices()
+    simplified.visual = _flat_visual(mesh)
+    return simplified
+
+
+def _creased(mesh):
+    """The mesh with vertex normals that shade its curves smooth and its edges
+    sharp: a corner averages only the faces around it that lie within
+    CREASE_DEG of its own. (One normal per vertex smears light over an edge.)"""
+    import trimesh
+
+    welded = trimesh.Trimesh(mesh.vertices, mesh.faces, process=False)
+    welded.merge_vertices(merge_tex=True, merge_norm=True, digits_vertex=WELD_DIGITS)
+    welded.update_faces(welded.nondegenerate_faces())
+    vertex = welded.faces.ravel()
+    normal = np.repeat(welded.face_normals, 3, axis=0)
+    weighted = normal * welded.face_angles.ravel()[:, None]
+    # every pair (one, other) of corners that share a vertex
+    order = np.argsort(vertex, kind="stable")
+    _, first, uses = np.unique(vertex[order], return_index=True, return_counts=True)
+    start, use = np.repeat(first, uses), np.repeat(uses, uses)
+    one = np.repeat(np.arange(len(order)), use)
+    other = np.arange(len(one)) - np.repeat(np.cumsum(use) - use, use) + start[one]
+    one, other = order[one], order[other]
+    near = (normal[one] * normal[other]).sum(axis=1) > np.cos(np.radians(CREASE_DEG))
+    summed = np.stack([np.bincount(one[near], weighted[other[near], axis], len(vertex)) for axis in range(3)], axis=1)
+    summed /= np.linalg.norm(summed, axis=1, keepdims=True)
+    # corners that agree share a vertex again
+    _, keep, faces = np.unique(
+        np.column_stack([vertex, np.round(summed, 4)]), axis=0, return_index=True, return_inverse=True
+    )
+    return trimesh.Trimesh(
+        welded.vertices[vertex[keep]], faces.reshape(-1, 3), vertex_normals=summed[keep],
+        visual=_flat_visual(mesh), process=False,
+    )
 
 
 def _material(rgba):
@@ -289,8 +320,8 @@ def _material(rgba):
 
 
 def _flat_visual(geometry):
-    """Decimation drops a mesh's colors and texture coordinates: give the
-    result one material of the mesh's main color."""
+    """A rebuilt mesh has lost its colors and texture coordinates: give it one
+    material of the original's main color."""
     import trimesh
 
     visual = geometry.visual
@@ -320,7 +351,9 @@ def _colored(scene, visual: ElementTree.Element, materials: dict[str, list[float
     return scene
 
 
-def stage(robot: ElementTree.Element, packages: dict[str, Path], folder: Path, materials: dict) -> None:
+def stage(
+    robot: ElementTree.Element, packages: dict[str, Path], folder: Path, materials: dict, tolerance: float
+) -> None:
     """Rewrites each link to one GLB <visual> and binary STL <collision>s whose
     files are written under folder/meshes, and drops everything a kinematic
     model has no use for."""
@@ -338,8 +371,8 @@ def stage(robot: ElementTree.Element, packages: dict[str, Path], folder: Path, m
             if scene is None:
                 continue  # a primitive stays as the URDF has it
             mesh = scene.to_geometry()
-            if len(mesh.faces) > COLLISION_FACE_CAP:
-                mesh = mesh.simplify_quadric_decimation(face_count=COLLISION_FACE_CAP)
+            if len(mesh.faces) > COLLISION_FACES:
+                mesh = _simplified(mesh, COLLISION_TOLERANCE_M)
             bounds.append(mesh.bounds)
             suffix = "" if len(collisions) == 1 else f"_{number}"
             (meshes / f"{name}_collision{suffix}.stl").write_bytes(mesh.export(file_type="stl"))
@@ -352,18 +385,22 @@ def stage(robot: ElementTree.Element, packages: dict[str, Path], folder: Path, m
                     _set_origin(collision, None)  # baked into the STL
             frame = np.eye(4)
         visuals = link.findall("visual")
-        scenes = [
-            _colored(scene, visual, materials)
-            for visual in visuals
-            if (scene := _load(visual, packages)) is not None
-        ]
+        parts = []  # (mesh in the link's frame, whether its file is an STL, which has no vertex normals)
+        for visual in visuals:
+            if (scene := _load(visual, packages)) is not None:
+                stl = visual.find("geometry/mesh").get("filename").lower().endswith(".stl")  # type: ignore[union-attr]
+                parts += [(mesh, stl) for mesh in _colored(scene, visual, materials).dump()]
         for visual in visuals:
             link.remove(visual)
-        if not scenes:
+        if not parts:
             continue
-        scene = _capped(trimesh.util.concatenate(scenes) if len(scenes) > 1 else scenes[0], VISUAL_FACE_CAP)
-        if not isinstance(scene, trimesh.Scene):
-            scene = trimesh.Scene(scene)
+        dense = sum(len(mesh.faces) for mesh, _ in parts) > VISUAL_FACES
+        scene = trimesh.Scene()
+        for mesh, stl in parts:
+            if dense:
+                mesh = _simplified(mesh, tolerance)
+            if len(mesh.faces):
+                scene.add_geometry(_creased(mesh) if dense or stl else mesh)
         scene.apply_transform(np.linalg.inv(frame))
         if bounds:
             lo = np.min([b[0] for b in bounds], axis=0)
@@ -434,7 +471,7 @@ def build(name: str, cache: Path, work: Path, viam: str) -> None:
         limit.set("lower", f"{lower:.9g}")  # type: ignore[union-attr]
         limit.set("upper", f"{upper:.9g}")  # type: ignore[union-attr]
     folder = work / name
-    stage(robot, packages, folder, materials)
+    stage(robot, packages, folder, materials, spec.get("visual_tolerance_m", VISUAL_TOLERANCE_M))
     if "tcp_offset_m" in spec:
         # a gripper's component frame sits at its TCP, the hand behind it along -z
         rooted(robot, f"{name}_tcp", spec["root"], f"0 0 {-spec['tcp_offset_m']:.9g}", "0 0 0")
