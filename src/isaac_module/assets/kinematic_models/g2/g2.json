@@ -1,0 +1,377 @@
+{
+  "name": "g2",
+  "links": [
+    {
+      "id": "g2_tcp",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "g2_tcp_mount",
+      "parent": "g2_tcp",
+      "pose": {
+        "translation": {
+          "z": -172
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "xarm_gripper_base_link",
+      "parent": "g2_tcp_mount",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/xarm_gripper_base_link_collision.stl"
+          },
+          "label": "xarm_gripper_base_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/xarm_gripper_base_link.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "drive_joint_origin",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": 35,
+          "z": 59.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "joint_tcp",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "z": 172
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "left_inner_knuckle_joint_origin",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": 20,
+          "z": 74.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "right_inner_knuckle_joint_origin",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": -20,
+          "z": 74.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "right_outer_knuckle_joint_origin",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": -35,
+          "z": 59.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "link_tcp",
+      "parent": "joint_tcp",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "left_outer_knuckle",
+      "parent": "drive_joint",
+      "pose": {
+        "translation": {
+          "y": 35.465,
+          "z": 42.039
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/left_outer_knuckle_collision.stl"
+          },
+          "label": "left_outer_knuckle"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/left_outer_knuckle.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "left_inner_knuckle",
+      "parent": "left_inner_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/left_inner_knuckle_collision.stl"
+          },
+          "label": "left_inner_knuckle"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/left_inner_knuckle.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "right_inner_knuckle",
+      "parent": "right_inner_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/right_inner_knuckle_collision.stl"
+          },
+          "label": "right_inner_knuckle"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/right_inner_knuckle.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "right_outer_knuckle",
+      "parent": "right_outer_knuckle_joint",
+      "pose": {
+        "translation": {
+          "y": -35.465,
+          "z": 42.039
+        },
+        "euler_angles": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/right_outer_knuckle_collision.stl"
+          },
+          "label": "right_outer_knuckle"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/right_outer_knuckle.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "left_finger",
+      "parent": "left_finger_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/left_finger_collision.stl"
+          },
+          "label": "left_finger"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/left_finger.glb"
+          }
+        }
+      ]
+    },
+    {
+      "id": "right_finger",
+      "parent": "right_finger_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "meshes/g2/collision/right_finger_collision.stl"
+          },
+          "label": "right_finger"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "meshes/g2/visual/right_finger.glb"
+          }
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "drive_joint",
+      "parent": "drive_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "x": 1
+      },
+      "limits": {
+        "min": -4.275296475707177,
+        "max": 49.56973012464074
+      }
+    },
+    {
+      "id": "left_inner_knuckle_joint",
+      "parent": "left_inner_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "x": 1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1
+      }
+    },
+    {
+      "id": "right_inner_knuckle_joint",
+      "parent": "right_inner_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "x": -1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1
+      }
+    },
+    {
+      "id": "right_outer_knuckle_joint",
+      "parent": "right_outer_knuckle_joint_origin",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "x": -1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1
+      }
+    },
+    {
+      "id": "left_finger_joint",
+      "parent": "left_outer_knuckle",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "x": -1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1
+      }
+    },
+    {
+      "id": "right_finger_joint",
+      "parent": "right_outer_knuckle",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "x": 1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1
+      }
+    }
+  ],
+  "output_frames": [
+    "g2_tcp"
+  ]
+}
