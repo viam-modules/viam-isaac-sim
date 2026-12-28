@@ -720,8 +720,13 @@ limits, a collision mesh for each link, and each link's 3D model, which
 `Get3DModels` serves as GLB so Viam's 3D scene draws the arm as its real shape.
 The model's base is the asset's root link (for `ur5e` and `ur20`, turned half a
 turn to the controller's base frame, as those assets are spawned) and its end is
-the asset's end effector link. `franka` serves its model once `joint_names`
-limits the arm to its seven joints. To serve other kinematics, such as the file
+the asset's default end effector link. For `lite6` that end is turned half a turn
+about z, to the end frame Viam's driver for the real arm serves; `GetEndPosition`
+still reports the USD link's own orientation. `franka` serves its model, which
+ends at `panda_hand`, once `joint_names` limits the arm to its seven joints. An
+arm whose `end_effector_prim` is another link derives its kinematics from the
+stage where it can (see below), so that they end there too; otherwise it serves
+its asset's model and logs a warning. To serve other kinematics, such as the file
 a real arm's module serves, set `kinematics_url` to an SVA `.json` or `.urdf`
 (http(s):// or file://); `Get3DModels` then serves nothing, since the 3D
 models belong to the shipped model's links. For any other robot set
@@ -845,14 +850,16 @@ collision mesh for each link, and each link's 3D model through `Get3DModels`,
 so Viam's 3D scene draws the hand and its fingers move with the jaw. The
 model's root is the gripper's frame, which sits at the tool center point; the
 hand hangs behind it along -z by the asset's TCP offset (134 mm, 83.6 mm and
-172 mm). `GetGeometries` is left to `viam-server`, which poses the model's
+172 mm), and its jaws open along y. `GetGeometries` is left to `viam-server`, which poses the model's
 collision meshes at the current inputs.
 
 `GetCurrentInputs` and `GoToInputs` speak the model's drive joint, not a
 0-to-1 closure as they did before these models: radians for the 2F-85
 (`robotiq_85_left_knuckle_joint`, 0 open) and the G2 (`drive_joint`), and mm of
 finger travel for the Lite6 gripper (`finger_joint1`, 8.9 open to 0 closed). A
-value outside the joint's limits is rejected. `SetPercentOpen`, `GetPercentOpen`
+value outside the joint's limits is rejected. A motion plan that moves the arm
+sends the gripper its own reading back; a 2F-85 or G2 that is holding a part
+keeps its grip when it gets one (an input within 2% of its travel). `SetPercentOpen`, `GetPercentOpen`
 and the `set_input` DoCommand are unchanged. A `suction` cup and a `joint_names`
 gripper have no model and keep the 0-to-1 input.
 
@@ -968,11 +975,13 @@ false until reads succeed again. Set `sensorless: true` for the Lite6
 to match the production gripper. The module logs a warning when a
 `lite6_gripper` is configured without it.
 
-Lite6 policy controls are binary. `Open`, `Grab`, `GoToInputs` (which takes
-only the jaw's open or closed position, 8.9 or 0 mm), and binary `set_input`
-latch an open/closed target and return immediately, matching the production
-driver's command timing. `GetCurrentInputs` reports the measured finger
-position in mm, which is what poses the fingers in a 3D scene. Position-capable
+Lite6 policy controls are binary. `Open`, `Grab`, `GoToInputs` (exactly the
+jaw's open or closed position, 8.9 or 0 mm; anything between keeps the last
+command), and binary `set_input` latch an open/closed target and return
+immediately, matching the production driver's command timing. `GetCurrentInputs`
+reports the measured finger position in mm, which is what poses the fingers in a
+3D scene. A jaw that is commanded to leave an end is never reported exactly at
+it, so a motion plan that sends the reading back does not undo the command. Position-capable
 grippers accept any position in their drive joint's range, and any value in
 `[0,1]` for `set_input`.
 

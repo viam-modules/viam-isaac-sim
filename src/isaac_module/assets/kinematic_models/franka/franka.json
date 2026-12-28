@@ -286,6 +286,23 @@
       "pose": {
         "translation": {}
       }
+    },
+    {
+      "id": "franka_end_mount",
+      "parent": "fer_link8",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "yaw": -44.999999999974314
+        }
+      }
+    },
+    {
+      "id": "franka_end",
+      "parent": "franka_end_mount",
+      "pose": {
+        "translation": {}
+      }
     }
   ],
   "joints": [

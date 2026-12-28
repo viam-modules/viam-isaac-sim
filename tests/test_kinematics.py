@@ -101,6 +101,55 @@ def test_turned_ur_models_start_at_the_controller_base(sim, asset):
     assert abs(mount.pose.euler_angles.yaw) == pytest.approx(180.0)
 
 
+def test_lite6_model_ends_in_the_real_arms_end_frame():
+    from isaac_module.kinematic_models import bundled
+
+    links = {link.id: link for link in bundled(KNOWN_ASSETS["lite6"]["kinematic_model"]).links}
+    assert links["lite6_end_mount"].parent == "link6"
+    assert abs(links["lite6_end_mount"].pose.euler_angles.yaw) == pytest.approx(180.0)
+    # the hand is fixed to link6, so its model is turned back
+    hand = {link.id: link for link in bundled(KNOWN_ASSETS["lite6_gripper"]["kinematic_model"]).links}
+    assert abs(hand["lite6_gripper_tcp_mount"].pose.euler_angles.yaw) == pytest.approx(180.0)
+
+
+def test_another_end_effector_prim_is_derived_where_the_stage_can(sim, monkeypatch):
+    tool = {"world": "sim-world", "asset": "ur5e", "end_effector_prim": "/World/arm/tool"}
+    arm = _arm("end-tool-arm", tool)
+    # nothing to derive from: the model still serves, with one warning
+    warnings = []
+    monkeypatch.setattr(arm.logger, "warning", lambda message, *args: warnings.append(message % args))
+    asyncio.run(arm.get_kinematic_model())
+    asyncio.run(arm.get_kinematic_model())
+    assert len(warnings) == 1 and "tool" in warnings[0] and "wrist_3_link" in warnings[0]
+    monkeypatch.setattr(arm._h(), "base_is_link", lambda: True)
+    with pytest.raises(MethodNotImplementedError):
+        asyncio.run(arm.get_kinematic_model())
+    default = _arm("end-default-arm", tool | {"end_effector_prim": "/World/arm/wrist_3_link"})
+    monkeypatch.setattr(default._h(), "base_is_link", lambda: True)
+    assert asyncio.run(default.get_kinematic_model()).name == "ur5e"
+
+
+def test_franka_model_ends_at_the_assets_hand(sim):
+    franka = {"world": "sim-world", "asset": "franka", "mock_dof": 7}
+    assert KNOWN_ASSETS["franka"]["end_effector_link"] == "panda_hand"
+    hand = _arm("franka-hand-arm", franka | {"end_effector_prim": "/World/arm/panda_hand"})
+    links = {link.id: link for link in asyncio.run(hand.get_kinematic_model()).links}
+    # measured in Isaac Sim 5.0: the hand is turned -45 degrees from link8
+    assert links["franka_end_mount"].parent == "fer_link8"
+    assert links["franka_end_mount"].pose.euler_angles.yaw == pytest.approx(-45.0)
+    assert len(asyncio.run(hand.get_3d_models())) == 8
+
+
+def test_every_shipped_model_carries_its_license():
+    from isaac_module.kinematic_models import MODELS_DIR
+
+    folders = [path for path in MODELS_DIR.iterdir() if path.is_dir()]
+    assert len(folders) == sum("kinematic_model" in asset for asset in KNOWN_ASSETS.values())
+    for folder in folders:
+        assert "Redistribution" in (text := (folder / "LICENSE").read_text()) or "Apache License" in text, folder.name
+    assert "GRAPHICAL DOCUMENTATION" in (MODELS_DIR / "ur20" / "LICENSE-meshes.txt").read_text()
+
+
 def test_kinematics_url_replaces_a_known_assets_model_and_link_models(sim, tmp_path):
     path = tmp_path / "other.json"
     path.write_text(json.dumps({"name": "other", "kinematic_param_type": "SVA", "links": [], "joints": []}))

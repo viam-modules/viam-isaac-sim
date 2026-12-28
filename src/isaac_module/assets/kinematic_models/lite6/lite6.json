@@ -237,6 +237,23 @@
           }
         }
       ]
+    },
+    {
+      "id": "lite6_end_mount",
+      "parent": "link6",
+      "pose": {
+        "translation": {},
+        "euler_angles": {
+          "yaw": 180.00000000001188
+        }
+      }
+    },
+    {
+      "id": "lite6_end",
+      "parent": "lite6_end_mount",
+      "pose": {
+        "translation": {}
+      }
     }
   ],
   "joints": [

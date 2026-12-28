@@ -533,6 +533,67 @@ def test_lite6_gripper_keeps_closing_when_sent_a_reading_taken_mid_close(manager
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("command", ("grab", "open"))
+def test_lite6_gripper_keeps_its_command_when_sent_a_reading_taken_before_the_jaw_moved(manager, monkeypatch, command):
+    _arm("lite6")
+    gripper = _gripper({"asset": "lite6_gripper"})
+
+    async def scenario():
+        await (gripper.open() if command == "grab" else gripper.grab())
+        await gripper._wait_stopped()
+        handle = gripper._h()
+        still = handle.get_jaw()
+        await getattr(gripper, command)()
+        with monkeypatch.context() as patch:
+            patch.setattr(handle, "get_jaw", lambda: still)  # not a step has run since the command
+            reading = await gripper.get_current_inputs()
+        assert reading == pytest.approx([still * 1000], abs=0.02)
+
+        await gripper.go_to_inputs(reading)
+
+        await gripper._wait_stopped()
+        (end_mm,) = await gripper.get_current_inputs()
+        assert end_mm == pytest.approx(0.0 if command == "grab" else 8.9)
+
+    asyncio.run(scenario())
+
+
+def test_lite6_gripper_still_opens_on_the_open_input_while_holding(manager):
+    _arm("lite6")
+    gripper = _gripper({"asset": "lite6_gripper", "mock_object_width_m": 0.01})
+
+    async def scenario():
+        await gripper.grab()
+        await gripper._wait_stopped()
+        await gripper.go_to_inputs([8.9])
+        await gripper._wait_stopped()
+        assert await gripper.get_current_inputs() == pytest.approx([8.9])
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("asset", "arm"), [("robotiq_2f_85", "ur5e"), ("g2", "uf850_g2")])
+def test_holding_hand_keeps_its_grip_when_sent_its_own_reading(manager, asset, arm):
+    _arm(arm)
+    attrs = {"world": "sim-world", "arm": "pick-arm", "asset": asset, "mock_object_width_m": 0.04}
+    gripper = IsaacGripper.new(_config("pick-gripper", attrs), {})
+
+    async def scenario():
+        assert await gripper.grab() is True
+        reading = await gripper.get_current_inputs()
+
+        await gripper.go_to_inputs(reading)
+
+        assert (await gripper.is_holding_something()).is_holding_something is True
+        assert gripper._active_grip is True
+        # a real move still lets go
+        open_rad, _closed_rad = gripper._h().jaw_limits()
+        await gripper.go_to_inputs([(reading[0] + open_rad) / 2])
+        assert (await gripper.is_holding_something()).is_holding_something is False
+
+    asyncio.run(scenario())
+
+
 def test_lite6_gripper_holding_a_block_accepts_its_own_position(manager):
     _arm("lite6")
     gripper = _gripper({"asset": "lite6_gripper", "mock_object_width_m": 0.01})
@@ -1103,6 +1164,17 @@ def test_known_hand_serves_its_kinematic_model_and_link_models(manager, asset, a
                 await served_by_the_model()
 
     asyncio.run(scenario())
+
+
+def test_robotiq_model_opens_along_y_as_the_simulated_hand_does():
+    from isaac_module.kinematic_models import bundled
+
+    model = bundled(sim_manager.KNOWN_ASSETS["robotiq_2f_85"]["kinematic_model"])
+    # the description's knuckles sit at x = +/-30.6 mm of a hand turned a quarter turn at its mount
+    for side in ("left", "right"):
+        origin = _link(model, f"robotiq_85_{side}_knuckle_joint_origin").pose.translation
+        assert abs(origin.x) == pytest.approx(30.6, abs=0.1) and origin.y == pytest.approx(0.0)
+    assert abs(_link(model, "robotiq_2f_85_tcp_mount").pose.euler_angles.yaw) == pytest.approx(90.0)
 
 
 def test_known_hand_inputs_stay_within_its_drive_joint_limits(manager):

@@ -96,22 +96,27 @@ def _ur(kind: str, base_yaw_deg: float = 0.0) -> dict:
     if kind == "ur20":
         # its meshes are under Universal Robots' terms for graphical
         # documentation, which must travel with every copy of them
-        spec["license"] = "meshes/ur20/LICENSE.txt"
+        spec["mesh_license"] = "meshes/ur20/LICENSE.txt"
     return spec
 
 
 # root: the link the model starts at. leaves: the links it is cut off below
 # (their children are dropped); an arm keeps only the links on the way to them.
 # tcp_offset_m: a gripper's model is rooted this far behind its component
-# frame, which sits at the TCP. limits: joint limits (lower, upper; rad or m)
+# frame, which sits at the TCP, and turned tcp_yaw_deg about z from it, as the
+# simulated hand is. end_yaw_deg: an arm's model ends in a frame turned this far
+# about z from its last link. limits: joint limits (lower, upper; rad or m)
 # that replace the description's, where the simulated joint travels further.
 # visual_tolerance_m: for an asset that needs more detail than VISUAL_TOLERANCE_M
 # leaves it to pass tools/compare_kinematic_meshes.py.
-# license: a license file in the source that is copied beside the model.
+# mesh_license: the terms of the asset's meshes, where the source's own LICENSE
+# (copied beside every model) does not cover them.
 ASSETS: dict[str, dict] = {
     "lite6": {
         "source": "xarm", "xacro": _XARM, "args": {"robot_type": "lite", "dof": "6"},
         "root": "link_base", "leaves": ["link6"],
+        # the end frame of Viam's driver for the real arm (viam-ufactory-xarm)
+        "end_yaw_deg": 180.0,
     },
     "uf850_g2": {
         "source": "xarm", "xacro": _XARM, "args": {"robot_type": "uf850", "dof": "6"},
@@ -120,6 +125,7 @@ ASSETS: dict[str, dict] = {
     "franka": {
         "source": "franka", "xacro": "robots/fer/fer.urdf.xacro", "args": {"hand": "false"},
         "root": "fer_link0", "leaves": ["fer_link8"],
+        "end_yaw_deg": -45.0,  # panda_hand, as the hand is mounted on link8 (the USD has no link8)
     },
     **{kind: _ur(kind) for kind in ("ur3e", "ur10", "ur10e", "ur16e")},
     **{kind: _ur(kind, 180.0) for kind in ("ur5e", "ur20")},
@@ -127,6 +133,7 @@ ASSETS: dict[str, dict] = {
         "source": "xarm", "xacro": _XARM,
         "args": {"robot_type": "lite", "dof": "6", "add_gripper": "true"},
         "root": "uflite_gripper_link", "leaves": ["link_tcp"], "tcp_offset_m": 0.0836,
+        "tcp_yaw_deg": 180.0,  # undoes the lite6's end_yaw_deg: the hand is fixed to link6
     },
     "g2": {
         "source": "xarm", "xacro": _XARM,
@@ -138,6 +145,7 @@ ASSETS: dict[str, dict] = {
     "robotiq_2f_85": {
         "source": "robotiq", "xacro": "robotiq_description/urdf/robotiq_2f_85_gripper.urdf.xacro",
         "args": {}, "root": "robotiq_85_base_link", "leaves": [], "tcp_offset_m": 0.134,
+        "tcp_yaw_deg": 90.0,  # the simulated hand's jaws open along y, the description's along x
     },
 }
 
@@ -454,6 +462,16 @@ def rooted(robot: ElementTree.Element, name: str, child: str, xyz: str, rpy: str
     robot.insert(1, joint)
 
 
+def ended(robot: ElementTree.Element, name: str, parent: str, yaw_deg: float) -> None:
+    """Gives the robot a new last link `name`, fixed to `parent` (its old last
+    link) and turned about z from it."""
+    joint = ElementTree.SubElement(robot, "joint", name=f"{name}_mount", type="fixed")
+    ElementTree.SubElement(joint, "origin", xyz="0 0 0", rpy=f"0 0 {np.radians(yaw_deg):.12g}")
+    ElementTree.SubElement(joint, "parent", link=parent)
+    ElementTree.SubElement(joint, "child", link=name)
+    ElementTree.SubElement(robot, "link", name=name)
+
+
 def build(name: str, cache: Path, work: Path, viam: str) -> None:
     spec = ASSETS[name]
     repo = fetch(spec["source"], cache)
@@ -474,9 +492,12 @@ def build(name: str, cache: Path, work: Path, viam: str) -> None:
     stage(robot, packages, folder, materials, spec.get("visual_tolerance_m", VISUAL_TOLERANCE_M))
     if "tcp_offset_m" in spec:
         # a gripper's component frame sits at its TCP, the hand behind it along -z
-        rooted(robot, f"{name}_tcp", spec["root"], f"0 0 {-spec['tcp_offset_m']:.9g}", "0 0 0")
+        yaw = np.radians(spec.get("tcp_yaw_deg", 0.0))
+        rooted(robot, f"{name}_tcp", spec["root"], f"0 0 {-spec['tcp_offset_m']:.9g}", f"0 0 {yaw:.12g}")
     if "base_yaw_deg" in spec:
         rooted(robot, f"{name}_base", spec["root"], "0 0 0", f"0 0 {np.radians(spec['base_yaw_deg']):.12g}")
+    if "end_yaw_deg" in spec:
+        ended(robot, f"{name}_end", spec["leaves"][0], spec["end_yaw_deg"])
     ElementTree.indent(robot)
     (folder / f"{name}.urdf").write_bytes(ElementTree.tostring(robot))
 
@@ -489,8 +510,11 @@ def build(name: str, cache: Path, work: Path, viam: str) -> None:
         # a hand branches into fingers: its pose is its component frame's, the TCP
         command += ["--output-frame", f"{name}_tcp"]
     subprocess.run(command, check=True)
-    if "license" in spec:
-        shutil.copy(repo / spec["license"], output / "LICENSE.txt")
+    for terms in ("LICENSE", "NOTICE"):  # they must travel with every copy
+        if (repo / terms).exists():
+            shutil.copy(repo / terms, output / terms)
+    if "mesh_license" in spec:
+        shutil.copy(repo / spec["mesh_license"], output / "LICENSE-meshes.txt")
     size = sum(path.stat().st_size for path in output.rglob("*") if path.is_file())
     print(f"  {output.relative_to(OUTPUT.parents[3])}: {size / 1e6:.1f} MB")
 

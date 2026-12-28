@@ -44,6 +44,10 @@ DEFAULT_ASSET = "robotiq_2f_85"
 DEFAULT_TCP_OFFSET_M = 0.134
 DEFAULT_TIMEOUT_S = 5.0
 POLL_INTERVAL_S = 1.0 / 120.0
+# A held part's reading, sent back by a motion plan, is within this closure of the jaw.
+HELD_CLOSURE_TOLERANCE = 0.02
+# How far off its end a Lite6 jaw is reported while it is commanded to the other one.
+LEAVING_END_MM = 0.01
 JAW_BOX_MM = (36.0, 146.0, 153.0)
 JAW_BOX_CENTER_Z_MM = JAW_BOX_MM[2] / 2.0 - DEFAULT_TCP_OFFSET_M * 1000.0
 
@@ -384,7 +388,16 @@ class IsaacGripper(Gripper, EasyResource):
             return [await self._closure()]
         (drive,) = driven_joints(self._model)
         lower, upper = input_limits(drive)
-        position = await asyncio.to_thread(self._h().get_jaw) * self._input_scale
+        handle = self._h()
+        closing = self._asset == "lite6_gripper" and (await asyncio.to_thread(handle.capture_state))[1] == 1.0
+        position = await asyncio.to_thread(handle.get_jaw) * self._input_scale
+        if self._asset == "lite6_gripper":
+            # Grab and Open return before the jaw moves. A plan sends this reading back through GoToInputs, where
+            # exactly an end is a command: never report the end the jaw is commanded to leave.
+            if closing:
+                upper -= LEAVING_END_MM
+            else:
+                lower += LEAVING_END_MM
         return [min(max(position, lower), upper)]
 
     async def go_to_inputs(self, values: list[float], **kwargs) -> None:
@@ -411,6 +424,14 @@ class IsaacGripper(Gripper, EasyResource):
         closure = min(max((value - open_position * self._input_scale) / span, 0.0), 1.0)
         if abs(closure - round(closure)) < 1e-6:
             closure = float(round(closure))  # an end, whatever the rounding
+        if (
+            self._asset != "lite6_gripper"
+            and await asyncio.to_thread(self._h().is_holding)
+            and abs(closure - await self._closure()) <= HELD_CLOSURE_TOLERANCE
+        ):
+            # A plan that moves the arm sends back the jaw's own reading. As a new target it would end the squeeze
+            # and drop the part, so keep the command that holds it.
+            return
         await self._go_to_closure(closure)
 
     def _percent_open_supported(self) -> bool:

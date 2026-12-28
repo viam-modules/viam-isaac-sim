@@ -214,6 +214,7 @@ KNOWN_ASSETS: dict[str, dict[str, Any]] = {
         ],
         # the seven arm joints only: served once joint_names leaves the hand out
         "kinematic_model": "franka/franka.json",
+        "end_effector_link": "panda_hand",
     },
     "robotiq_2f_85": {
         "kind": "gripper",
@@ -7483,6 +7484,10 @@ class ArmHandle:
     def capture_state(self):
         """Return positions, velocities, target, and EE pose on the sim thread."""
         raise NotImplementedError
+
+    def base_is_link(self) -> bool:
+        """Whether the arm's base is a link on the stage, so that stage_chain can read its chain."""
+        return self._base_prim is not None
 
     def stage_chain(self, name: str, visual: bool) -> dict[str, Any]:
         """The arm's chain read from the stage, for stage_geometry.build_urdf."""

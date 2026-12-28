@@ -12,11 +12,14 @@ commit given, expands its xacro, and converts it with `viam kinematics convert`.
 
 ## Sources
 
+Each folder holds its source's own `LICENSE` (and `NOTICE`, where it has one),
+which must accompany every copy.
+
 | Assets | Source | Commit | License |
 | --- | --- | --- | --- |
 | `lite6`, `uf850_g2`, `lite6_gripper`, `g2` | [xArm-Developer/xarm_ros2](https://github.com/xArm-Developer/xarm_ros2) `xarm_description` | `34f6b76` | BSD-3-Clause, Copyright (c) 2018, UFACTORY Inc. |
 | `ur3e`, `ur5e`, `ur10`, `ur10e`, `ur16e` | [UniversalRobots/Universal_Robots_ROS2_Description](https://github.com/UniversalRobots/Universal_Robots_ROS2_Description) | `d2d53bb` | BSD-3-Clause, Universal Robots A/S |
-| `ur20` | the same repository | `d2d53bb` | description BSD-3-Clause; the meshes are Universal Robots "Graphical Documentation" under the terms in [`ur20/LICENSE.txt`](ur20/LICENSE.txt), which must accompany every copy of them |
+| `ur20` | the same repository | `d2d53bb` | description BSD-3-Clause; the meshes are Universal Robots "Graphical Documentation" under the terms in [`ur20/LICENSE-meshes.txt`](ur20/LICENSE-meshes.txt), which must accompany every copy of them |
 | `franka` | [frankaemika/franka_description](https://github.com/frankaemika/franka_description) (`fer`) | `7aeeddc` | Apache-2.0, Copyright 2023 Franka Robotics GmbH |
 | `robotiq_2f_85` | [PickNikRobotics/ros2_robotiq_gripper](https://github.com/PickNikRobotics/ros2_robotiq_gripper) `robotiq_description` | `5cede13` | BSD-3-Clause, Copyright (c) 2022, PickNik Robotics |
 
@@ -40,7 +43,13 @@ commit given, expands its xacro, and converts it with `viam kinematics convert`.
   spawned turned (`base_yaw_offset_deg`).
 - A gripper has a root link at its tool center point, the hand fixed behind it
   along -z by the asset's `tcp_offset_m`, because a gripper component's frame
-  sits at its TCP.
+  sits at its TCP. The `robotiq_2f_85` hand is turned 90 degrees about z there, so
+  that its jaws open along y as the simulated hand's do.
+- `lite6` ends in a frame turned half a turn about z from `link6`, the end frame of
+  Viam's driver for the real arm. The `lite6_gripper` hand is turned back by as
+  much, since it is fixed to `link6`.
+- `franka` ends in a frame turned -45 degrees about z from `fer_link8`: `panda_hand`
+  of the simulated arm.
 - A continuous joint (the `ur3e` wrist) is a revolute joint limited to one turn
   each way, because viam-server cannot serve a frame system with an unbounded
   joint.

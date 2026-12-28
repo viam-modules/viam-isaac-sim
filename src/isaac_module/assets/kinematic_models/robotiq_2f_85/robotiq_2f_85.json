@@ -14,7 +14,9 @@
         "translation": {
           "z": -134
         },
-        "euler_angles": {}
+        "euler_angles": {
+          "yaw": 89.99999999971946
+        }
       }
     },
     {

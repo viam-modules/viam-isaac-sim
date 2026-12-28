@@ -465,6 +465,7 @@ class IsaacArm(Arm, EasyResource):
         if initial_joint_positions_deg is not None:
             attrs["initial_joint_positions_deg"] = initial_joint_positions_deg
         self._kinematics, self._chain, self._models = None, None, None
+        self._warned_end = False
         self._generation += 1
         self._handle = SimManager.get().create_arm(self.name, attrs)
         # only once the sim took the save, so a rejected one leaves the step alone
@@ -709,14 +710,28 @@ class IsaacArm(Arm, EasyResource):
 
     def _bundled_model(self) -> Optional[KinematicModel]:
         """The kinematic model shipped for this arm's asset; None when a
-        kinematics_url replaces it, or when the arm's joints aren't the
-        model's (a franka driving its hand's fingers too)."""
-        path = KNOWN_ASSETS.get(str(self._attrs.get("asset", "")), {}).get("kinematic_model")
+        kinematics_url replaces it, when the arm's joints aren't the model's
+        (a franka driving its hand's fingers too), or when the arm reports
+        another link's pose than the model's end and can do better."""
+        meta = KNOWN_ASSETS.get(str(self._attrs.get("asset", "")), {})
+        path = meta.get("kinematic_model")
         if not path or self._kinematics_url():
             return None
         model = bundled(path)
         if len(driven_joints(model)) != len(self._h().joint_names()):
             return None
+        end = str(self._attrs.get("end_effector_prim") or "").rstrip("/").rsplit("/", 1)[-1]
+        ends_at = str(meta["end_effector_link"]).rsplit("/", 1)[-1]
+        if end and end != ends_at:
+            if self._h().base_is_link():
+                return None  # derived from the stage, the kinematics end at end_effector_prim
+            if not self._warned_end:
+                self._warned_end = True
+                self.logger.warning(
+                    "%s: GetEndPosition reports end_effector_prim %s, but the kinematics served end at %s; set "
+                    "kinematics_url to a file that ends at %s for plans to agree with it",
+                    self.name, end, ends_at, end,
+                )
         return model
 
     def _derive_kinematics(self) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:

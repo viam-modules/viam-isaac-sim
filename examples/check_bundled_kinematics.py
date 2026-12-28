@@ -17,6 +17,9 @@ the USD's. A constant offset at every configuration means the base or end
 frame differs (an asset's base_yaw_offset_deg or end_effector_link in
 KNOWN_ASSETS); an offset that changes with the joints means the joints do.
 
+A lite6's model ends half a turn about z from its USD link on purpose (the real
+arm's end frame): check it with --end-yaw-deg 180.
+
 Set VIAM_API_KEY and VIAM_API_KEY_ID for a cloud machine. The arm moves.
 """
 
@@ -58,6 +61,11 @@ def _difference(a: Pose, b: Pose) -> tuple[float, float]:
     return distance, math.degrees(2 * math.acos(min(1.0, w)))
 
 
+def _turned(pose: Pose, yaw_deg: float) -> Pose:
+    """The pose turned about its own z axis."""
+    return Pose(x=pose.x, y=pose.y, z=pose.z, o_x=pose.o_x, o_y=pose.o_y, o_z=pose.o_z, theta=pose.theta + yaw_deg)
+
+
 async def run(args: argparse.Namespace) -> dict:
     api_key, api_key_id = os.environ.get("VIAM_API_KEY"), os.environ.get("VIAM_API_KEY_ID")
     options = (
@@ -73,7 +81,8 @@ async def run(args: argparse.Namespace) -> dict:
             for offsets in OFFSETS_DEG:
                 joints = [value + offset for value, offset in zip(start, offsets)]
                 await arm.move_to_joint_positions(JointPositions(values=joints))
-                stage = await arm.get_end_position()
+                await asyncio.sleep(args.settle_s)
+                stage = _turned(await arm.get_end_position(), args.end_yaw_deg)
                 model = (
                     await machine.transform_pose(
                         PoseInFrame(reference_frame=args.arm, pose=Pose(o_z=1)),
@@ -100,6 +109,8 @@ def main() -> None:
     parser.add_argument("address", help="the machine's address, e.g. localhost:8080")
     parser.add_argument("--arm", required=True, help="the arm component's name")
     parser.add_argument("--secure", action="store_true", help="dial with TLS when no API key is set")
+    parser.add_argument("--end-yaw-deg", type=float, default=0.0, help="the model's end frame about z from the USD's")
+    parser.add_argument("--settle-s", type=float, default=1.0, help="wait after each move, for the joints to stop")
     parser.add_argument("--tolerance-mm", type=float, default=2.0)
     parser.add_argument("--tolerance-deg", type=float, default=0.5)
     result = asyncio.run(run(parser.parse_args()))
