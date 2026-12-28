@@ -22,6 +22,11 @@ import numpy as np
 
 MESH_EXTENSIONS = (".stl", ".obj", ".ply")
 DEFAULT_MAX_TRIANGLES = 5000
+# a triangle mesh has no thickness: PhysX only sees a body that arrives within
+# this distance (plus the body's own offset) of the surface in one step
+DEFAULT_MESH_CONTACT_OFFSET_M = 0.02
+MIN_MESH_CONTACT_OFFSET_M = 0.001
+MAX_MESH_CONTACT_OFFSET_M = 0.1
 MIN_MAX_TRIANGLES = 4
 # the PLY (about 30 bytes a triangle) is re-sent to viam-server on every config round
 MAX_MAX_TRIANGLES = 50_000
@@ -109,6 +114,20 @@ def check_max_triangles(name: str, value: Any) -> int:
             f"{MIN_MAX_TRIANGLES} to {MAX_MAX_TRIANGLES}"
         )
     return int(value)
+
+
+def check_contact_offset(name: str, value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not MIN_MESH_CONTACT_OFFSET_M <= value <= MAX_MESH_CONTACT_OFFSET_M
+    ):
+        raise ValueError(
+            f"{name}: contact_offset_m must be a number from "
+            f"{MIN_MESH_CONTACT_OFFSET_M:g} to {MAX_MESH_CONTACT_OFFSET_M:g} (meters)"
+        )
+    return float(value)
 
 
 # ---------------------------------------------------------------- loaders

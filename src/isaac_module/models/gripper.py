@@ -362,11 +362,10 @@ class IsaacGripper(Gripper, EasyResource):
             )
         handle = self._h()
         if self._asset == "lite6_gripper":
+            # The hand only opens or closes. A motion plan that moves the arm sends back a reading of the jaw, often
+            # taken mid-close, so a closure between the ends keeps the jaw on its current command.
             if value not in (0.0, 1.0):
-                raise ViamGRPCError(
-                    f"gripper {self.name}: Lite6 {what} must be binary, got {value}",
-                    Status.INVALID_ARGUMENT,
-                )
+                return
             await asyncio.to_thread(handle.open if value == 0.0 else handle.close)
             self._active_grip = value == 1.0
             return

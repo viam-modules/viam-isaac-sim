@@ -506,10 +506,46 @@ def test_lite6_gripper_uses_nonblocking_binary_commands(manager):
         assert status.meta["open_m"] > status.meta["closed_m"]
         (held_mm,) = await gripper.get_current_inputs()
         assert 0.0 < held_mm < 8.9
-        for not_an_end in (4.0, 9.5):
-            with pytest.raises(Exception) as error:
-                await gripper.go_to_inputs([not_an_end])
-            assert error.value.grpc_code == Status.INVALID_ARGUMENT
+        with pytest.raises(Exception) as error:
+            await gripper.go_to_inputs([9.5])
+        assert error.value.grpc_code == Status.INVALID_ARGUMENT
+
+    asyncio.run(scenario())
+
+
+def test_lite6_gripper_keeps_closing_when_sent_a_reading_taken_mid_close(manager):
+    _arm("lite6")
+    gripper = _gripper({"asset": "lite6_gripper", "mock_object_width_m": 0.01})
+
+    async def scenario():
+        await gripper.open()
+        await gripper._wait_stopped()
+        await gripper.grab()
+        (mid_close_mm,) = await gripper.get_current_inputs()
+
+        await gripper.go_to_inputs([mid_close_mm])
+
+        await gripper._wait_stopped()
+        (held_mm,) = await gripper.get_current_inputs()
+        assert held_mm < mid_close_mm, "the jaw reopened to the stale reading"
+        assert (await gripper.is_holding_something()).is_holding_something is True
+
+    asyncio.run(scenario())
+
+
+def test_lite6_gripper_holding_a_block_accepts_its_own_position(manager):
+    _arm("lite6")
+    gripper = _gripper({"asset": "lite6_gripper", "mock_object_width_m": 0.01})
+
+    async def scenario():
+        await gripper.grab()
+        await gripper._wait_stopped()
+        (held_mm,) = await gripper.get_current_inputs()
+
+        await gripper.go_to_inputs([held_mm])
+
+        assert await gripper.get_current_inputs() == pytest.approx([held_mm])
+        assert (await gripper.is_holding_something()).is_holding_something is True
 
     asyncio.run(scenario())
 

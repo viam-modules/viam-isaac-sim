@@ -222,7 +222,11 @@ python examples/bench_sweep.py <machine-address> runs/perf/my-run
 
 `examples/batch_picks.py --perf` adds the same whole-run block to a scripted-pick batch.
 
-Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back.
+Editing `props` live needs no restart: a successful save resets the world (everything returns to its spawn pose), and a failed save that had already spawned or removed a prop also resets it after rolling back. A `null` prop key means the key is absent (its default), for every key, including the keys inside the `buoyancy` and `collider` blocks (`"water_level_m": null` is the same as leaving it out; a block with only null keys still floats). A null inside a list, such as `[null, 0, 0]`, is not a key and is refused. Settings a spawn would refuse (an unknown `type`, a `usd` prop without `usd_path`, a `usd_path` that is not a non-empty string or does not exist, a non-numeric `size`, `scale`, `color` or friction on a cube prop, a `size` that is zero, NaN or infinite, a `scale` that is not one or three finite positive numbers, a `color` that is not one or three numbers, a negative or NaN friction, a bad `ccd`) are refused before anything is spawned or removed, so such a save makes `sim-world` report the error without spawning, removing or resetting any prop, however often viam-server retries it. Every `sim-world` reconfigure, a successful props save as well as a refused one, makes viam-server rebuild its dependents: obstacles are removed and re-added, so a prop resting on or falling onto an obstacle at that moment can fall through and is not put back. Send `reset` after a props save (and after you correct a refused one). A one-number `scale` or `color` is used for all three axes or channels. A prop whose spawn fails for a reason that cannot be seen in advance (for example `mass` on a `usd` whose root is not a rigid body) still rolls back and resets, as above. Mock mode applies the same checks to the settings (an unknown `type` or a `usd` prop without `usd_path` is now an error there too).
+
+Falling props and mesh obstacles: a prop can carry `ccd`, continuous collision detection (default off; `true` or `"speculative"` widens the body's contact distance with its speed, `"swept"` sweeps it between steps and works with CPU dynamics only, which is what the world uses; a `swept` prop on a scene with GPU dynamics logs a warning and is not protected; its scene flag may not act on a prop created while the sim runs until the next `reset`). Set it on props that fall onto a [mesh obstacle](#mesh-obstacles), which has no thickness. It is applied to the prop's dynamic rigid bodies only; the stage decides, not the `fixed` and `kinematic` flags. A prop with no dynamic body (a `fixed` cube, or a `usd` prop whose bodies are all kinematic or absent) gets a warning in the log instead. The boot log line `physics: ... ccd_enabled=...` shows the scene's CCD flag.
+
+Put `ccd` on the prop in the save that creates it. Changing any field of a prop that already exists (including adding `ccd`) respawns it: `sim-world` reports one error, the world resets twice and it recovers by itself within a few seconds.
 
 The world supports low-level `DoCommand` operations for pre-created props. Use
 `set_prop_pose` to place a prop at a specific world pose:
@@ -465,6 +469,7 @@ and cameras meet it too. Configure the shape once:
 | `mesh` | string | No | | Absolute path to a `.stl`, `.obj` or `.ply` file, instead of `frame.geometry`. See [mesh obstacles](#mesh-obstacles). |
 | `scale` | float | No | `1.0` | Positive. Multiplies the mesh's vertices; `0.001` for a file in mm. Only with `mesh`. |
 | `max_triangles` | int | No | `5000` | 4 to 50000. A bigger mesh is decimated to fit. Only with `mesh`. |
+| `contact_offset_m` | float | No | `0.02` | 0.001 to 0.1. How far from the surface PhysX starts to see a body, for a mesh (box, sphere and capsule keep 0.001). A mesh has no thickness, so raise it for faster falls; the resting height does not change. `0.001` is the value before 0.0.8-rc2. Only with `mesh`. |
 
 The frame's `parent` must be `world`. A geometry is a `box` (`x`, `y`, `z` in
 mm), a `sphere` (`r`) or a `capsule` (`r`, and `l` tip to tip along the
@@ -554,6 +559,24 @@ a new package version changes the path, and so does reconfigure.
 A mesh is a surface. The planner does not flag a link that sits wholly inside
 a closed mesh, and RDK ignores any pair already touching when a move starts.
 Winding and normals do not matter to the planner.
+
+In the simulation a mesh collider has no thickness either, so a body that moves
+more than about its half size plus `contact_offset_m` in one physics step
+(`speed * physics_dt`) can pass through it; a 0.04 m cube dropped 0.3 m onto a
+mesh sphere reaches 2.4 m/s, 40 mm per step at the default 1/60 s. The default
+`contact_offset_m` of 0.02 only just covers that, and not faster falls. Measured on CPU dynamics with
+31 to 40 mm cubes: with the defaults, every drop up to a fall of about 0.33 m held (20 of 20), while 7 of 20
+drops tunnelled at falls of 0.6 to 1.1 m; with `ccd: true`, 0 of 61 drops tunnelled, up to 1.5 m start
+heights, on a mesh sphere and a mesh cube (0 of 61 cells of a deterministic grid, not a rate; larger falls,
+smaller props, `usd` props and GPU dynamics were not tested). The symptom is a prop that ends up inside or
+under the mesh. For props that fall onto a
+mesh set `ccd: true` (or `"swept"`) on the prop, spawn props at rest, use a
+box, sphere or capsule for a surface things land on, or lower `physics_dt`.
+
+If a move onto a mesh is planned and then fails with `error moving component`,
+the arm's start pose already touches the mesh (RDK ignores pairs that touch at
+the start while the physics pushes the arm out); move the arm to a pose clear of
+the mesh first.
 
 If a mesh obstacle builds but the planner ignores it, RDK failed to read the
 geometry and logs that at debug level only. Check that
@@ -990,6 +1013,11 @@ Position-capable grippers also implement `SetPercentOpen` / `GetPercentOpen`
 waits for the jaw like `GoToInputs`, and `IsMoving` is true meanwhile; a newer
 `SetPercentOpen` or `Stop` ends the one in flight. `GetProperties` reports
 `percent_open_supported: false` for the binary `lite6_gripper` and `suction`.
+`SetPercentOpen`, `GetPercentOpen` and `GetProperties` need viam-server 1.19.0 or
+later; earlier servers (cloud simulations run 1.18.x today) answer
+`UNIMPLEMENTED` for every gripper. `SetPercentOpen` toward a target the fingers
+cannot reach because an object is in the way waits for the jaw and times out;
+use `Grab` to close on an object.
 
 A hand whose fingers are already joints of the arm's USD (e.g. the Franka hand
 on RidgebackFranka) needs no preset: replace `asset` with `joint_names`
@@ -1090,6 +1118,51 @@ consumers that decode only the first image, such as `obstacles-depth`.
 `get_properties` reports `supports_pcd` and the pinhole intrinsics
 (`width_px`, `height_px`, `focal_x_px`, `focal_y_px`, `center_x_px`,
 `center_y_px`). Without `depth`, `get_point_cloud` is not implemented.
+
+`noise` adds RealSense D4xx-like sensor noise to what the camera serves (`get_image`,
+`get_images`, `get_point_cloud`). It is off unless `"enabled": true`, and it applies
+live. Sensor noise is applied only to what the camera serves; episode captures read the
+sim directly and carry none of it. With `pose_mm`/`pose_deg`, though, the sim camera itself
+sits at the moved pose, so anything that reads it sees that pose.
+
+- **Depth:**
+  - axial noise in disparity, correlated over a `grid_px` window, so
+    σz = z² · `subpixel` / (f · `baseline_mm`);
+  - flying pixels at depth edges;
+  - the IR shadow beside near objects, along `baseline_axis`;
+  - random and dark-pixel holes (`hole_p`, `dark_p`, `dark_level`);
+  - `min_range_mm`/`max_range_mm`.
+- **Colour:** shot and read noise after a slight blur (`shot`, `read`, `blur_px`).
+- **Reproducibility:** with the same `seed`, each camera's noise sequence repeats from
+  start-up.
+- **Placement error:** `pose_mm`/`pose_deg` place a fixed camera off its configured
+  pose by an error drawn once: an offset (`pose_mm` per axis) and a small rotation whose
+  components about the three world axes, roll included, are N(0, `pose_deg`); draws are
+  clipped at 3σ. The sim renders from the true pose and the frame system keeps the
+  configured one, so the frame is slightly wrong as it is on a real cell. A camera
+  oriented through the standard `frame` (Z out of the lens) is the case that matches a
+  real cell's calibration error. A `target` camera also works (the sim gets the rotated
+  look-at orientation instead of a moved target, so a straight-down camera does not
+  flip), but its clouds are returned in Isaac's world axes (see the point cloud
+  note below). `pose_deg` is at most 30, so the reported `angle_deg` (at most
+  3σ·√3, about 156° at the cap) is always the actual rotation, which stays under 180°.
+  A camera needs a position and an orientation (frame orientation,
+  `orientation_wxyz`, `orientation_rpy_deg` or `target`; an identity frame
+  orientation counts as unset); `parent_prim` cameras are not supported. DoCommand `{"command": "noise"}` reports
+  `dx_mm`/`dy_mm`/`dz_mm`, `rx_deg`/`ry_deg`/`rz_deg` (about the world axes) and
+  `angle_deg`.
+- **Validation:** whole-number keys (`seed`, `grid_px`, `flying_px`, `dark_level`,
+  `shadow_sign`) accept `2` or `2.0`; non-numbers, out-of-range values (probabilities
+  outside 0-1, `flying_px` > 100, `blur_px` > 20, `pose_deg` > 30, `min_range_mm` at or
+  above `max_range_mm`) are rejected when the config is validated.
+
+The defaults are a D455 at 1280×720. For a D435, set `baseline_mm` to 50 and
+`min_range_mm` to about 280. See `src/isaac_module/noise.py` for every key; an
+unknown key is rejected.
+
+```json
+"noise": {"enabled": true, "seed": 7, "baseline_axis": "y", "pose_mm": 8, "pose_deg": 0.4}
+```
 
 **Breaking change / migration:** a fixed camera oriented through the standard
 `frame` now uses Viam's camera convention, Z out of the lens (X right, Y down),
@@ -1243,6 +1316,9 @@ forward: keep a MuJoCo sensor frame unchanged by setting
 parent is a dependency, so the sensor builds after its base. The sensor's +X is
 the cone axis, so a frame with no orientation points the cone forward.
 
+A base's chassis link can sit off its root (the Jetbot's is about 42 mm behind it), so a sensor mounted on it sits that far from where the frame system places it; see
+[item 3, Heights, under Porting a viam-mujoco-sim base config](#porting-a-viam-mujoco-sim-base-config).
+
 A frame whose parent is the world is the sensor's world pose, as in MuJoCo:
 `parent_prim` defaults to `/World` and the pose is taken in that prim's frame.
 With a world frame and an explicit `parent_prim`, the frame is ignored (the
@@ -1307,6 +1383,8 @@ parcel that passes between two reads is still counted; `GetReadings` returns the
 latest state; it raises while the simulation is not playing or before the first
 physics step, as `range_sensor` does. It reuses `range_sensor`'s mounting, own-robot exclusion and
 raycast.
+A base's chassis link can sit off its root (the Jetbot's is about 42 mm behind it), so the eye sits that far from where the frame system places it; see
+[item 3, Heights, under Porting a viam-mujoco-sim base config](#porting-a-viam-mujoco-sim-base-config).
 
 | Name | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -1461,6 +1539,12 @@ When moving a MuJoCo config:
 3. **Heights.** MuJoCo's z is from the floor. The box and a child's z here are
    from the chassis link's origin (Jackal `base_link`, near axle height), so
    subtract that height from a MuJoCo z.
+   The base's own frame is where its root prim spawns, and the chassis link
+   need not sit there: the Jetbot's link is about 42 mm behind its root, and a
+   base settles onto the floor from its spawn height. A child mounted on the
+   link (a range sensor, a photo-eye) therefore sits that much off from where
+   the frame system places it; read the link's pose with a `movement_sensor`
+   on it when that matters.
 4. **The box.** `GetGeometries` serves the chassis box in the frame's own axes
    (the chassis link's, x forward), about the link's origin and not the floor,
    so it matches the simulated chassis in the frame system. A MuJoCo box is
@@ -2190,6 +2274,10 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt pytest
 .venv/bin/python -m pytest tests/
 ```
+
+A live check of a release candidate on a real Isaac machine, the smoke cell,
+is described in [`examples/smoke/README.md`](examples/smoke/README.md); running
+it is a release-checklist step on every rc.
 
 ## Running policies
 

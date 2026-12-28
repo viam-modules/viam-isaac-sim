@@ -112,6 +112,17 @@ def test_apply_camera_configuration_poses_with_ros_axes():
     assert cam.axes == "ros"
 
 
+def test_target_and_its_look_at_quaternion_pose_a_camera_alike():
+    from isaac_module.spatial import look_at_quat
+
+    pos, tgt = [0.4, -1.0, 2.0], [0.1, 0.2, 0.0]
+    a, b = _AxesRecordingCamera(), _AxesRecordingCamera()
+    _apply_camera_configuration(a, {"position": pos, "target": tgt})
+    _apply_camera_configuration(b, {"position": pos, "orientation_wxyz": list(look_at_quat(pos, tgt))})
+    assert a.axes == b.axes == "world"
+    assert a.position == b.position and a.orientation == pytest.approx(b.orientation)
+
+
 def test_mock_handle_rgbd_and_intrinsics(manager):
     h = manager.create_camera("cam", {"world": "sim-world", "depth": True, "width": 64, "height": 48})
     rgb, depth = h.get_rgbd()
