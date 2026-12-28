@@ -584,6 +584,12 @@ class RealTimePacer:
             self._deadline = now
 
 
+# pause_at_sim_time counts a time reached from this far short of it, as callers
+# round the times they ask for. The data manager counts a time reached from a
+# microsecond short, so this has to stay under that.
+PAUSE_AT_TOLERANCE_S = 5e-7
+
+
 class StepStats:
     """Rolling window of sim-loop timings, reported as status()["perf"].
 
@@ -1551,6 +1557,16 @@ class SimManager:
         self._after_step: list[list[Any]] = []
         self._loop_index = 0  # main_loop iterations started
         self._mock_sim_time_s = 0.0
+        # pause_at_sim_time: the sim time to hold at (None: nowhere) and the
+        # command still waiting to get there
+        self._pause_at: float | None = None
+        self._pause_waiter: Future | None = None
+        # the sim time as of the last loop (None: never asked to pause),
+        # whether the sim was reset since the last answer, and the renders
+        # left until camera images show the time it is held at
+        self._pause_seen: float | None = None
+        self._pause_rewound = False
+        self._pause_renders = 0
         self._stats = StepStats()
         # queued-task qualname -> [calls, seconds] since boot
         self._task_totals: dict[str, list] = {}
@@ -2083,14 +2099,21 @@ class SimManager:
             if self._rebuild_failed and not self.mock:
                 # the old World is cleared and no new one was built: nothing
                 # to step until a rebuild succeeds, but keep draining tasks
+                self._fail_pause("the stage rebuild failed")
                 time.sleep(0.01)
                 last = time.monotonic()
                 continue
             now = time.monotonic()
             dt = now - last
             last = now
-            for cb in list(self._step_callbacks.values()):
-                cb(dt)
+            held = self._hold_sim_time()
+            if held:
+                dt = 0.0
+            else:
+                if self.mock and self._pause_at is not None:
+                    dt = min(dt, self._pause_at - self._mock_sim_time_s)
+                for cb in list(self._step_callbacks.values()):
+                    cb(dt)
             if self.mock:
                 # The mock integrates with wall-clock dt, so its sim clock is
                 # wall time elapsed since boot.
@@ -2103,7 +2126,10 @@ class SimManager:
                 # substeps; physics callbacks fire once per substep.
                 sim_before = self.world.current_time
                 step_start = time.perf_counter()
-                self.world.step(render=True)
+                if held:
+                    self.world.render()
+                else:
+                    self.world.step(render=True)
                 step_s = time.perf_counter() - step_start
                 # defensive clamp: a time rewind must never show up as negative sim time
                 sim_dt = max(0.0, self.world.current_time - sim_before)
@@ -2116,10 +2142,11 @@ class SimManager:
                 self._pause_idle_cameras()
                 if self._capture_after_render_active:
                     self._capture_after_render()
-                if pacer is not None:
+                if pacer is not None and not held:
                     pacer.after_step(self.cfg.resolved_rendering_dt())
             self._stats.record(step_s, time.perf_counter() - loop_start, sim_dt, tasks_s)
 
+        self._fail_pause("the simulator has stopped")
         if self._episode_id is not None:
             try:
                 self.stop_episode("incomplete")
@@ -3469,6 +3496,103 @@ class SimManager:
             return True
         self._require_booted()
         return self.run(lambda: bool(self.world.is_playing()))
+
+    def pause_at_sim_time(self, sim_time_s: float) -> Future:
+        """Have the sim run to sim_time_s and hold there until the next
+        pause_at_sim_time or resume_sim_time. A time already reached holds it
+        where it is.
+
+        The future resolves to {sim_time_s, paused}: the sim's time and whether
+        it stands still. That is once the sim is there and camera images show
+        it, or as soon as it won't get there: its timeline is paused, it was
+        reset, or another command replaced this one (paused: false, as it still
+        runs).
+
+        A sim that was reset since the last answer holds where it is. The
+        caller sees time went backwards before the new run has moved on, where
+        it would otherwise run unseen to a time of the old run. A component
+        that spawns resets the sim too."""
+        self._require_booted()
+
+        def arm() -> Future:
+            self._answer_pause(paused=False)
+            if self._pause_seen is None:
+                self._pause_seen = self._stepped_sim_time_s()
+                self._pause_renders = self._renders_behind()
+            self._pause_at = sim_time_s
+            waiter: Future = Future()
+            # a caller that gives up cancels the future, and answering a
+            # cancelled one would raise in the main loop: a running one refuses
+            waiter.set_running_or_notify_cancel()
+            self._pause_waiter = waiter
+            return waiter
+
+        return self.run(arm)
+
+    def resume_sim_time(self) -> None:
+        """Run on with no sim time to hold at."""
+        self._require_booted()
+
+        def resume() -> None:
+            self._answer_pause(paused=False)
+            self._pause_at = None
+
+        self.run(resume)
+
+    def _hold_sim_time(self) -> bool:
+        """Sim thread, every loop before it steps: whether to stand still this
+        time round. Answers the waiting pause_at_sim_time when it is time to.
+
+        A held loop still renders: images trail the sim by the frames in
+        flight, and an idle camera's read waits for new ones. It leaves the
+        timeline playing: some sensors refuse to read while that is paused."""
+        if self._pause_seen is None:
+            return False
+        now = self._stepped_sim_time_s()
+        if now != self._pause_seen:
+            self._pause_rewound |= now < self._pause_seen
+            self._pause_seen = now
+            self._pause_renders = self._renders_behind()
+        if self._pause_at is None:
+            return False
+        if self._pause_rewound:
+            self._pause_at = now
+        if now < self._pause_at - PAUSE_AT_TOLERANCE_S:
+            if self.mock or self.world.is_playing():
+                return False
+        elif self._pause_renders > 0:
+            self._pause_renders -= 1
+            return True
+        self._answer_pause(paused=True)
+        return True
+
+    def _renders_behind(self) -> int:
+        """Renders until camera images show the sim as it is now."""
+        in_sync = self.mock or (self.cfg is not None and self.cfg.capture_after_render)
+        return 0 if in_sync else IsaacCameraHandle.RESUME_STEPS
+
+    def _stepped_sim_time_s(self) -> float:
+        """Sim thread: sim time as the physics steps taken. Isaac's clock sums
+        float32 step sizes, which puts it microseconds off within a minute."""
+        if self.mock:
+            return self._mock_sim_time_s
+        physics_dt = float(self.world.get_physics_dt())
+        return round(float(self.world.current_time) / physics_dt) * physics_dt
+
+    def _answer_pause(self, paused: bool) -> None:
+        """Sim thread: answer the pause_at_sim_time still waiting, if one is."""
+        waiter, self._pause_waiter = self._pause_waiter, None
+        if waiter is not None:
+            self._pause_rewound = False
+            waiter.set_result(
+                {"sim_time_s": self._stepped_sim_time_s(), "paused": paused}
+            )
+
+    def _fail_pause(self, why: str) -> None:
+        """Sim thread: fail the pause_at_sim_time still waiting, if one is."""
+        waiter, self._pause_waiter = self._pause_waiter, None
+        if waiter is not None:
+            waiter.set_exception(RuntimeError(why))
 
     _reset_epoch = 0  # bumped by every world reset (class default: tests build managers without __init__)
     _world_reset_ran = True  # False while world.reset() is running or if it raised

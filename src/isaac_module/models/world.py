@@ -115,6 +115,8 @@ With world_state_render "both" or "models", a usd prop publishes its mesh too.
 DoCommand:
   {"command": "status"} | {"command": "play"} | {"command": "pause"} |
   {"command": "reset"} |
+  {"command": "pause_at_sim_time", "sim_time_s": 1.5} |
+  {"command": "resume_sim_time"} |
   {"command": "park_props", "props": ["pick_block"]} |
   {"command": "get_prop_pose", "prop": "pick_block"} |
   {"command": "set_prop_pose", "prop": "pick_block", "position": [x, y, z],
@@ -434,6 +436,16 @@ class IsaacWorld(Generic, EasyResource):
         if cmd == "reset":
             sim.reset()
             return {"ok": True}
+        if cmd == "pause_at_sim_time":
+            sim_time_s = command.get("sim_time_s")
+            if not isinstance(sim_time_s, (int, float)) or not math.isfinite(sim_time_s):
+                raise ValueError("pause_at_sim_time requires a finite sim_time_s")
+            # answered once the sim gets there; other calls are served meanwhile
+            waiter = await asyncio.to_thread(sim.pause_at_sim_time, float(sim_time_s))
+            return await asyncio.wrap_future(waiter)
+        if cmd == "resume_sim_time":
+            await asyncio.to_thread(sim.resume_sim_time)
+            return {"ok": True}
         if cmd == "park_props":
             props = command.get("props") or []
             return sim.park_props([str(name) for name in props])
@@ -545,6 +557,6 @@ class IsaacWorld(Generic, EasyResource):
             return {"ok": True}
         raise ValueError(
             f"unknown command {cmd!r}; supported: status, play, pause, reset, "
-            "park_props, get_prop_pose, set_prop_pose, start_episode, stop_episode, "
-            "upload_episode, add_usd"
+            "pause_at_sim_time, resume_sim_time, park_props, get_prop_pose, "
+            "set_prop_pose, start_episode, stop_episode, upload_episode, add_usd"
         )

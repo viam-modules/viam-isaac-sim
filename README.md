@@ -246,6 +246,35 @@ Task-specific placement and randomization belong in caller logic; see
 `examples/scripted_pick.py` for seeded workspace sampling. Existing `status`,
 `play`, `pause`, `reset`, and `add_usd` commands remain available.
 
+### Holding the sim at a sim time
+
+`{"command": "pause_at_sim_time", "sim_time_s": 1.5}` runs the sim to that sim
+time and holds it there until the next `pause_at_sim_time` or
+`{"command": "resume_sim_time"}`, so a caller can step the sim from one time to
+the next and read it while it stands still. It answers
+`{"sim_time_s": ..., "paused": true}` with the time the sim is held at, once
+camera images show it. A time already reached holds the sim where it is.
+
+The sim only stops on a rendered frame, so `sim_time_s` in the answer is the
+first multiple of `rendering_dt` at or after the time asked for. **To sample at
+an even rate, set `rendering_dt` so the sampling period is a whole number of
+it.** The default, 1/15 s, suits 15 Hz or 5 Hz; asking for 30 Hz gets 15, and 10 Hz
+comes out unevenly spaced. `"rendering_dt": 0.016666666666666666` (1/60) suits
+10, 15, 20, 30 and 60 Hz, and renders four times as often.
+
+`"capture_after_render": true` makes this faster: images are then in step with
+the sim, and otherwise each stop waits three rendered frames for them.
+
+It answers early, with the time the sim has reached, when:
+
+- the timeline is paused (`paused: true`); the sim stops at the time asked for
+  once played;
+- the world was reset since the last answer (`paused: true`), as it is when a
+  component spawns too: the sim stays at the start of the new run;
+- another `pause_at_sim_time` or a `resume_sim_time` replaced it (`paused: false`).
+
+While the sim is held, `status` still reports `playing: true`.
+
 ### World-reset hooks
 
 A handle can define `before_world_reset(self, user=False)` (called before
