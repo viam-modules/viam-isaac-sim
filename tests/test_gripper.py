@@ -1550,6 +1550,67 @@ def test_isaac_suction_weld_reads_nested_body_without_rewriting_xform_ops(
     ]
 
 
+def _release_handle(monkeypatch, wake_up, body_valid=True):
+    """A weld handle on a recording stage; returns it and the ordered events."""
+    _fake_pxr(monkeypatch)
+    events = []
+
+    def wake(stage_id, path):
+        events.append(("wake", stage_id, path))
+        wake_up()
+
+    prim = SimpleNamespace(IsValid=lambda: body_valid, GetPath=lambda: "/World/box/body")
+    stage = SimpleNamespace(
+        RemovePrim=lambda path: events.append(("remove", path)),
+        GetPrimAtPath=lambda path: prim,
+    )
+    cache = SimpleNamespace(GetId=lambda s: SimpleNamespace(ToLongInt=lambda: 7))
+    pxr = sys.modules["pxr"]
+    pxr.UsdUtils = SimpleNamespace(StageCache=SimpleNamespace(Get=lambda: cache))
+    pxr.PhysicsSchemaTools = SimpleNamespace(sdfPathToInt=lambda path: f"int:{path}")
+    physx = SimpleNamespace(
+        get_physx_simulation_interface=lambda: SimpleNamespace(wake_up=wake)
+    )
+    monkeypatch.setitem(sys.modules, "omni", SimpleNamespace(physx=physx))
+    monkeypatch.setitem(sys.modules, "omni.physx", physx)
+    handle = _weld_handle([])
+    handle.name = "cup"
+    handle._sim._isaac.get_prim_at_path = lambda path: SimpleNamespace(GetStage=lambda: stage)
+    handle._weld("box", "/World/box/body")
+    handle._held, handle._payload_unknown = "box", False
+    return handle, events
+
+
+REMOVED = ("remove", "/World/arm/wrist_3_link/suction_joint")
+
+
+def test_isaac_suction_release_wakes_the_body_after_removing_the_weld(monkeypatch):
+    """A part held still sleeps, and losing its joint does not wake it (#106)."""
+    handle, events = _release_handle(monkeypatch, lambda: None)
+    handle._release()
+    assert events == [REMOVED, ("wake", 7, "int:/World/box/body")]
+    assert not handle.is_holding()
+    handle._release()  # nothing held: nothing to wake
+    assert len(events) == 2
+
+
+def test_isaac_suction_release_survives_a_failed_wake(monkeypatch, caplog):
+    def fail():
+        raise RuntimeError("no physx")
+
+    handle, events = _release_handle(monkeypatch, fail)
+    handle._release()
+    assert events[0] == REMOVED
+    assert not handle.is_holding()
+    assert "could not wake /World/box/body" in caplog.text
+
+
+def test_isaac_suction_release_skips_a_body_that_is_gone(monkeypatch):
+    handle, events = _release_handle(monkeypatch, lambda: None, body_valid=False)
+    handle._release()
+    assert events == [REMOVED]
+
+
 def test_get_prop_pose_fallback_reads_without_rewriting_xform_ops():
     """get_prop_pose on a usd prop (not a scene object) must not reset its
     xform ops either: it is called while playing, e.g. to check a suction target."""

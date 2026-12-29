@@ -912,7 +912,8 @@ set and neither is known, the prop is still picked and `IsHoldingSomething`
 reports `meta.payload_unknown: true`; it is `false` otherwise.
 
 `Open` and `Stop` release the part (the native backend opens the gripper; the
-weld backend removes the joint). `IsHoldingSomething` reports whether the
+weld backend removes the joint and wakes the part, so that it falls even after a
+long hold). `IsHoldingSomething` reports whether the
 gripper is holding a part (it ignores `sensorless`), `meta.held_prop` names the prop, and
 there are no `jaw_*` keys because the cup is binary. `GetCurrentInputs` is `[1]`
 while holding and `[0]` otherwise, and `policy_metadata` reports
