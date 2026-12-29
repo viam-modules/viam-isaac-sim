@@ -9081,6 +9081,9 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
         self._cup = cup_path
         self._joint_path = f"{cup_path}/AttachJoint"
 
+    # the body the joint holds, to wake it when the joint goes
+    _welded_body: str | None = None
+
     def _tip_pose(self):
         from .spatial import quat_rotate
 
@@ -9168,10 +9171,35 @@ class IsaacSuctionGripperHandle(SuctionGripperHandle):
         # the arm is an articulation; Isaac's own surface gripper keeps its
         # weld out of the articulation tree the same way
         joint.CreateExcludeFromArticulationAttr(True)
+        self._welded_body = body
 
     def _unweld(self) -> None:
         stage = self._sim._isaac.get_prim_at_path(self._parent).GetStage()
         stage.RemovePrim(self._joint_path)
+        body, self._welded_body = self._welded_body, None
+        if body is not None:
+            self._wake(stage, body)
+
+    def _wake(self, stage: Any, body: str) -> None:
+        """Sim thread: a part held still falls asleep in PhysX, and removing the
+        joint does not wake it, so it would hang in the air where it was let go.
+        The release itself is already done, so a failure here only warns."""
+        try:
+            prim = stage.GetPrimAtPath(body)
+            if not prim or not prim.IsValid():
+                return  # removed while it was held
+            from omni.physx import get_physx_simulation_interface
+            from pxr import PhysicsSchemaTools, UsdUtils
+
+            get_physx_simulation_interface().wake_up(
+                UsdUtils.StageCache.Get().GetId(stage).ToLongInt(),
+                PhysicsSchemaTools.sdfPathToInt(prim.GetPath()),
+            )
+        except Exception:
+            LOGGER.warning(
+                "gripper %r: could not wake %s after its release; it may stay in the air",
+                self.name, body, exc_info=True,
+            )
 
 
 class IsaacNativeSuctionGripperHandle(IsaacSuctionGripperHandle):
